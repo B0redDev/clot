@@ -1,7 +1,14 @@
 namespace clot
 
+/// One `feed`, and the second one that a head followed by body bytes asks for.
+priv fn origin_fed(mut r: Reading, mut rx: std.bytes.Bytes) -> Progress {
+    let headless = !r.has_head()
+    let p = r.feed(mut rx)
+    if headless && r.has_head() && p == .More { r.feed(mut rx) } else { p }
+}
+
 /// Feeds `wire` as `first` bytes then `step` at a time, closes if it still wants more, and describes the
-/// reply: `[eof ]status reusable`, the fields and the body; or `bad`.
+/// reply: `[eof ]status reusable`, the fields and the body; or `bad`; or `full` past `max_body`.
 priv fn origin_outcome(wire: str, first: u64, step: u64, head_request: bool, max_body: u64) -> str {
     let bytes: [u8] = wire
     let r = Reading.new(head_request, max_body)
@@ -11,7 +18,7 @@ priv fn origin_outcome(wire: str, first: u64, step: u64, head_request: bool, max
     let next = std.num.min(first, bytes.len())
     while at < bytes.len() {
         rx.push_bytes(bytes[at..next])
-        p = r.feed(mut rx)
+        p = origin_fed(mut r, mut rx)
         at = next
         next = std.num.min(at + step, bytes.len())
     }
@@ -20,6 +27,7 @@ priv fn origin_outcome(wire: str, first: u64, step: u64, head_request: bool, max
         how = "eof "
         p = r.ended()
     }
+    if p == .Full { return "full" }
     if p != .Done { return "bad" }
     let reply = r.take()
     let fields = reply.fields.to_str() ?? "not text"
@@ -91,7 +99,7 @@ test "origin reply: bytes past ASCII in a header are passed on as sent" {
     rx.push_str("HTTP/1.1 200 OK\r\nContent-Disposition: filename=\"caff")
     rx.push_byte(0xE8)
     rx.push_str(".pdf\"\r\nContent-Length: 1\r\n\r\nx")
-    assert r.feed(mut rx) == .Done
+    assert origin_fed(mut r, mut rx) == .Done
     let reply = r.take()
     let want = std.bytes.Bytes.new()
     want.push_str("Content-Disposition: filename=\"caff")
@@ -101,16 +109,154 @@ test "origin reply: bytes past ASCII in a header are passed on as sent" {
     assert reply.reusable
 }
 
-test "origin reply: the body limit holds in every framing" {
-    let sized = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
-    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"
-    let closed = "HTTP/1.1 200 OK\r\n\r\nhello"
-    assert origin_every(sized, false, 4) == "bad"
-    assert origin_every(chunked, false, 4) == "bad"
-    assert origin_every(closed, false, 4) == "bad"
-    assert origin_every(sized, false, 5) != "bad"
-    assert origin_every(chunked, false, 5) != "bad"
-    assert origin_every(closed, false, 5) != "bad"
+priv const ORIGIN_SIZED: str = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world"
+priv const ORIGIN_CHUNKED: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7;a=1\r\nhello w\r\n4\r\norld\r\n0\r\nX: 1\r\n\r\n"
+priv const ORIGIN_CLOSED: str = "HTTP/1.1 200 OK\r\n\r\nhello world"
+
+test "origin reply: a body fills the window exactly or stops at it, in every framing" {
+    for wire in [ORIGIN_SIZED, ORIGIN_CHUNKED, ORIGIN_CLOSED] {
+        assert origin_every(wire, false, 10) == "full"
+        assert origin_every(wire, false, 11).ends_with("\nhello world")
+    }
+}
+
+/// Streams `wire`, `step` bytes at a time, through a window, sending on at most `bite` bytes per `feed`.
+priv fn origin_streamed(wire: str, step: u64, window: u64, bite: u64) -> str {
+    let bytes: [u8] = wire
+    let r = Reading.new(false, window)
+    let rx = std.bytes.Bytes.new()
+    let sent = std.bytes.Bytes.new()
+    let p: Progress = .More
+    let at: u64 = 0
+    // Every turn takes a wire byte, sends a body byte or ends.
+    for _ in 0..4 * bytes.len() {
+        if p == .More {
+            let next = std.num.min(at + step, bytes.len())
+            rx.push_bytes(bytes[at..next])
+            p = if at == bytes.len() { r.ended() } else { .More }
+            at = next
+        }
+        if p is .More | .Full { p = r.feed(mut rx) }
+        assert r.body().len() <= window
+        if p == .Bad { return "bad" }
+        if p == .Done { break }
+        let n = std.num.min(bite, r.body().len())
+        sent.push_bytes(r.body()[0..n])
+        r.discard(n)
+    }
+    assert p == .Done
+    sent.push_bytes(r.take().body.view_of())
+    sent.to_str() ?? "not text"
+}
+
+test "origin reply: it goes on after a full window, in every framing" {
+    for wire in [ORIGIN_SIZED, ORIGIN_CHUNKED, ORIGIN_CLOSED] {
+        for window in 1..=12 {
+            for bite in 1..=window {
+                for step in [1u64, 2, 3, 7, wire.len()] {
+                    assert origin_streamed(wire, step, window, bite) == "hello world"
+                }
+            }
+        }
+    }
+    assert origin_streamed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX", 99, 2, 2) == "bad"
+    assert origin_streamed("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello", 99, 2, 2) == "bad"
+}
+
+test "origin reply: the head is known before any body byte is taken" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 404 Not Found\r\nX: y\r\nContent-Length: 5\r\n\r")
+    assert r.feed(mut rx) == .More
+    assert !r.has_head()
+    rx.push_str("\nhello")
+    assert r.feed(mut rx) == .More
+    assert r.has_head()
+    assert r.status() == 404
+    assert std.bytes.eq(r.fields(), b"X: y\r\nContent-Length: 5\r\n")
+    assert r.framing() == .Sized(5)
+    assert r.body().is_empty()
+    assert std.bytes.eq(rx.view_of(), b"hello")
+    assert r.feed(mut rx) == .Done
+    assert std.bytes.eq(r.body(), b"hello")
+    assert r.framing() == .Sized(5)
+}
+
+test "origin reply: full in the middle of a chunk, then discard and take" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    assert r.feed(mut rx) == .More
+    assert r.framing() == .Chunked
+    r.set_window(3)
+    assert r.feed(mut rx) == .Full
+    assert std.bytes.eq(r.body(), b"hel")
+    r.discard(1)
+    assert r.feed(mut rx) == .Full
+    assert std.bytes.eq(r.body(), b"ell")
+    r.set_window(4)
+    assert r.feed(mut rx) == .Done
+    let reply = r.take()
+    assert std.bytes.eq(reply.body.view_of(), b"ello")
+    assert reply.reusable
+}
+
+test "origin reply: a window made smaller than the body holds back body, not the end" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+    assert origin_fed(mut r, mut rx) == .More
+    r.set_window(2)
+    rx.push_str("1\r\n!\r\n0\r\n\r\n")
+    assert r.feed(mut rx) == .Full
+    assert std.bytes.eq(r.body(), b"hello")
+    r.set_window(6)
+    assert r.feed(mut rx) == .Done
+
+    let ending = Reading.new(false, 100)
+    rx.clear()
+    rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+    assert origin_fed(mut ending, mut rx) == .More
+    ending.set_window(2)
+    rx.push_str("0\r\n\r\n")
+    assert ending.feed(mut rx) == .Done
+}
+
+test "origin reply: a huge Content-Length costs no more than the window" {
+    let r = Reading.new(false, 4096)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5368709120\r\n\r\n")
+    assert r.feed(mut rx) == .More
+    assert r.framing() == .Sized(5_368_709_120)
+    assert r.body.cap() == 0
+    for _ in 0..10 {
+        rx.resize(5000, 'a')
+        assert r.feed(mut rx) == .Full
+        assert r.body().len() == 4096
+        assert r.body.cap() == 4096
+        r.discard(4000)
+    }
+}
+
+test "origin reply: a close loses no body byte still waiting in the buffer" {
+    let closed = Reading.new(false, 3)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\n\r\nhello")
+    assert closed.feed(mut rx) == .More
+    assert closed.ended() == .More
+    assert closed.feed(mut rx) == .Full
+    closed.discard(3)
+    assert closed.feed(mut rx) == .Done
+    assert std.bytes.eq(closed.body(), b"lo")
+
+    let sized = Reading.new(false, 9)
+    rx.clear()
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+    assert sized.feed(mut rx) == .More
+    assert sized.ended() == .More
+    assert sized.feed(mut rx) == .Done
+    // Whole, but its connection is gone.
+    assert !sized.take().reusable
 }
 
 test "origin reply: a cut-off reply is not done" {

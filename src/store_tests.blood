@@ -59,9 +59,8 @@ priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzi
             if gzip { fields.push_str("Vary: Accept-Encoding\r\n") }
             let data = std.bytes.Bytes.new()
             data.resize(body, 'x')
-            let reply = Reply { status, fields, body: data, reusable: true }
             let life = Life { ttl_ms: 100, grace_ms, age_ms: 0 }
-            Shared.new(object_of(move reply, .Some(life), rx, head, now_ms))
+            Shared.new(object_of(status, fields, move data, .Some(body), .Some(life), rx, head, now_ms))
         },
         _ => Shared.new(error_object(500, now_ms)),
     }
@@ -456,6 +455,44 @@ test "purging the entry under the SIEVE hand moves the hand on" {
         assert store_test_ask(st, k[4], "", 0) == "fresh 200"
         assert store_test_ask(st, k[5], "", 0) == "fresh 200"
         assert store_test_ask(st, k[3], "", 0) == "lead"
+        st.close()
+    }
+}
+
+priv fn store_test_loose(st: Store) -> i64 { st.loose.with { sum => sum.load(std.sync.Ordering.SeqCst) } }
+
+test "an object the cache has dropped counts once while answers hold it" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        let o = store_test_object(200, "", 5_000, 0)
+        let size = o.with { x => x.body.cap() }.to_i64()
+        assert store_test_ask(st, "k", "", 0) == "lead"
+        // Held before it is stored, as by the client that asked for it.
+        hold_object(st.loose, o)
+        assert is_loose(o) && store_test_loose(st) == size
+        let _ = st.fill("k", o, 0)
+        assert !is_loose(o) && store_test_loose(st) == 0
+        hold_object(st.loose, o)
+        hold_object(st.loose, o)
+        assert store_test_loose(st) == 0
+        assert st.purge("k")
+        assert is_loose(o) && store_test_loose(st) == size
+        let_go_object(st.loose, o)
+        let_go_object(st.loose, o)
+        assert store_test_loose(st) == size
+        let_go_object(st.loose, o)
+        assert !is_loose(o) && store_test_loose(st) == 0
+        o.release()
+        // Purged during its fetch: never kept.
+        let p = store_test_object(200, "", 5_000, 0)
+        assert store_test_ask(st, "k", "", 0) == "lead"
+        let _ = st.purge("k")
+        hold_object(st.loose, p)
+        let _ = st.fill("k", p, 0)
+        assert is_loose(p) && store_test_loose(st) == size
+        let_go_object(st.loose, p)
+        assert store_test_loose(st) == 0
+        p.release()
         st.close()
     }
 }

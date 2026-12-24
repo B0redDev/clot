@@ -1,19 +1,26 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin IP:PORT [--listen IP:PORT] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]..."
+priv const MAIN_USAGE: str = "usage: clot --origin IP:PORT [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]..."
 /// `run_workers` runs at most this many side by side.
 priv const MAIN_MAX_WORKERS: u64 = 64
-/// Descriptors kept from clients: for the process, and per worker for the origin.
+/// Descriptors that carry no connection: for the process, and per worker (listeners, poll, waker).
 priv const MAIN_SPARE_FDS: u64 = 64
-priv const MAIN_ORIGIN_FDS: u64 = 160
+priv const MAIN_WORKER_FDS: u64 = 4
+/// The rest is half for clients and half for the origin, which never needs more than this per worker.
+priv const MAIN_MAX_FETCHES: u64 = 1_024
 priv const MAIN_MIN_CLIENTS: u64 = 16
 
 priv struct BadFlag { text: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let parsed: Result<Settings, BadFlag> = try main_settings(std.os.args())
+    provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets } {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out("$MAIN_USAGE\n") ?? ()
+            return 0
+        }
+        let parsed: Result<Settings, BadFlag> = try main_settings(args)
         match parsed {
             .Ok(s) => main_run(s),
             .Err(e) => {
@@ -24,7 +31,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
         std.sys.IoError { .. } => {
@@ -41,7 +48,7 @@ priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys
     code
 }
 
-priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
@@ -50,33 +57,75 @@ priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sy
         return 2
     }
     let descriptors = main_descriptors()
-    let max_clients = descriptors.saturating_sub(MAIN_SPARE_FDS + workers * MAIN_ORIGIN_FDS) / workers
-    if max_clients < MAIN_MIN_CLIENTS {
-        let least = MAIN_SPARE_FDS + workers * (MAIN_ORIGIN_FDS + MAIN_MIN_CLIENTS)
+    let share = (descriptors.saturating_sub(MAIN_SPARE_FDS) / workers).saturating_sub(MAIN_WORKER_FDS)
+    let max_fetches = std.num.min(share / 2, MAIN_MAX_FETCHES)
+    if max_fetches < MAIN_MIN_CLIENTS {
+        let least = MAIN_SPARE_FDS + workers * (MAIN_WORKER_FDS + 2 * MAIN_MIN_CLIENTS)
         std.sys.Stdio.eprintln("clot: $workers workers need at least $least open files and the limit is $descriptors: raise it (ulimit -n) or lower --workers")
         return 1
     }
+    let server: Vec<tls.TlsServer> = Vec.new_linear()
+    if s.tls_listen.is_some() && !main_identity(s, mut server) { return main_give_up(move server, 2) }
     let st = Store.open(s) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("clot: cannot read random bytes")
-            return 1
+            return main_give_up(move server, 1)
         },
     }
-    let hub = Hub.open(workers, signal_fd, max_clients)
+    let hub = Hub.open(workers, signal_fd, share - max_fetches, max_fetches, move server)
     let codes: Vec<u8> = std.tasks.run_workers(workers, { id => run_worker(st, hub, s, id) })
     hub.close()
     st.close()
     for code in codes {
         if code != 0 {
-            std.sys.Stdio.eprintln("clot: cannot serve on ${s.listen.text()} (admin ${s.admin.text()}): address in use or not allowed")
+            let secure: str = if s.tls_listen is .Some(addr) { ", TLS ${addr.text()}" } else { "" }
+            std.sys.Stdio.eprintln("clot: cannot serve on ${s.listen.text()} (admin ${s.admin.text()}$secure): address in use or not allowed")
             return code
         }
     }
     0
 }
 
-/// The soft limit on open files. Read from Linux itself: `std.os.nofile_soft_limit` needs `Libc`,
-/// which this package may not use without an `ffi` entry in its manifest.
+priv fn main_give_up(move server: Vec<tls.TlsServer>, code: u8) -> u8 {
+    server.drain_with { move x => x.close() }
+    code
+}
+
+/// Adds the certificate and its key to `server`, or says what is wrong with them.
+priv fn main_identity(s: Settings, mut server: Vec<tls.TlsServer>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let cert = main_file(s.cert) ?? return false
+    let key = main_file(s.key) ?? return false
+    let made: Result<tls.TlsServer, tls.ServerConfigError> = try front_server(cert.view_of(), key.view_of())
+    std.crypto.Wipe.wipe_in_place(mut key)
+    match move made {
+        .Ok(x) => {
+            server.push_linear(move x)
+            true
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(match e {
+                .KeyMismatch => "clot: ${s.key} is not the key of ${s.cert}",
+                .EncryptedKey => "clot: ${s.key} is encrypted: Clot cannot ask for its password",
+                .UnsupportedKey => "clot: ${s.key} is of a kind Clot does not support",
+                .BadPem => "clot: ${s.cert} or ${s.key} is not a clean PEM file: --cert takes only CERTIFICATE blocks, --key only one PRIVATE KEY block",
+                .EmptyChain => "clot: ${s.cert} holds no certificate",
+                .BadChain { fault: .UnsupportedKey, .. } => "clot: ${s.cert} has a key of a kind Clot does not support",
+                // What `openssl req -x509` makes by default.
+                .BadChain { fault: .CaAsLeaf, .. } => "clot: ${s.cert} is the certificate of an authority, not of a server: make it with -addext basicConstraints=CA:FALSE, or put the server's own certificate first in the file",
+                _ => "clot: cannot use ${s.cert} with ${s.key}: ${std.text.show(e)}",
+            })
+            false
+        },
+    }
+}
+
+priv fn main_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    if bytes.is_none() { std.sys.Stdio.eprintln("clot: cannot read $path") }
+    bytes
+}
+
+/// The soft limit on open files. Read from Linux itself: `std.os.nofile_soft_limit` needs all of `Libc`.
 priv fn main_descriptors() -> u64 needs { std.sys.Fs } {
     let text: str = std.sys.Fs.read_text("/proc/self/limits") ?? ""
     for line in text.lines() {
@@ -108,14 +157,28 @@ priv fn main_settings(args: Vec<str>) -> Settings fails { BadFlag } {
         i += 2
     }
     if s.origin.port() == 0 { fail BadFlag { text: "--origin is required; $MAIN_USAGE" } }
+    // Two listeners on one address would each get some of the connections.
+    let tls_too = if s.tls_listen is .Some(a) { a == s.listen || a == s.admin } else { false }
+    if tls_too || s.listen == s.admin { fail BadFlag { text: "--listen, --tls-listen and --admin need different addresses" } }
+    let secure = s.tls_listen.is_some()
+    if secure == s.cert.is_empty() || secure == s.key.is_empty() {
+        fail BadFlag { text: "--tls-listen, --cert and --key go together; $MAIN_USAGE" }
+    }
     s
 }
 
 priv fn main_flag(mut s: Settings, flag: str, value: str) fails { BadFlag } {
     if flag == "--origin" {
         s.origin = main_addr(flag, value)?
+        if s.origin.port() == 0 { fail BadFlag { text: "--origin wants the port of your site, not 0" } }
     } else if flag == "--listen" {
         s.listen = main_addr(flag, value)?
+    } else if flag == "--tls-listen" {
+        s.tls_listen = .Some(main_addr(flag, value)?)
+    } else if flag == "--cert" {
+        s.cert = value.clone()
+    } else if flag == "--key" {
+        s.key = value.clone()
     } else if flag == "--admin" {
         s.admin = main_addr(flag, value)?
     } else if flag == "--workers" {

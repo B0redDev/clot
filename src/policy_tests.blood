@@ -23,17 +23,15 @@ priv fn policy_test_get(extra: str) -> str {
     "GET /p HTTP/1.1\r\nHost: a\r\n$extra\r\n"
 }
 
-priv fn policy_test_reply(status: u16, fields: str, body: str) -> Reply {
-    let f = std.bytes.Bytes.new()
-    f.push_str(fields)
+priv fn policy_test_bytes(text: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    b.push_str(body)
-    Reply { status, fields: f, body: b, reusable: true }
+    b.push_str(text)
+    b
 }
 
 /// The life of a reply with these header lines, at unix second 1000000000.
 priv fn policy_test_life(status: u16, fields: str) -> Option<Life> {
-    life_of(policy_test_reply(status, fields, "x"), policy_test_settings(), 1_000_000_000)
+    life_of(status, fields, .Some(1), policy_test_settings(), 1_000_000_000)
 }
 
 priv fn policy_test_ttl(fields: str) -> u64 {
@@ -41,12 +39,17 @@ priv fn policy_test_ttl(fields: str) -> u64 {
 }
 
 priv fn policy_test_object(rx: str, status: u16, fields: str, body: str, life: Option<Life>) -> Object fails { std.NotFound } {
-    object_of(policy_test_reply(status, fields, body), life, rx, policy_test_head(rx)?, 100_000)
+    object_of(status, fields, policy_test_bytes(body), .Some(body.len()), life, rx, policy_test_head(rx)?, 100_000)
 }
 
-priv fn policy_test_written(o: Object, from: Source, keep_alive: bool, unchanged: bool) -> str fails { std.Malformed } {
+/// The same while the body is still on its way: nothing of it is here.
+priv fn policy_test_streamed(rx: str, status: u16, fields: str, length: Option<u64>, life: Option<Life>) -> Object fails { std.NotFound } {
+    object_of(status, fields, std.bytes.Bytes.new(), length, life, rx, policy_test_head(rx)?, 100_000)
+}
+
+priv fn policy_test_written(o: Object, from: Source, keep_alive: bool, form: Form, framed: Framed = .Length) -> str fails { std.Malformed } {
     let tx = std.bytes.Bytes.new()
-    write_head(mut tx, o, from, 107_500, keep_alive, unchanged)
+    write_head(mut tx, o, from, 107_500, keep_alive, form, framed)
     tx.to_str()?
 }
 
@@ -185,8 +188,18 @@ test "policy: status and size decide what may be stored" {
     for status in refused {
         assert policy_test_life(status, "Cache-Control: max-age=5\r\n").is_none()
     }
-    let big = policy_test_reply(200, "", "seventeen bytes!!")
-    assert life_of(big, policy_test_settings(), 0).is_none()
+}
+
+test "policy: a length told too long is not stored, an unknown one may be" {
+    assert life_of(200, "", .Some(16), policy_test_settings(), 0).is_some()
+    assert life_of(200, "", .Some(17), policy_test_settings(), 0).is_none()
+    assert life_of(200, "", .None, policy_test_settings(), 0).is_some()
+    assert life_of(200, "Cache-Control: private\r\n", .None, policy_test_settings(), 0).is_none()
+    // An event stream never ends, whatever it says about caching.
+    for kind in ["text/event-stream", "Text/Event-Stream; charset=utf-8"] {
+        assert policy_test_life(200, "Cache-Control: max-age=60\r\ncontent-type: $kind\r\n").is_none()
+    }
+    for kind in ["text/event", "text/html", ""] { assert policy_test_life(200, "Content-Type: $kind\r\n").is_some() }
 }
 
 test "policy: Expires counts from Date, or from the clock without one" {
@@ -257,7 +270,7 @@ test "policy: an encoded reply varies on Accept-Encoding even if it forgot to sa
 test "policy: hop-by-hop headers stay with the origin connection" {
     let fields: str = "Connection: close, X-Secret\r\nX-Secret: 1\r\nKeep-Alive: 5\r\nProxy-Authenticate: a\r\nTE: a\r\nTrailer: a\r\nTransfer-Encoding: chunked\r\nUpgrade: a\r\nAge: 3\r\nX-Cache: HIT\r\nContent-Length: 99\r\nETag: \"v\"\r\nLast-Modified: then\r\nX-Kept: 1\r\n"
     let o = policy_test_object(policy_test_get(""), 200, fields, "body", policy_test_minute())?
-    assert o.head.to_str()? == "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nLast-Modified: then\r\nX-Kept: 1\r\nContent-Length: 4\r\n"
+    assert o.head.to_str()? == "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nLast-Modified: then\r\nX-Kept: 1\r\nAccept-Ranges: bytes\r\nContent-Length: 4\r\n"
     assert o.etag == "\"v\"" && o.last_modified == "then"
     assert o.body.to_str()? == "body"
 }
@@ -275,24 +288,24 @@ test "policy: HEAD keeps the origin's length, a stored GET gets its own" {
     assert unknown.head.to_str()? == "HTTP/1.1 200 OK\r\n"
     // A HEAD that missed: the origin was asked with GET.
     let filled = policy_test_object(rx, 200, "", "abc", policy_test_minute())?
-    assert filled.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n"
+    assert filled.head.to_str()? == "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 3\r\n"
     let empty = policy_test_object(rx, 200, "", "", policy_test_minute())?
-    assert empty.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+    assert empty.head.to_str()? == "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 0\r\n"
 }
 
 test "policy: the written head says where it came from" {
     let o = policy_test_object(policy_test_get(""), 200, "", "x", .None)?
     let stored: str = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
-    assert policy_test_written(o, .Hit, true, false)? == "${stored}Age: 7\r\nX-Cache: HIT\r\n\r\n"
-    assert policy_test_written(o, .Stale, true, false)? == "${stored}Age: 7\r\nX-Cache: STALE\r\n\r\n"
-    assert policy_test_written(o, .Miss, true, false)? == "${stored}X-Cache: MISS\r\n\r\n"
-    assert policy_test_written(o, .Pass, false, false)? == "${stored}X-Cache: PASS\r\nConnection: close\r\n\r\n"
+    assert policy_test_written(o, .Hit, true, .Whole)? == "${stored}Age: 7\r\nX-Cache: HIT\r\n\r\n"
+    assert policy_test_written(o, .Stale, true, .Whole)? == "${stored}Age: 7\r\nX-Cache: STALE\r\n\r\n"
+    assert policy_test_written(o, .Miss, true, .Whole)? == "${stored}X-Cache: MISS\r\n\r\n"
+    assert policy_test_written(o, .Pass, false, .Whole)? == "${stored}X-Cache: PASS\r\nConnection: close\r\n\r\n"
 }
 
 test "policy: a 304 head keeps only the validators, caching headers and cookies" {
     let fields: str = "Content-Type: a\r\nETag: \"v\"\r\nLast-Modified: then\r\nCache-Control: max-age=1\r\nExpires: 0\r\nVary: X-A\r\nDate: now\r\nSet-Cookie: s=1\r\nX-Other: 1\r\n"
     let o = policy_test_object(policy_test_get(""), 200, fields, "x", .None)?
-    assert policy_test_written(o, .Miss, true, true)? == "HTTP/1.1 304 Not Modified\r\nETag: \"v\"\r\nLast-Modified: then\r\nCache-Control: max-age=1\r\nExpires: 0\r\nVary: X-A\r\nDate: now\r\nSet-Cookie: s=1\r\nX-Cache: MISS\r\n\r\n"
+    assert policy_test_written(o, .Miss, true, .NotModified)? == "HTTP/1.1 304 Not Modified\r\nETag: \"v\"\r\nLast-Modified: then\r\nCache-Control: max-age=1\r\nExpires: 0\r\nVary: X-A\r\nDate: now\r\nSet-Cookie: s=1\r\nX-Cache: MISS\r\n\r\n"
 }
 
 test "policy: If-None-Match compares weakly, over lists and `*`" {
@@ -332,4 +345,115 @@ test "policy: an error answer carries its own length" {
     let o = error_object(502, 5)
     assert o.head.to_str()? == "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 16\r\n"
     assert o.body.to_str()? == "502 Bad Gateway\n"
+}
+
+test "policy: a streamed head tells the length only when it is known" {
+    let known = policy_test_streamed(policy_test_get(""), 200, "content-length: 9\r\n", .Some(9), .None)?
+    assert known.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n"
+    let unknown = policy_test_streamed(policy_test_get(""), 200, "Transfer-Encoding: chunked\r\n", .None, .None)?
+    assert unknown.head.to_str()? == "HTTP/1.1 200 OK\r\n"
+    // A HEAD that misses is asked as a GET, whose length is the real one.
+    let rx: str = "HEAD /p HTTP/1.1\r\nHost: a\r\n\r\n"
+    let asked = policy_test_streamed(rx, 200, "Content-Length: 9\r\n", .Some(9), policy_test_minute())?
+    assert asked.head.to_str()? == "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 9\r\n"
+    let unchanged = policy_test_streamed(policy_test_get(""), 304, "Content-Length: 9\r\n", .Some(0), .None)?
+    assert unchanged.head.to_str()? == "HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n"
+}
+
+test "policy: a streamed object gets its length at the end, once" {
+    let unknown = policy_test_streamed(policy_test_get(""), 404, "ETag: \"v\"\r\n", .None, policy_test_minute())?
+    let whole = with_length(move unknown, policy_test_bytes("abc"))
+    assert whole.head.to_str()? == "HTTP/1.1 404 Not Found\r\nETag: \"v\"\r\nContent-Length: 3\r\n"
+    assert whole.body.to_str()? == "abc" && whole.etag == "\"v\"" && whole.fresh_until_ms == 160_000
+    let known = policy_test_streamed(policy_test_get(""), 404, "", .Some(3), policy_test_minute())?
+    assert with_length(move known, policy_test_bytes("abc")).head.to_str()? == "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n"
+    let none = policy_test_streamed(policy_test_get(""), 204, "", .None, policy_test_minute())?
+    assert with_length(move none, std.bytes.Bytes.new()).head.to_str()? == "HTTP/1.1 204 No Content\r\n"
+    let same = policy_test_streamed(policy_test_get(""), 304, "ETag: \"v\"\r\n", .None, .None)?
+    assert with_length(move same, std.bytes.Bytes.new()).head.to_str()? == "HTTP/1.1 304 Not Modified\r\nETag: \"v\"\r\n"
+}
+
+test "policy: each framing adds only its own header" {
+    let o = policy_test_streamed(policy_test_get(""), 200, "", .None, .None)?
+    let head: str = "HTTP/1.1 200 OK\r\nX-Cache: PASS\r\n"
+    assert policy_test_written(o, .Pass, true, .Whole, .Chunked)? == "${head}Transfer-Encoding: chunked\r\n\r\n"
+    assert policy_test_written(o, .Pass, false, .Whole, .Chunked)? == "${head}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    assert policy_test_written(o, .Pass, true, .Whole, .Close)? == "${head}Connection: close\r\n\r\n"
+    assert policy_test_written(o, .Pass, false, .Whole, .Close)? == "${head}Connection: close\r\n\r\n"
+    assert policy_test_written(o, .Pass, false, .Whole, .Stream)? == "$head\r\n"
+}
+
+test "policy: only stored 200s say they take ranges, unless the origin spoke" {
+    let quiet = policy_test_object(policy_test_get(""), 200, "accept-ranges: none\r\n", "x", policy_test_minute())?
+    assert quiet.head.to_str()? == "HTTP/1.1 200 OK\r\naccept-ranges: none\r\nContent-Length: 1\r\n"
+    let gone = policy_test_object(policy_test_get(""), 404, "", "x", policy_test_minute())?
+    assert gone.head.to_str()? == "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\n"
+}
+
+test "policy: a 206 head keeps the stored headers and tells its part" {
+    let fields: str = "Content-Type: a\r\nETag: \"v\"\r\nContent-Range: bytes 0-0/1\r\n"
+    let o = policy_test_object(policy_test_get(""), 200, fields, "0123456789", policy_test_minute())?
+    let part = Span { from: 2, to: 5, of: 10 }
+    assert policy_test_written(o, .Hit, true, .Part(part))? == "HTTP/1.1 206 Partial Content\r\nContent-Type: a\r\nETag: \"v\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 2-4/10\r\nContent-Length: 3\r\nAge: 7\r\nX-Cache: HIT\r\n\r\n"
+}
+
+test "policy: a 416 head tells the size and has no body" {
+    let o = policy_test_object(policy_test_get(""), 200, "Content-Type: a\r\n", "0123456789", policy_test_minute())?
+    assert policy_test_written(o, .Miss, false, .Unsatisfiable)? == "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nX-Cache: MISS\r\nConnection: close\r\n\r\n"
+}
+
+test "policy: a CR alone neither ends a line nor stops the server" {
+    let trap = policy_test_bytes("GET / HTTP/1.1\r\nHost: a\r\nX: a\r\r\n\r\n")
+    let whole = trap.len()
+    assert mark_secure(mut trap, 0, whole) == trap.len()
+    let split = policy_test_bytes("GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: http\rZ\r\nB: 1\r\n\r\n")
+    let all = split.len()
+    let _ = mark_secure(mut split, 0, all)
+    assert split.to_str()? == "GET / HTTP/1.1\r\nHost: a\r\nB: 1\r\nX-Forwarded-Proto: https\r\n\r\n"
+}
+
+/// Marks a head that has other bytes before and behind it, and gives what became of the head.
+priv fn policy_test_secured(rx: str) -> str fails { std.Malformed, std.NotFound } {
+    let behind: str = "GET /next HTTP/1.1\r\nX-Forwarded-Proto: http\r\n\r\n"
+    let all = policy_test_bytes("before\r\n$rx$behind")
+    let end = mark_secure(mut all, 8, rx.len())
+    let text: str = all.to_str()?
+    assert text[0..8] == "before\r\n"
+    assert text[8 + end..] == behind
+    let out: str = text[8..8 + end].clone()
+    // Still the same request for whoever reads it next.
+    let was = policy_test_head(rx)?
+    let now = policy_test_head(out)?
+    assert now.headers.off.to_u64() + now.headers.len.to_u64() + 2 == end
+    assert http.target(out, now) == http.target(rx, was) && now.method == was.method
+    assert now.content_length == was.content_length && now.keep_alive == was.keep_alive && now.header_mask == was.header_mask
+    // Marking again changes nothing.
+    let again = policy_test_bytes(out)
+    assert mark_secure(mut again, 0, end) == end && again.to_str()? == out
+    out
+}
+
+test "policy: a request over TLS says https once, whatever the client sent" {
+    let marked: str = "GET /p HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\n\r\n"
+    assert policy_test_secured(policy_test_get(""))? == marked
+    assert policy_test_secured(policy_test_get("X-Forwarded-Proto: http\r\n"))? == marked
+    assert policy_test_secured(policy_test_get("x-forwarded-proto:\r\n"))? == marked
+    assert policy_test_secured(policy_test_get("X-Forwarded-Proto: http\r\nX-FORWARDED-PROTO: a, b\r\nx-forwarded-proto: https\r\n"))? == marked
+    assert policy_test_secured("GET /p HTTP/1.1\r\nX-Forwarded-Proto: http\r\nHost: a\r\nX-Forwarded-Proto: http\r\nRange: bytes=0-1\r\nContent-Length: 4\r\n\r\n")?
+        == "GET /p HTTP/1.1\r\nHost: a\r\nRange: bytes=0-1\r\nContent-Length: 4\r\nX-Forwarded-Proto: https\r\n\r\n"
+    assert policy_test_secured("GET / HTTP/1.0\r\n\r\n")? == "GET / HTTP/1.0\r\nX-Forwarded-Proto: https\r\n\r\n"
+}
+
+test "policy: Connection cannot keep the https mark from the origin" {
+    let sent: [str; 3] = ["X-Forwarded-Proto", "close, x-forwarded-proto ,X-A", "x-a,X-FORWARDED-PROTO,x-forwarded-proto, close"]
+    for list in sent {
+        let rx = policy_test_secured(policy_test_get("Connection: $list\r\nX-Forwarded-Proto: http\r\nX-A: 1\r\n"))?
+        let head = policy_test_head(rx)?
+        assert route_of(rx, head, policy_test_settings()) == .Cached
+        let tx = std.bytes.Bytes.new()
+        write_request(mut tx, rx, head, "", false, "")
+        let request: str = tx.to_str()?
+        assert request.contains("\r\nX-Forwarded-Proto: https\r\n")
+        assert request.contains("X-A") == (list == "X-Forwarded-Proto")
+    }
 }

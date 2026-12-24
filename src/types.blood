@@ -6,6 +6,10 @@ pub struct Settings {
     pub listen: std.sys.SocketAddr
     pub admin: std.sys.SocketAddr
     pub origin: std.sys.SocketAddr
+    pub tls_listen: Option<std.sys.SocketAddr> = .None
+    /// PEM files, for `tls_listen` only.
+    pub cert: str = ""
+    pub key: str = ""
     pub workers: u64
     pub max_bytes: u64 = 1_073_741_824
     pub max_object: u64 = 8_388_608
@@ -30,7 +34,7 @@ pub struct VaryOn {
 pub struct Object {
     pub status: u16
     /// The status line and the end-to-end headers, each ended by CRLF, without `Age`,
-    /// `Connection`, `X-Cache` or the blank line.
+    /// `Connection`, `X-Cache` or the blank line. No `Content-Length` while a streamed body's is unknown.
     pub head: std.bytes.Bytes
     pub body: std.bytes.Bytes
     pub etag: str
@@ -39,6 +43,8 @@ pub struct Object {
     pub born_ms: u64
     pub fresh_until_ms: u64
     pub stale_until_ms: u64
+    /// Who keeps it in memory: see `hold_object`.
+    pub holds: Atomic<u64>
 }
 
 /// How long a response may be served: `age_ms` is how old it was on arrival.
@@ -84,4 +90,36 @@ pub enum Source {
     Stale
     Miss
     Pass
+}
+
+/// The bytes `from..to` of a body of `of` bytes, never empty.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+    pub of: u64
+}
+
+/// Which answer an object gives to one request.
+@derive(Copy, Eq, Show)
+pub enum Form {
+    Whole
+    /// 304, no body.
+    NotModified
+    /// 206.
+    Part(Span)
+    /// 416, no body.
+    Unsatisfiable
+}
+
+/// How the client learns where a body ends.
+@derive(Copy, Eq, Show)
+pub enum Framed {
+    /// By the `Content-Length` of the object, or of the form.
+    Length
+    Chunked
+    /// By the end of the connection.
+    Close
+    /// By the HTTP/2 stream.
+    Stream
 }

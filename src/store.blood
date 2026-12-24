@@ -5,6 +5,8 @@ priv const STORE_SHARDS: u64 = 64
 priv const STORE_VARIANTS: u64 = 16
 priv const STORE_OVERHEAD: u64 = 256
 priv const STORE_NIL: u64 = std.u64.MAX
+/// What the cache adds to `Object.holds`; each half-sent answer adds 1.
+priv const STORE_KEPT: u64 = 4_294_967_296
 /// After a failed fetch, a stale object is served this long before the next refresh.
 priv const STORE_RETRY_MS: u64 = 1_000
 
@@ -45,6 +47,9 @@ pub struct Store {
     shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>>
     key: std.crypto.SipKey
     skip_ms: u64
+    /// Bytes of the objects that half-sent answers hold and the cache does not, each counted once. Signed: two
+    /// threads may add and take away in the wrong order for a moment.
+    pub loose: Shared<Atomic<i64>>
 }
 
 pub linear enum Found {
@@ -82,18 +87,19 @@ pub fn Store.open(s: Settings) -> Store needs { std.sys.Random } fails { std.sys
             evicted: 0,
         })))
     }
-    Store { shards, key, skip_ms: s.skip_ms }
+    Store { shards, key, skip_ms: s.skip_ms, loose: Shared.new_atomic<i64>(0) }
 }
 
 pub fn Store.close(move st: Store) {
-    let Store { shards, .. } = move st
+    let Store { shards, loose, .. } = move st
     shards.drain_with { move p =>
         let StoreShard { slab, .. } = Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
         slab.drain_with { move e =>
             let StoreEntry { variants, .. } = move e
-            store_release(move variants)
+            store_release(loose, move variants)
         }
     }
+    loose.release_atomic()
 }
 
 pub fn Store.find(st: Store, key: [u8], rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
@@ -105,7 +111,7 @@ pub fn Store.find(st: Store, key: [u8], rx: [u8], head: http.RequestHead, waiter
         store_expire(mut sh, i, now_ms, mut dead)
         store_answer(mut sh, i, accepted, rx, head, waiter, now_ms)
     }
-    store_release(move dead)
+    store_release(st.loose, move dead)
     found
 }
 
@@ -114,16 +120,15 @@ pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> 
     let size = store_size(object, key.len())
     let skip_until = now_ms.saturating_add(st.skip_ms)
     let dead: Vec<Shared<Object>> = Vec.new_linear()
+    store_weigh(st.loose, object, STORE_KEPT, true)
     let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_lookup(sh, key)
-        if i == STORE_NIL {
-            []
-        } else {
-            if !sh.slab[i].purged { store_put(mut sh, i, object, size, skip_until, mut dead) }
-            store_finish(mut sh, i, 0)
-        }
+        let kept = i != STORE_NIL && !sh.slab[i].purged && store_put(mut sh, i, object, size, skip_until, mut dead)
+        // Counted as kept above, and never was.
+        if !kept { dead.push_linear(object.share()) }
+        if i == STORE_NIL { [] } else { store_finish(mut sh, i, 0) }
     }
-    store_release(move dead)
+    store_release(st.loose, move dead)
     waiters
 }
 
@@ -144,7 +149,7 @@ pub fn Store.skip(st: Store, key: [u8], refresh: bool, now_ms: u64) -> Vec<Waite
             store_finish(mut sh, i, 0)
         }
     }
-    store_release(move dead)
+    store_release(st.loose, move dead)
     waiters
 }
 
@@ -165,7 +170,7 @@ pub fn Store.purge(st: Store, key: [u8]) -> bool {
         let i = store_lookup(sh, key)
         if i == STORE_NIL { false } else { store_purge_entry(mut sh, i, mut dead) }
     }
-    store_release(move dead)
+    store_release(st.loose, move dead)
     had
 }
 
@@ -178,7 +183,7 @@ pub fn Store.purge_all(st: Store) {
             let live: Vec<u64> = std.slice.to_vec(sh.index.values_view())
             for i in live { let _ = store_purge_entry(mut sh, i, mut dead) }
         }
-        store_release(move dead)
+        store_release(st.loose, move dead)
     }
 }
 
@@ -198,8 +203,33 @@ priv fn store_shard(st: Store, key: [u8]) -> u64 {
     (st.key.hash13(key) >> 32) % STORE_SHARDS
 }
 
-priv fn store_release(move dead: Vec<Shared<Object>>) {
-    dead.drain_with { move o => o.release() }
+/// For what the cache no longer has.
+priv fn store_release(loose: Shared<Atomic<i64>>, move dead: Vec<Shared<Object>>) {
+    dead.drain_with { move o =>
+        store_weigh(loose, o, STORE_KEPT, false)
+        o.release()
+    }
+}
+
+/// One more half-sent answer holds `o`, and `let_go_object`: one less. Whoever moves `Object.holds` in or out
+/// of "answers only" sees it in the value it replaced, so each object is in `Store.loose` once or not at all.
+pub fn hold_object(loose: Shared<Atomic<i64>>, o: Shared<Object>) { store_weigh(loose, o, 1, true) }
+pub fn let_go_object(loose: Shared<Atomic<i64>>, o: Shared<Object>) { store_weigh(loose, o, 1, false) }
+
+/// Whether only half-sent answers keep it in memory.
+pub fn is_loose(o: Shared<Object>) -> bool { o.with { x => store_loose(x.holds.load(std.sync.Ordering.Relaxed)) } }
+
+priv fn store_loose(holds: u64) -> bool { holds > 0 && holds < STORE_KEPT }
+
+priv fn store_weigh(loose: Shared<Atomic<i64>>, o: Shared<Object>, by: u64, more: bool) {
+    let order = std.sync.Ordering.AcqRel
+    o.with { x =>
+        let was = if more { x.holds.fetch_add(by, order) } else { x.holds.fetch_sub(by, order) }
+        let now = if more { was + by } else { was - by }
+        let size = x.body.cap().to_i64()
+        if store_loose(now) && !store_loose(was) { let _ = loose.with { sum => sum.fetch_add(size, order) } }
+        if store_loose(was) && !store_loose(now) { let _ = loose.with { sum => sum.fetch_sub(size, order) } }
+    }
 }
 
 /// What one variant holds in memory: the client picks the vary values, so they count too.
@@ -358,8 +388,8 @@ priv fn store_vary_eq(a: Vec<VaryOn>, b: Vec<VaryOn>) -> bool {
     true
 }
 
-/// Adds a variant. The entry is still marked as fetching, so eviction keeps its slot.
-priv fn store_put(mut sh: StoreShard, i: u64, object: Shared<Object>, size: u64, skip_until_ms: u64, mut dead: Vec<Shared<Object>>) {
+/// Adds a variant, or answers `false`. The entry is still marked as fetching, so eviction keeps its slot.
+priv fn store_put(mut sh: StoreShard, i: u64, object: Shared<Object>, size: u64, skip_until_ms: u64, mut dead: Vec<Shared<Object>>) -> bool {
     let j = sh.slab[i].variants.len()
     while j > 0 {
         j -= 1
@@ -368,7 +398,7 @@ priv fn store_put(mut sh: StoreShard, i: u64, object: Shared<Object>, size: u64,
     // Too big to ever fit: uncacheable, so that requests for it do not queue behind each other.
     if size > sh.max_bytes {
         store_mark_skip(mut sh, i, skip_until_ms, mut dead)
-        return
+        return false
     }
     if sh.slab[i].variants.len() == STORE_VARIANTS { store_drop_variant(mut sh, i, 0, mut dead) }
     store_account(mut sh, i)
@@ -377,6 +407,7 @@ priv fn store_put(mut sh: StoreShard, i: u64, object: Shared<Object>, size: u64,
     sh.objects += 1
     sh.slab[i].skip_until_ms = 0
     store_account(mut sh, i)
+    true
 }
 
 priv fn store_mark_skip(mut sh: StoreShard, i: u64, until_ms: u64, mut dead: Vec<Shared<Object>>) {

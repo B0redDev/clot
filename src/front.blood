@@ -1,0 +1,516 @@
+/// The TLS side of a client connection, as pure state: ciphertext in, requests written as HTTP/1.1 out,
+/// and answers written as an HTTP/1.1 head plus body bytes back in. HTTP/2 streams look like HTTP/1.1 clients.
+namespace clot
+
+/// Ciphertext that may wait before `send` answers 0, and the room below which it is not worth sending.
+priv const FRONT_OUT: u64 = 65_536
+priv const FRONT_ROOM: u64 = 4_096
+/// Past this the peer makes Clot talk (pings, settings, window updates) without reading it.
+priv const FRONT_FLOOD: u64 = 262_144
+/// Requests that may wait in `next`, less what one record can hold.
+priv const FRONT_UNREAD: u64 = 1_032_192
+/// The buffer an idle connection may keep, and the events.
+priv const FRONT_KEEP: u64 = 4_096
+priv const FRONT_KEEP_EVENTS: u64 = 64
+/// A record holds the frame headers of a chunk and of the end of its stream besides the chunk.
+priv const FRONT_CHUNK: u64 = 16_366
+/// What framing and sealing one chunk can add to it.
+priv const FRONT_COST: u64 = 96
+/// What a head can grow by as HPACK.
+priv const FRONT_HEAD_COST: u64 = 1_024
+priv const FRONT_H2: http.H2Config = http.H2Config {
+    mode: .Streaming,
+    max_streams: 128,
+    max_header_list: 16_384,
+    max_header_fields: 256,
+    max_send_header_list: 262_144,
+    // The 1,024 lines an origin may send, and what Clot adds.
+    max_send_header_fields: 1_040,
+}
+/// Not for an HTTP/2 answer. The library refuses them all, `host` when it is no valid authority.
+priv const FRONT_HOP: [str; 7] = ["connection", "host", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade"]
+
+pub enum FrontEvent {
+    /// A new stream: 0 for an HTTP/1.1 connection, else the HTTP/2 stream id.
+    Open(u32)
+    /// More bytes of its request, as HTTP/1.1.
+    Request { stream: u32, bytes: std.bytes.Bytes }
+    /// Reset or refused before its answer was complete: forget it.
+    Gone(u32)
+}
+
+/// An HTTP/2 stream whose answer is not complete.
+@derive(Copy)
+priv struct FrontStream {
+    id: u32
+    /// Its request body has a `Content-Length`; else it is written in chunks.
+    sized: bool
+    /// Its request is complete.
+    ended: bool
+    /// Its final head is sent, so only body bytes are left and they need credit.
+    begun: bool
+    /// Its answer is a 205, which has no body whatever the origin sent.
+    mute: bool
+    /// Its place among the streams turned away for want of room or credit, or 0.
+    ticket: u64
+}
+
+pub linear struct Front {
+    /// The handshake until it is done, then the session: at most one of them.
+    priv shaking: Vec<tls.ServerHandshake>
+    priv session: Vec<tls.Session>
+    /// Empty for HTTP/1.1.
+    priv conn: Vec<http.H2Conn>
+    priv sip: std.crypto.SipKey
+    /// The peer sent `close_notify`.
+    priv deaf: bool
+    priv streams: Vec<FrontStream>
+    priv tickets: u64
+    priv events: Vec<FrontEvent>
+    priv taken: u64
+    priv unread: u64
+    /// Ciphertext, of which `gone` bytes were sent.
+    priv out: std.bytes.Bytes
+    priv gone: u64
+}
+
+pub fn front_server(chain_pem: [u8], key_pem: [u8]) -> tls.TlsServer fails { tls.ServerConfigError } {
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity.from_pem(chain_pem, key_pem, [])?],
+        fallback: .Some(0),
+        alpn: ["h2", "http/1.1"],
+    })?
+}
+
+/// `seed`: 32 fresh random bytes.
+pub fn Front.new(server: tls.TlsServer, seed: [u8; 32], sip: std.crypto.SipKey) -> Front {
+    let shaking: Vec<tls.ServerHandshake> = Vec.new_linear()
+    shaking.push_linear(server.handshake(seed))
+    Front {
+        shaking,
+        session: Vec.new_linear(),
+        conn: [],
+        sip,
+        deaf: false,
+        streams: [],
+        tickets: 0,
+        events: [],
+        taken: 0,
+        unread: 0,
+        out: std.bytes.Bytes.new(),
+        gone: 0,
+    }
+}
+
+/// Takes every whole record from `rx`. `false`: the connection is over, once `output` is sent; no `Gone` is
+/// reported for its streams. Drain `next` after each call: with 1 MiB of requests waiting there it takes nothing.
+/// After the peer's `close_notify` it answers `true` and drops what comes: see `read_closed`.
+pub fn Front.feed(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
+    if f.shaking.len_linear() > 0 {
+        if !front_shake(mut f, mut rx) { return false }
+        if f.shaking.len_linear() > 0 { return true }
+    }
+    if !front_alive(f) { return false }
+    if f.deaf { rx.clear() }
+    let plain = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let ok = true
+    while ok && !f.deaf && f.unread + plain.len() < FRONT_UNREAD {
+        match try f.session[0].open(mut rx, mut plain, mut f.out) {
+            .Ok(opened) => match opened {
+                .NeedMore => break,
+                .Data => (),
+                .Handled => (),
+                .PeerClosed => f.deaf = true,
+            },
+            .Err(_) => ok = false,
+        }
+        if f.conn.len() > 0 && !plain.is_empty() {
+            ok = front_frames(mut f, plain.view_of(), mut wire) && ok
+            plain.clear()
+        }
+    }
+    if f.conn.len() == 0 && !plain.is_empty() {
+        f.unread += plain.len()
+        f.events.push(.Request { stream: 0, bytes: move plain })
+    }
+    front_seal(mut f, wire.view_of(), "")
+    if ok && front_pending(f) <= FRONT_FLOOD { return true }
+    f.finish()
+    false
+}
+
+/// The peer sends nothing more, but may still read (RFC 8446 §6.1): requests that are whole can be answered, the
+/// others never will be, nor will an HTTP/2 stream get more credit. `finish` once nothing is left to send.
+pub fn Front.read_closed(f: Front) -> bool { f.deaf }
+
+/// What happened, in order; `None` when nothing is left.
+pub fn Front.next(mut f: Front) -> Option<FrontEvent> {
+    if f.taken == f.events.len() {
+        if f.events.cap() > FRONT_KEEP_EVENTS { f.events = [] } else { f.events.clear() }
+        f.taken = 0
+        f.unread = 0
+        return .None
+    }
+    let at = f.taken
+    f.taken += 1
+    .Some(std.mem.replace(mut f.events[at], .Gone(0)))
+}
+
+/// Sends an answer, or a part of it: an HTTP/1.1 head, then body bytes. Answers how many bytes were accepted,
+/// 0 when there is no room or no credit now, `None` when the stream is gone. `last`: these bytes end the answer;
+/// once all of them are accepted the stream is forgotten. With no bytes at all `last` is always accepted.
+///
+/// On HTTP/2 a head goes whole or not at all, a 1xx head goes alone, and a stream turned away for want of room
+/// or credit goes before whoever comes later: when `output` drains or credit comes, offer every waiting stream
+/// until none is accepted.
+pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool) -> Option<u64> {
+    if !front_alive(f) { return .None }
+    if f.conn.len() == 0 { return front_send_plain(mut f, stream, head, body) }
+    let .Some(i) = front_find(f, stream) else { return .None }
+    let some = head.len() > 0 || body.len() > 0
+    if some {
+        let room = front_room(f)
+        let crowded = head.len() > 0 && head.len() + FRONT_HEAD_COST > room && front_pending(f) > 0
+        if room == 0 || crowded || front_elder(f, i) {
+            front_queue(mut f, i)
+            return .Some(0)
+        }
+    }
+    let wire = std.bytes.Bytes.new()
+    let took: Option<u64> = try { .Some(front_answer(mut f, i, head, body, last, mut wire)?) } catch {
+        http.H2Error { .. } => .None,
+    }
+    if took is .None { front_reset(mut f, stream, .Internal, mut wire) }
+    if took is .Some(n) && some && front_find(f, stream) is .Some(j) {
+        // Only body bytes use up a turn: a stream without credit keeps its place.
+        if n > head.len() || body.len() == 0 { f.streams[j].ticket = 0 } else { front_queue(mut f, j) }
+    }
+    front_seal(mut f, wire.view_of(), "")
+    took
+}
+
+/// Ends a stream whose answer cannot be completed: a reset, or for an HTTP/1.1 connection its end
+/// without `close_notify`, which tells the peer that something is missing.
+pub fn Front.abort(mut f: Front, stream: u32) {
+    if !front_alive(f) { return }
+    if f.conn.len() == 0 {
+        f.session[0].mark_failed()
+        return
+    }
+    let wire = std.bytes.Bytes.new()
+    front_reset(mut f, stream, .Internal, mut wire)
+    front_seal(mut f, wire.view_of(), "")
+}
+
+pub fn Front.is_h2(f: Front) -> bool { f.conn.len() > 0 }
+
+/// Ciphertext to send.
+pub fn Front.output(f: Front) -> [u8] { f.out.view_of()[f.gone..f.out.len()] }
+
+/// The first `n` bytes of `output` were sent.
+pub fn Front.sent(mut f: Front, n: u64) {
+    let left = front_pending(f)
+    if n >= left {
+        f.gone = 0
+        if f.out.cap() > FRONT_KEEP { f.out = std.bytes.Bytes.new() } else { f.out.clear() }
+        return
+    }
+    f.gone += n
+    if f.gone >= left - n {
+        f.out.consume(f.gone)
+        f.gone = 0
+    }
+}
+
+/// Ends the connection cleanly: GOAWAY and `close_notify` after what is queued.
+pub fn Front.finish(mut f: Front) {
+    if f.shaking.len_linear() > 0 { front_drop_handshake(mut f) }
+    if !front_alive(f) { return }
+    if f.conn.len() > 0 {
+        let wire = std.bytes.Bytes.new()
+        f.conn[0].drain(mut wire)
+        front_seal(mut f, wire.view_of(), "")
+    }
+    f.session[0].close_notify_in_place(mut f.out)
+}
+
+/// Wipes the keys of the session. Copies the library leaves behind when a handshake or a session moves, on the
+/// stack and in the freed buffer of `shaking`, are not wiped: it has no handshake step in place.
+pub fn Front.close(move f: Front) {
+    // In place first: `abort` only wipes the copy it is given.
+    if f.session.len_linear() > 0 { f.session[0].mark_failed() }
+    let Front { shaking, session, .. } = move f
+    shaking.drain_with { move hs => let _ = hs.abort() }
+    session.drain_with { move s => s.abort() }
+}
+
+// ---- TLS
+
+priv fn front_alive(f: Front) -> bool { f.session.len_linear() > 0 && f.session.view_linear()[0].is_alive() }
+
+/// `false` when the handshake failed; its alert is in `out`.
+priv fn front_shake(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
+    let hs = f.shaking.pop_linear() ?? return false
+    let step = hs.step(mut rx, mut f.out) ?? return false
+    match move step {
+        .NeedMore { hs } => f.shaking.push_linear(move hs),
+        .Established { session, peer } => {
+            f.session.push_linear(move session)
+            if peer.alpn is .Some(name) && name == "h2" {
+                let wire = std.bytes.Bytes.new()
+                f.conn.push(http.H2Conn.open_with_key(.Server, FRONT_H2, f.sip, mut wire))
+                front_seal(mut f, wire.view_of(), "")
+            } else {
+                f.events.push(.Open(0))
+            }
+        },
+    }
+    true
+}
+
+priv fn front_drop_handshake(mut f: Front) {
+    let hs = f.shaking.pop_linear() ?? return
+    let _ = hs.abort()
+}
+
+priv fn front_seal(mut f: Front, head: [u8], body: [u8]) {
+    if head.len() + body.len() == 0 { return }
+    f.out.reserve(tls.sealed_len(head.len() + body.len()))
+    let _ = f.session[0].seal_pair(head, body, mut f.out)
+}
+
+priv fn front_pending(f: Front) -> u64 { f.out.len() - f.gone }
+
+priv fn front_room(f: Front) -> u64 {
+    let room = FRONT_OUT.saturating_sub(front_pending(f))
+    if room < FRONT_ROOM { 0 } else { room }
+}
+
+priv fn front_send_plain(mut f: Front, stream: u32, head: [u8], body: [u8]) -> Option<u64> {
+    if stream != 0 { return .None }
+    // Four records at most fit in the room.
+    let room = front_room(f).saturating_sub(4 * FRONT_COST)
+    let h = std.num.min(head.len(), room)
+    let b = std.num.min(body.len(), room - h)
+    front_seal(mut f, head[0..h], body[0..b])
+    .Some(h + b)
+}
+
+// ---- HTTP/2 streams
+
+priv fn front_find(f: Front, stream: u32) -> Option<u64> {
+    for i in 0..f.streams.len() { if f.streams[i].id == stream { return .Some(i) } }
+    .None
+}
+
+priv fn front_forget(mut f: Front, i: u64) { let _ = f.streams.swap_remove(i) ?? return }
+
+priv fn front_reset(mut f: Front, stream: u32, code: http.H2Code, mut wire: std.bytes.Bytes) {
+    f.conn[0].reset(stream, code, mut wire)
+    if front_find(f, stream) is .Some(i) { front_forget(mut f, i) }
+}
+
+priv fn front_gone(mut f: Front, stream: u32) {
+    if front_find(f, stream) is .Some(i) {
+        front_forget(mut f, i)
+        f.events.push(.Gone(stream))
+    }
+}
+
+/// Flow control lets it send something.
+priv fn front_able(f: Front, i: u64) -> bool { !f.streams[i].begun || f.conn[0].send_credit(f.streams[i].id) > 0 }
+
+priv fn front_queue(mut f: Front, i: u64) {
+    if f.streams[i].ticket != 0 { return }
+    f.tickets += 1
+    f.streams[i].ticket = f.tickets
+}
+
+/// Whether another stream was turned away before this one and could send now.
+priv fn front_elder(f: Front, i: u64) -> bool {
+    let mine = f.streams[i].ticket
+    for j in 0..f.streams.len() {
+        let theirs = f.streams[j].ticket
+        if theirs != 0 && j != i && (mine == 0 || theirs < mine) && front_able(f, j) { return true }
+    }
+    false
+}
+
+// ---- HTTP/2 answers
+
+/// Leaves in `wire` only what is not sealed yet.
+priv fn front_answer(mut f: Front, i: u64, head: [u8], body: [u8], last: bool, mut wire: std.bytes.Bytes) -> u64 fails { http.H2Error } {
+    let id = f.streams[i].id
+    let over = false
+    if head.len() > 0 {
+        let (status, fields) = front_fields(head) ?? fail http.H2Error { stream: id, code: .Internal }
+        let final = status >= 200
+        f.streams[i].mute = status == 205
+        over = final && last && (body.len() == 0 || status == 205)
+        f.conn[0].send_headers(id, move fields, over, mut wire)?
+        if !final { return head.len() }
+        f.streams[i].begun = true
+    }
+    if f.streams[i].mute {
+        if last { front_end(mut f, i, over, mut wire)? }
+        return head.len() + body.len()
+    }
+    let at: u64 = 0
+    loop {
+        let credit = f.conn[0].send_credit(id)
+        let n = std.num.min(body.len() - at, if credit > 0 { credit.to_u64() } else { 0 })
+        n = std.num.min(n, FRONT_CHUNK.saturating_sub(wire.len()))
+        n = std.num.min(n, FRONT_OUT.saturating_sub(front_pending(f) + wire.len() + FRONT_COST))
+        if n > 0 { f.conn[0].send_data(id, body[at..at + n], false, mut wire)? }
+        at += n
+        if at == body.len() {
+            if last { front_end(mut f, i, over, mut wire)? }
+            break
+        }
+        if wire.is_empty() { break }
+        front_seal(mut f, wire.view_of(), "")
+        wire.clear()
+    }
+    head.len() + at
+}
+
+/// `over`: the head already said so.
+priv fn front_end(mut f: Front, i: u64, over: bool, mut wire: std.bytes.Bytes) fails { http.H2Error } {
+    let s = f.streams[i]
+    if !over { f.conn[0].send_data(s.id, "", true, mut wire)? }
+    // Nobody will read the rest of the request (RFC 9113 §8.1).
+    if s.ended { front_forget(mut f, i) } else { front_reset(mut f, s.id, .NoError, mut wire) }
+}
+
+/// The status and the HTTP/2 fields of an HTTP/1.1 head; `None` when it is not one whole head.
+priv fn front_fields(head: [u8]) -> Option<(u16, Vec<http.H2Field>)> {
+    if head.len() < 16 || !std.bytes.ends_with(head, "\r\n\r\n") { return .None }
+    // HTTP/2 stops at 599, and clients read anything above as a server error (RFC 9110 §15).
+    let code: [u8] = if head[9] > '5' && head[9] <= '9' { "502" } else { head[9..12] }
+    let status = http.h2.parse_status_bytes(code) ?? return .None
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", code)]
+    let end = head.len() - 2
+    let at = http.line_end_of(head, 0, end) + 2
+    while at < end {
+        let stop = http.line_end_of(head, at, end)
+        let colon = std.bytes.find_byte(head, at, stop, ':')
+        if colon == stop { return .None }
+        let name: Vec<u8> = Vec.with_capacity(colon - at)
+        for b in head[at..colon] { name.push(std.text.ascii_lower(b)) }
+        // Origins send a length even where the library, like RFC 9110 §8.6, forbids it.
+        let unsized = status < 200 || status == 204 || status == 205
+        if !front_hop(name.view_of()) && !(unsized && std.bytes.eq(name.view_of(), "content-length")) {
+            let value: Vec<u8> = []
+            value.push_bytes(std.bytes.trim_ascii(head[colon + 1..stop]))
+            fields.push(http.H2Field { name, value })
+        }
+        at = stop + 2
+    }
+    .Some((status, move fields))
+}
+
+priv fn front_hop(name: [u8]) -> bool {
+    for hop in FRONT_HOP { if std.bytes.eq(name, hop) { return true } }
+    false
+}
+
+// ---- HTTP/2 requests
+
+/// Reads frames; `false` when the connection is over.
+priv fn front_frames(mut f: Front, plain: [u8], mut wire: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    loop {
+        let got: Result<Option<http.H2StreamEvent>, http.H2Error> = try f.conn[0].receive_stream(plain, mut at, mut wire)
+        match move got {
+            .Err(e) => {
+                if e.stream == 0 { return false }
+                front_gone(mut f, e.stream)
+            },
+            .Ok(.None) => return true,
+            .Ok(.Some(ev)) => match move ev {
+                .Headers { stream, headers, end_stream } => front_request(mut f, stream, headers, end_stream),
+                .Data { stream, bytes, end_stream } => front_body(mut f, stream, move bytes, end_stream, mut wire),
+                .Trailers { stream, .. } => front_body(mut f, stream, [], true, mut wire),
+                .Reset { stream, .. } => front_gone(mut f, stream),
+                .Informational { .. } => (),
+                .GoAway { .. } => (),
+            },
+        }
+    }
+}
+
+/// The library has refused everything RFC 9113 §8 forbids, so names, values, method, path and authority hold no
+/// byte that could end a line, and `host` agrees with `:authority`.
+priv fn front_request(mut f: Front, stream: u32, headers: Vec<http.H2Field>, ended: bool) {
+    let method: u64 = 0
+    let path: u64 = 0
+    let host: Option<u64> = .None
+    let sized = false
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if h.named(":method") { method = i }
+        if h.named(":path") { path = i }
+        if h.named(":authority") || (h.named("host") && host is .None) { host = .Some(i) }
+        if h.named("content-length") { sized = true }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(512)
+    bytes.push_bytes(headers[method].value.view_of())
+    bytes.push_byte(' ')
+    bytes.push_bytes(headers[path].value.view_of())
+    bytes.push_str(" HTTP/1.1\r\n")
+    if host is .Some(i) { front_line(mut bytes, "Host", headers[i].value.view_of()) }
+    let cookies = false
+    for h in headers {
+        if h.named("cookie") { cookies = true; continue }
+        // The library answered `expect` itself; `te` is about this hop only.
+        if h.name.byte(0) == ':' || h.named("host") || h.named("te") || h.named("expect") { continue }
+        front_line(mut bytes, h.name.view_of(), h.value.view_of())
+    }
+    if cookies {
+        let first = true
+        for h in headers {
+            if !h.named("cookie") { continue }
+            bytes.push_str(if first { "Cookie: " } else { "; " })
+            bytes.push_bytes(h.value.view_of())
+            first = false
+        }
+        bytes.push_str("\r\n")
+    }
+    if !ended && !sized { bytes.push_str("Transfer-Encoding: chunked\r\n") }
+    bytes.push_str("\r\n")
+    f.streams.push(FrontStream { id: stream, sized, ended, begun: false, mute: false, ticket: 0 })
+    f.unread += bytes.len()
+    f.events.push(.Open(stream))
+    f.events.push(.Request { stream, bytes })
+}
+
+priv fn front_line(mut bytes: std.bytes.Bytes, name: [u8], value: [u8]) {
+    bytes.push_bytes(name)
+    bytes.push_str(": ")
+    bytes.push_bytes(value)
+    bytes.push_str("\r\n")
+}
+
+/// The library checks the length against `content-length`.
+priv fn front_body(mut f: Front, stream: u32, move data: Vec<u8>, ended: bool, mut wire: std.bytes.Bytes) {
+    let .Some(i) = front_find(f, stream) else { return }
+    f.streams[i].ended = ended
+    let n = data.len()
+    f.unread += n
+    // `FRONT_UNREAD` bounds what waits, so the credit goes back at once.
+    f.conn[0].release_stream_capacity_lazy(stream, n, mut wire) ?? ()
+    if f.streams[i].sized {
+        if n > 0 { f.events.push(.Request { stream, bytes: std.bytes.Bytes.from_vec(move data) }) }
+        return
+    }
+    let bytes = std.bytes.Bytes.with_capacity(n + 16)
+    if n > 0 {
+        bytes.push_hex(n, 1, .Lower)
+        bytes.push_str("\r\n")
+        bytes.push_bytes(data.view_of())
+        bytes.push_str("\r\n")
+    }
+    if ended { bytes.push_str("0\r\n\r\n") }
+    f.events.push(.Request { stream, bytes })
+}

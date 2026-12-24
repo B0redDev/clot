@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""End-to-end checks of the built binary (CLOT_BIN, default ./clot) against tests/origin.py."""
+"""End-to-end checks of the built binary (CLOT_BIN, default ./clot) against tests/origin.py.
+
+Arguments, if any, choose the checks: those with one of them in their name.
+"""
 
 import json
 import os
 import resource
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -15,11 +19,13 @@ from collections import namedtuple
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from origin import Origin
+from origin import Origin, noise
 
 BIN = os.environ.get("CLOT_BIN") or str(Path(__file__).resolve().parent.parent / "clot")
 HOST = "clot.test"
 FRESH = "Cache-Control: max-age=60"
+COOKIE = "Cookie: session=1"
+LIMIT_S = 150
 
 Response = namedtuple("Response", "status headers body")
 
@@ -40,14 +46,39 @@ def request(target, method="GET", headers=(), body=None, host=HOST):
     return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b"")
 
 
+def make_certificate(folder):
+    """A self-signed certificate and its key."""
+    cert, key = f"{folder}/cert.pem", f"{folder}/key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-days", "30", "-subj", f"/CN={HOST}", "-addext", f"subjectAltName=DNS:{HOST}",
+                    # openssl makes a CA by default, which Clot does not take for a server
+                    "-addext", "basicConstraints=critical,CA:FALSE",
+                    "-keyout", key, "-out", cert], check=True, capture_output=True)
+    return cert, key
+
+
+def tls_context(alpn=None):
+    context = ssl.create_default_context(cafile=cert)
+    if alpn:
+        context.set_alpn_protocols([alpn])
+    return context
+
+
 class Client:
-    def __init__(self, port, rcvbuf=None):
+    """A connection to `port`, or to the server under test the way its group of checks wants it."""
+
+    def __init__(self, port=None, tls=False, rcvbuf=None, alpn="http/1.1"):
+        if port is None:
+            port, tls = clot.front
         self.sock = socket.socket()
         if rcvbuf:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(5)
         self.sock.connect(("127.0.0.1", port))
+        if tls:
+            # an end without close_notify is an error: the reply may have been cut there
+            self.sock = tls_context(alpn).wrap_socket(self.sock, server_hostname=HOST, suppress_ragged_eofs=False)
         self.buf = bytearray()
         self.pause = 0
 
@@ -59,6 +90,11 @@ class Client:
 
     def send(self, data):
         self.sock.sendall(data)
+
+    def reset(self):
+        """Leaves with a RST, so the server sees an error, not a half-close."""
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.sock.close()
 
     def fill(self):
         time.sleep(self.pause)
@@ -74,50 +110,98 @@ class Client:
         del self.buf[:n]
         return out
 
-    def response(self, method="GET"):
-        while (end := self.buf.find(b"\r\n\r\n")) < 0:
+    def line(self, end=b"\r\n"):
+        while (at := self.buf.find(end)) < 0:
             self.fill()
-        status_line, *lines = self.take(end + 4)[:-4].decode("latin-1").split("\r\n")
-        status = int(status_line.split()[1])
-        headers = {}
-        for line in lines:
-            name, _, value = line.partition(":")
-            name, value = name.lower(), value.strip()
-            headers[name] = f"{headers[name]}, {value}" if name in headers else value
-        assert "transfer-encoding" not in headers, "Clot sent a Transfer-Encoding"
+        return self.take(at + len(end))[: -len(end)]
+
+    def head(self):
+        return parse_head(self.line(b"\r\n\r\n"))
+
+    def some(self, left):
+        """The next bytes, as they arrive, up to `left` of them."""
+        while left:
+            if not self.buf:
+                self.fill()
+            piece = self.take(min(left, len(self.buf)))
+            left -= len(piece)
+            yield piece
+
+    def body(self, status, headers, method="GET"):
+        """The body in pieces, as they arrive. EOFError when it ends before it should."""
         if method == "HEAD" or status in (204, 304):
-            body = b""
-        elif "content-length" in headers:
-            body = self.take(int(headers["content-length"]))
+            return
+        coding, length = headers.get("transfer-encoding"), headers.get("content-length")
+        if coding is not None:
+            eq((coding, length), ("chunked", None), "framing")
+            while size := int(self.line(), 16):
+                yield from self.some(size)
+                eq(self.take(2), b"\r\n", "end of a chunk")
+            eq(self.line(), b"", "end of the chunks")
+        elif length is not None:
+            yield from self.some(int(length))
         else:
             assert headers.get("connection") == "close", "response with no framing"
-            try:
-                while True:
+            while True:
+                if self.buf:
+                    yield self.take(len(self.buf))
+                try:
                     self.fill()
-            except EOFError:
-                body = self.take(len(self.buf))
-        return Response(status, headers, body)
+                except EOFError:
+                    return
+
+    def response(self, method="GET"):
+        status, headers = self.head()
+        return Response(status, headers, b"".join(self.body(status, headers, method)))
+
+
+def parse_head(head):
+    status_line, *lines = head.decode("latin-1").split("\r\n")
+    headers = {}
+    for line in lines:
+        name, _, value = line.partition(":")
+        name, value = name.lower(), value.strip()
+        headers[name] = f"{headers[name]}, {value}" if name in headers else value
+    return int(status_line.split()[1]), headers
+
+
+def read(pieces, n):
+    """The next `n` bytes of a body, and not one more."""
+    out = b""
+    while len(out) < n:
+        piece = next(pieces, None)
+        assert piece is not None, f"the body ended {n - len(out)} bytes early"
+        out += piece
+    eq(len(out), n, "bytes that could have arrived")
+    return out
 
 
 class Clot:
-    def __init__(self, origin_port, *extra, **popen):
+    def __init__(self, origin_port, *extra, tls=False, **popen):
         self.popen = popen
         self.port, self.admin = free_port(), free_port()
         self.args = [BIN, "--origin", f"127.0.0.1:{origin_port}", "--listen", f"127.0.0.1:{self.port}",
                      "--admin", f"127.0.0.1:{self.admin}", *extra]
-        self.log = tempfile.TemporaryFile()
+        self.ports = [self.port, self.admin]
+        # where Client connects when it is not told, and whether to speak TLS there
+        self.front = self.port, False
+        if tls:
+            self.front = free_port(), True
+            self.ports.append(self.front[0])
+            self.args += ["--tls-listen", f"127.0.0.1:{self.front[0]}", "--cert", cert, "--key", key]
         self.proc = None
 
     def start(self):
+        self.log = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(self.args, stdout=self.log, stderr=subprocess.STDOUT, **self.popen)
         deadline = time.monotonic() + 3
-        for port in (self.port, self.admin):
+        for port in self.ports:
             while True:
                 assert self.proc.poll() is None, f"clot exited with {self.proc.returncode}: {self.tail()}"
                 try:
                     socket.create_connection(("127.0.0.1", port), 1).close()
                     break
-                except ConnectionRefusedError:
+                except (ConnectionRefusedError, TimeoutError):
                     assert time.monotonic() < deadline, f"clot does not listen on {port}: {self.tail()}"
                     time.sleep(0.02)
 
@@ -136,7 +220,7 @@ def eq(got, want, what):
 
 
 def get(target, headers=(), method="GET", body=None, port=None):
-    with Client(port or clot.port) as c:
+    with Client(port) as c:
         c.send(request(target, method, headers, body))
         return c.response(method)
 
@@ -147,7 +231,7 @@ def cached(response, state, what):
 
 def burst(target, n, port=None):
     """n requests in flight at the same time, each on its own connection."""
-    clients = [Client(port or clot.port) for _ in range(n)]
+    clients = [Client(port) for _ in range(n)]
     try:
         for c in clients:
             c.send(request(target))
@@ -180,18 +264,324 @@ def miss_then_hit():
 
 def origin_framings():
     for mode in ("chunked", "close"):
-        t = url(f"/framing-{mode}", mode=mode, size=100_000, h=FRESH)
-        first, second = get(t), get(t)
-        cached(first, "MISS", mode)
-        cached(second, "HIT", mode)
-        eq((len(first.body), first.body == second.body), (100_000, True), f"{mode} body")
+        t = url(f"/framing-{mode}", mode=mode, size=100_000, noise=1, h=FRESH)
+        with Client() as c:
+            for state in ("MISS", "HIT"):
+                c.send(request(t))
+                r = c.response()
+                cached(r, state, mode)
+                assert r.body == noise(0, 100_000), f"{mode}, {state}: body of {len(r.body)} bytes differs"
+            eq(r.headers.get("content-length"), "100000", f"{mode}: length of the stored reply")
 
 
-def cut_body():
-    t = url("/cut", size=1000, cut=1, h=FRESH)
-    eq(get(t).status, 502, "first")
-    eq(get(t).status, 502, "second")
-    eq(count("/cut"), 2, "origin requests")
+def streamed_piece_by_piece():
+    size, pieces = 60_000, 4
+    each = size // pieces
+    for kind, headers, state in (("public", [], "MISS"), ("private", [COOKIE], "PASS")):
+        for mode in ("sized", "chunked"):
+            path = f"/stream-{kind}-{mode}"
+            t = url(path, gate=pieces, mode=mode, size=size, noise=1, h=FRESH)
+            with Client() as c:
+                c.send(request(t, headers=headers))
+                status, fields = c.head()
+                eq((status, fields.get("x-cache")), (200, state), path)
+                framing = fields.get("content-length"), fields.get("transfer-encoding")
+                eq(framing, (str(size), None) if mode == "sized" else (None, "chunked"), f"{path} framing")
+                body = c.body(status, fields)
+                for i in range(pieces):
+                    if i:
+                        origin.release(path)
+                    # the origin sends no more than this until it is released
+                    assert read(body, each) == noise(i * each, (i + 1) * each), f"{path}: piece {i} differs"
+                eq(next(body, None), None, f"{path}: after the last piece")
+                c.send(request(url("/after-stream")))
+                eq(c.response().status, 200, f"{path}: next request on the connection")
+            if kind == "public":
+                again = get(t)
+                cached(again, "HIT", path)
+                assert again.body == noise(0, size), f"{path}: the stored body differs"
+
+
+def http_1_0_client_of_a_stream():
+    path = "/stream-old"
+    t = url(path, gate=2, mode="chunked", size=20_000, noise=1, h=FRESH)
+    with Client() as c:
+        c.send(request(t).replace(b"HTTP/1.1", b"HTTP/1.0", 1))
+        status, fields = c.head()
+        eq((status, fields.get("transfer-encoding"), fields.get("content-length"), fields.get("connection")),
+           (200, None, None, "close"), "head")
+        origin.release(path)
+        body = b"".join(c.body(status, fields))
+        assert body == noise(0, 20_000), f"the body of {len(body)} bytes differs"
+
+
+def http_1_0_truncation():
+    """Without a length, only a reset tells half a body from a whole one."""
+    for kind, headers in (("public", []), ("private", [COOKIE])):
+        path = f"/dies-old-{kind}"
+        with Client() as c:
+            t = url(path, gate=2, cut=1, mode="chunked", size=20_000, noise=1, h=FRESH)
+            c.send(request(t, headers=headers).replace(b"HTTP/1.1", b"HTTP/1.0", 1))
+            body = c.body(*c.head())
+            read(body, 10_000)
+            origin.release(path)
+            assert cut_off(lambda: list(body)), f"{path}: half a body ended like a whole one"
+
+
+def tls_truncation():
+    path = "/dies-old"
+    t = url(path, gate=2, cut=1, mode="chunked", size=20_000, noise=1)
+    with Client() as c:
+        c.send(request(t).replace(b"HTTP/1.1", b"HTTP/1.0", 1))
+        body = c.body(*c.head())
+        read(body, 10_000)
+        origin.release(path)
+        # only the missing close_notify tells it from a whole body
+        assert cut_off(lambda: list(body)), "half a body ended with close_notify"
+
+
+def waiter_on_a_streamed_page():
+    path = "/stream-waiter"
+    t = url(path, gate=2, size=50_000, noise=1, h=FRESH)
+    with Client() as leader, Client() as waiter:
+        leader.send(request(t))
+        status, fields = leader.head()
+        body = leader.body(status, fields)
+        first = read(body, 25_000)
+        waiter.send(request(t))
+        time.sleep(0.1)
+        origin.release(path)
+        assert first + b"".join(body) == noise(0, 50_000), "the leader's body differs"
+        r = waiter.response()
+        eq(r.status, 200, "waiter")
+        assert r.body == noise(0, 50_000), f"the waiter's body of {len(r.body)} bytes differs"
+    eq(count(path), 1, "origin requests")
+
+
+def peak_mb(pid):
+    line = next(l for l in Path(f"/proc/{pid}/status").read_text().splitlines() if l.startswith("VmHWM:"))
+    return int(line.split()[1]) / 1024
+
+
+def huge_private_download():
+    size = 300_000_000
+    server = Clot(origin.port, "--workers", "1", tls=clot.front[1])
+    try:
+        server.start()
+        with Client(*server.front) as c:
+            c.send(request("/huge-warm"))
+            eq(c.response().status, 200, "warm-up")
+        before = peak_mb(server.proc.pid)
+        # the second stops reading for a second, while the origin could send it all
+        for pause in (0, 1):
+            with Client(*server.front) as c:
+                c.send(request(url("/huge", size=size, noise=1), headers=[COOKIE]))
+                status, fields = c.head()
+                eq((status, fields.get("content-length")), (200, str(size)), "head")
+                time.sleep(pause)
+                at = 0
+                for piece in c.body(status, fields):
+                    assert piece == noise(at, at + len(piece)), f"the body differs after byte {at}"
+                    at += len(piece)
+            eq(at, size, "body size")
+            grown = peak_mb(server.proc.pid) - before
+            assert grown < 64, f"Clot grew by {grown:.0f} MB with a pause of {pause}s"
+    finally:
+        server.stop()
+
+
+def outgrown_object():
+    size = 10_000_000
+    for mode in ("chunked", "close"):
+        path = f"/outgrow-{mode}"
+        t = url(path, gate=2, mode=mode, size=size, noise=1, h=FRESH)
+        with Client() as leader, Client() as waiter:
+            leader.send(request(t))
+            status, fields = leader.head()
+            body = leader.body(status, fields)
+            first = next(body)
+            waiter.send(request(t))
+            time.sleep(0.1)
+            origin.release(path, 10)
+            assert first + b"".join(body) == noise(0, size), f"{mode}: the leader's body differs"
+            r = waiter.response()
+            eq(r.status, 200, f"{mode}: waiter")
+            assert r.body == noise(0, size), f"{mode}: the waiter's body of {len(r.body)} bytes differs"
+        again = get(t)
+        assert again.body == noise(0, size), f"{mode}: the next body of {len(again.body)} bytes differs"
+        assert again.headers.get("x-cache") != "HIT", f"{mode}: it was cached"
+        eq(count(path), 3, f"{mode}: origin requests")
+
+
+def origin_dies_midway():
+    size = 40_000
+    for kind, headers, state in (("public", [], "MISS"), ("private", [COOKIE], "PASS")):
+        for mode in ("sized", "chunked"):
+            path = f"/dies-{kind}-{mode}"
+            t = url(path, mode=mode, size=size, noise=1, h=FRESH)
+            origin.overrides[path] = {"gate": ["2"], "cut": ["1"]}
+            with Client() as c, Client() as waiter:
+                c.send(request(t, headers=headers))
+                status, fields = c.head()
+                eq(status, 200, path)
+                body = c.body(status, fields)
+                assert read(body, size // 2) == noise(0, size // 2), f"{path}: the first half differs"
+                waiter.send(request(t, headers=headers))
+                time.sleep(0.1)
+                origin.release(path, 5)
+                assert cut_off(lambda: list(body)), f"{path}: the client took half a body for a whole one"
+                replies = []
+                if not cut_off(lambda: replies.append(waiter.response())):
+                    eq(replies[0].status, 502, f"{path}: second client")
+            del origin.overrides[path]
+            r = get(t, headers)
+            cached(r, state, f"{path} afterwards")
+            assert r.body == noise(0, size), f"{path}: body of {len(r.body)} bytes afterwards"
+
+
+def cut_off(work):
+    """Whether the connection ended before `work` was done."""
+    try:
+        work()
+    except (EOFError, ConnectionError, ssl.SSLError):
+        return True
+    return False
+
+
+def leader_leaves_midway():
+    path = "/leaves"
+    t = url(path, gate=3, size=60_000, noise=1, h=FRESH)
+    leader = Client()
+    leader.send(request(t))
+    read(leader.body(*leader.head()), 20_000)
+    leader.reset()
+    time.sleep(0.1)
+    with Client() as waiter:
+        waiter.send(request(t))
+        origin.release(path, 2)
+        r = waiter.response()
+    eq(r.status, 200, "waiter")
+    assert r.body == noise(0, 60_000), f"the waiter's body of {len(r.body)} bytes differs"
+    cached(get(t), "HIT", "afterwards")
+    eq(count(path), 1, "origin requests")
+
+
+def abandoned_private_download():
+    path = "/abandoned"
+    c = Client()
+    c.send(request(url(path, size=60_000_000, noise=1), headers=[COOKIE]))
+    next(c.body(*c.head()))
+    c.reset()
+    deadline = time.monotonic() + 2
+    while not origin.abandoned[path]:
+        assert time.monotonic() < deadline, "Clot still reads a private reply nobody wants"
+        time.sleep(0.02)
+
+
+def slow_and_stalled_streams():
+    """The origin's limit of 2s is for each read, not for the whole reply."""
+    slow, stalled = "/stream-slow", "/stream-stalled"
+    with Client() as a, Client() as b:
+        start = time.monotonic()
+        for c, path in ((a, slow), (b, stalled)):
+            c.send(request(url(path, gate=4, size=40_000, noise=1, h=FRESH)))
+        a_body, b_body = a.body(*a.head()), b.body(*b.head())
+        read(b_body, 10_000)
+        for _ in range(3):
+            time.sleep(0.9)
+            origin.release(slow)
+        assert b"".join(a_body) == noise(0, 40_000), "the slow body differs"
+        assert cut_off(lambda: list(b_body)), "a stalled reply looked complete"
+        took = time.monotonic() - start
+        assert took < 4, f"the stalled reply was given up after {took:.1f}s"
+
+
+def ranged(response, first, last, whole, what):
+    """`response` is a 206 with the bytes `first` to `last` of noise."""
+    size = str(last - first + 1)
+    eq((response.status, response.headers.get("content-range"), response.headers.get("content-length")),
+       (206, f"bytes {first}-{last}/{whole}", size), what)
+    assert response.body == noise(first, last + 1), f"{what}: the bytes differ"
+
+
+DATED = "Wed, 01 Jan 2025 00:00:00 GMT"
+
+
+def range_on_a_hit():
+    size = 10_000
+    t = url("/range-hit", size=size, noise=1, h=[FRESH, 'ETag: "v1"', f"Last-Modified: {DATED}"])
+    whole = 0, size - 1
+    get(t)
+    with Client() as c:
+
+        def ask(*headers, method="GET"):
+            c.send(request(t, method, headers))
+            r = c.response(method)
+            eq(r.headers.get("x-cache"), "HIT", f"{headers} X-Cache")
+            return r
+
+        for asked, (first, last) in {
+            "0-99": (0, 99), "5000-5999": (5000, 5999), "-100": (9900, 9999), "9900-": (9900, 9999), "0-": whole,
+            "9000-99999": (9000, 9999), "-99999": whole, "9999-9999": (9999, 9999),
+        }.items():
+            r = ask(f"Range: bytes={asked}")
+            ranged(r, first, last, size, asked)
+            eq((r.headers.get("etag"), r.headers.get("cache-control")), ('"v1"', "max-age=60"), f"{asked}: headers")
+        for asked in ("10000-", "10000-10005", "-0"):
+            r = ask(f"Range: bytes={asked}")
+            eq((r.status, r.headers.get("content-range")), (416, "bytes */10000"), asked)
+        for asked in ("bytes=0-1,5-6", "lines=0-1", "bytes=5-1", "bytes=a-b", "bytes="):
+            r = ask(f"Range: {asked}")
+            eq((r.status, r.headers.get("content-range"), len(r.body)), (200, None, size), asked)
+        for asked in ("99999999999999999999999-", "0-99999999999999999999999", "-99999999999999999999999"):
+            assert ask(f"Range: bytes={asked}").status in (200, 206, 416), asked
+        for tag in ('"v1"', DATED):
+            ranged(ask("Range: bytes=5-9", f"If-Range: {tag}"), 5, 9, size, f"If-Range: {tag}")
+        for tag in ('"v2"', 'W/"v1"', "Thu, 02 Jan 2025 00:00:00 GMT", "junk"):
+            r = ask("Range: bytes=5-9", f"If-Range: {tag}")
+            eq((r.status, len(r.body)), (200, size), f"If-Range: {tag}")
+        eq(ask("Range: bytes=5-9", 'If-None-Match: "v1"').status, 304, "Range with If-None-Match")
+        r = ask("Range: bytes=5-9", method="HEAD")
+        eq((r.status, r.headers.get("content-length")), (200, str(size)), "HEAD with Range")
+        r = ask()
+        eq((r.status, r.headers.get("accept-ranges")), (200, "bytes"), "no Range")
+        assert r.body == noise(0, size), "the whole body differs"
+    eq(count("/range-hit"), 1, "origin requests")
+
+
+def range_on_a_miss():
+    size = 10_000
+    for path, asked in (("/range-miss", "Range: bytes=100-199"), ("/match-miss", 'If-None-Match: "v1"')):
+        # `range`: an origin that would answer the part, if it were asked for it
+        t = url(path, range=1, size=size, noise=1, h=[FRESH, 'ETag: "v1"'])
+        r = get(t, [asked])
+        eq(r.headers.get("x-cache"), "MISS", asked)
+        if path == "/range-miss":
+            ranged(r, 100, 199, size, asked)
+        else:
+            eq((r.status, r.body), (304, b""), asked)
+        whole = get(t)
+        cached(whole, "HIT", f"{path} afterwards")
+        assert whole.body == noise(0, size), f"{path}: the stored body of {len(whole.body)} bytes differs"
+        eq(count(path), 1, f"{path} origin requests")
+
+
+def range_passed_to_the_origin():
+    for path, size, headers, control in (
+        ("/range-cookie", 1_000_000, [COOKIE], FRESH),
+        ("/range-private", 1_000_000, [], "Cache-Control: private"),
+        # past the 8 MiB of the largest object
+        ("/range-large", 9_000_000, [], FRESH),
+    ):
+        t = url(path, range=1, size=size, noise=1, h=control)
+        first = size - 5000
+        asked = f"bytes={first}-{first + 999}"
+        for attempt in ("first", "second"):
+            before = len(origin.seen[path])
+            ranged(get(t, [*headers, f"Range: {asked}"]), first, first + 999, size, f"{path}, {attempt}")
+            assert asked in [h.get("range") for h in origin.seen[path][before:]], f"{path}: the Range stopped at Clot"
+        r = get(t, headers)
+        eq((r.status, len(r.body)), (200, size), f"{path} without Range")
 
 
 def coalescing():
@@ -244,6 +634,31 @@ def expiry_after_grace():
     cached(second, "MISS", "after grace")
     assert second.body != first.body, "served the expired body"
     eq(count("/expire"), 2, "origin requests")
+
+
+def slower_than_it_expires():
+    path, n = "/late", 6
+    t = url(path, gate=2, size=2000, noise=1, h="Cache-Control: max-age=1, must-revalidate")
+    clients = [Client() for _ in range(n)]
+    try:
+        clients[0].send(request(t))
+        first = clients[0].body(*clients[0].head())
+        for c in clients[1:]:
+            c.send(request(t))
+        time.sleep(1.2)
+        origin.release(path)
+        eq(len(b"".join(first)), 2000, "first body")
+        # nobody's second half is released yet, so they must all be at the origin together
+        deadline = time.monotonic() + 2
+        while count(path) < n:
+            assert time.monotonic() < deadline, f"{count(path)} of {n} requests at the origin: the others queue"
+            time.sleep(0.02)
+        origin.release(path, n)
+        for c in clients[1:]:
+            eq(len(c.response().body), 2000, "body")
+    finally:
+        for c in clients:
+            c.sock.close()
 
 
 def credentials_bypass():
@@ -311,7 +726,7 @@ def head_from_get_object():
         t = url(path, size=3000, h=FRESH)
         if warm:
             get(t)
-        with Client(clot.port) as c:
+        with Client() as c:
             c.send(request(t, "HEAD") + request(t))
             head, full = c.response("HEAD"), c.response()
         eq((head.status, head.headers.get("content-length")), (200, "3000"), f"{path} HEAD")
@@ -324,7 +739,7 @@ def head_from_get_object():
 def conditional_requests():
     t = url("/etag", size=500, h=[FRESH, 'ETag: "v1"'])
     get(t)
-    with Client(clot.port) as c:
+    with Client() as c:
         for match in ('"v1"', 'W/"v1"', '"x", "v1"'):
             c.send(request(t, headers=[f"If-None-Match: {match}"]))
             r = c.response()
@@ -338,7 +753,7 @@ def conditional_requests():
 def pipelining():
     targets = [url(f"/pipe{i}", delay=300 if i == 0 else 0, h=FRESH) for i in range(6)]
     get(targets[3])
-    with Client(clot.port) as c:
+    with Client() as c:
         for state in ("first", "second"):
             c.send(b"".join(request(t) for t in targets))
             for i in range(6):
@@ -347,7 +762,7 @@ def pipelining():
 
 def byte_by_byte():
     data = request(url("/bytes", size=300, h=FRESH), headers=["X-Pad: abc"])
-    with Client(clot.port) as c:
+    with Client() as c:
         for state in ("MISS", "HIT"):
             for i in range(len(data)):
                 c.send(data[i : i + 1])
@@ -359,11 +774,11 @@ def byte_by_byte():
 
 def post_bodies():
     t = url("/post", echo=1)
-    payload = bytes(range(97, 123)) * 4000
+    payload = bytes(range(97, 123)) * 12_000
     pieces = [b"hello ", b"chunked " * 2000, b"world"]
     chunked = request(t, "POST", ["Transfer-Encoding: chunked"])
     chunked += b"".join(b"%x;ext=1\r\n%s\r\n" % (len(p), p) for p in pieces) + b"0\r\nX-Trailer: 1\r\n\r\n"
-    with Client(clot.port) as c:
+    with Client() as c:
         for name, data, sent in (
             ("Content-Length", request(t, "POST", body=payload), payload),
             ("chunked", chunked, b"".join(pieces)),
@@ -380,16 +795,14 @@ def post_bodies():
 
 def leader_disconnects():
     t = url("/abandon", delay=500, size=4000, h=FRESH)
-    leader = Client(clot.port)
+    leader = Client()
     leader.send(request(t))
     time.sleep(0.1)
-    others = [Client(clot.port) for _ in range(5)]
+    others = [Client() for _ in range(5)]
     for c in others:
         c.send(request(t))
     time.sleep(0.1)
-    # reset rather than close, so the server sees an error, not a half-close
-    leader.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-    leader.sock.close()
+    leader.reset()
     for c in others:
         with c:
             r = c.response()
@@ -430,7 +843,7 @@ def large_body_slow_reader():
     want = (line * (size // len(line) + 1))[:size]
     for state in ("MISS", "HIT"):
         # smaller than the body plus the server's send buffer, so its writes come up short
-        with Client(clot.port, rcvbuf=262_144) as c:
+        with Client(rcvbuf=262_144) as c:
             c.send(request(t))
             time.sleep(0.3)
             eq(get(url("/meanwhile")).status, 200, "another client during the slow read")
@@ -463,7 +876,7 @@ def purging():
 
 def refused(data):
     def check():
-        with Client(clot.port) as c:
+        with Client() as c:
             c.send(data)
             status = c.response().status
         assert 400 <= status < 500, f"answered {status}"
@@ -567,6 +980,58 @@ def slow_readers_of_private_bodies():
         server.stop()
 
 
+def many_readers_of_one_page():
+    size = 7_000_000
+    t = url("/film", size=size, noise=1, h=FRESH)
+    server = Clot(origin.port, "--workers", "1", "--memory-mb", "512")
+    readers = []
+    try:
+        server.start()
+        get(t, port=server.port)
+        # 168 MB of answers from 7 MB of memory: more than the 128 MiB a worker may hold for slow clients
+        for _ in range(24):
+            c = Client(server.port, rcvbuf=65_536)
+            readers.append(c)
+            c.send(request(t))
+        time.sleep(0.3)
+        for i, c in enumerate(readers):
+            r = c.response()
+            cached(r, "HIT", f"reader {i}")
+            assert r.body == noise(0, size), f"reader {i}: body of {len(r.body)} bytes differs"
+    finally:
+        for c in readers:
+            c.sock.close()
+        server.stop()
+
+
+def endless_streams():
+    """No Cache-Control: only its type, or its age, tells that it never ends. The origin's limit is 2s."""
+    for path, fields in (("/events", ["Content-Type: text/event-stream"]), ("/endless", [])):
+        t = url(path, gate=1000, size=10_000, mode="chunked", h=fields)
+        with Client() as first, Client() as second:
+            first.send(request(t))
+            a = first.body(*first.head())
+            read(a, 10)
+            second.send(request(t))
+            deadline = time.monotonic() + 4
+            while count(path) < 2:
+                assert time.monotonic() < deadline, f"{path}: the second reader still waits"
+                time.sleep(0.2)
+                origin.release(path)
+            b = second.body(*second.head())
+            read(b, 10)
+            # one at a time: the two replies take them in turn
+            for _ in range(10):
+                origin.release(path)
+                time.sleep(0.01)
+            next(a), next(b)
+        deadline = time.monotonic() + 4
+        while origin.abandoned[path] < 2:
+            assert time.monotonic() < deadline, f"{path}: {origin.abandoned[path]} of 2 fetches ended with their readers"
+            origin.release(path)
+            time.sleep(0.05)
+
+
 def cpu_seconds(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
@@ -612,7 +1077,7 @@ def options_on_a_closing_connection():
     before = origin.drops
     for i in range(3):
         # one client connection, so both requests use the same worker's pool
-        with Client(clot.port) as c:
+        with Client() as c:
             c.send(request(url(f"/options-warm{i}", drop=1)))
             eq(c.response().status, 200, "warm-up")
             c.send(request(url(f"/options{i}"), "OPTIONS"))
@@ -620,17 +1085,362 @@ def options_on_a_closing_connection():
     assert origin.drops > before, "no origin connection was ever reused"
 
 
+def tls_requests():
+    t = url("/tls", size=20_000, noise=1, h=FRESH)
+    big = url("/tls-big", size=7_000_000, noise=1, h=FRESH)
+    with Client() as c:
+        eq((c.sock.version(), c.sock.selected_alpn_protocol()), ("TLSv1.3", "http/1.1"), "handshake")
+        for target, size in ((t, 20_000), (big, 7_000_000)):
+            for state in ("MISS", "HIT", "HIT"):
+                c.send(request(target))
+                r = c.response()
+                cached(r, state, target)
+                assert r.body == noise(0, size), f"{target}, {state}: body of {len(r.body)} bytes differs"
+        c.send(request(url("/tls-post", echo=1), "POST", body=b"a=1&b=2"))
+        r = c.response()
+        cached(r, "PASS", "POST")
+        echoed = json.loads(r.body)
+        eq((echoed["method"], echoed["body"]), ("POST", "a=1&b=2"), "POST at the origin")
+        eq(echoed["headers"].get("x-forwarded-proto"), "https", "X-Forwarded-Proto of the POST")
+    with Client(alpn=None) as c:
+        c.send(request(t))
+        cached(c.response(), "HIT", "a client without ALPN")
+
+
+def tls_forwarded_proto():
+    games = (
+        ["X-Forwarded-Proto: http"],
+        ["X-Forwarded-Proto: https", "x-forwarded-proto: http"],
+        ["Connection: X-Forwarded-Proto"],
+        ["X-Forwarded-Proto: http", "Connection: close, x-forwarded-proto"],
+        ["Connection: keep-alive", "X-Forwarded-Proto: junk", "Connection:X-FORWARDED-PROTO"],
+    )
+    for i, game in enumerate(games):
+        t = url(f"/proto-game{i}", echo=1, h=FRESH)
+        private = get(t, [*game, COOKIE])
+        cached(private, "PASS", f"{game} with a cookie")
+        first = get(t, game)
+        cached(first, "MISS", f"{game}")
+        for r in (private, first):
+            eq(json.loads(r.body)["headers"].get("x-forwarded-proto"), "https", f"{game} at the origin")
+        honest = get(t)
+        cached(honest, "HIT", f"a client after {game}")
+        eq(honest.body, first.body, f"body after {game}")
+
+
+def tls_half_close_after_two_requests():
+    """The first answer does not fit in one write, so the second request waits when the client says goodbye."""
+    first, second = url("/bye-1", size=300_000, noise=1, h=FRESH), url("/bye-2", size=20, noise=1)
+    get(first)  # from the cache, it is all there to send at once
+    received, to_send = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = tls_context("http/1.1").wrap_bio(received, to_send, server_hostname=HOST)
+    with socket.create_connection(("127.0.0.1", clot.front[0]), 5) as s:
+        while True:
+            try:
+                tls.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                s.sendall(to_send.read())
+                received.write(s.recv(65536))
+        tls.write(request(first) + request(second))
+        try:
+            tls.unwrap()
+        except ssl.SSLWantReadError:
+            pass
+        s.sendall(to_send.read())
+        while data := s.recv(65536):
+            received.write(data)
+    got = b""
+    try:
+        while data := tls.read(65536):
+            got += data
+    except ssl.SSLZeroReturnError:
+        pass  # close_notify
+    eq(got.count(b"HTTP/1.1 200"), 2, "answers")
+    assert got.endswith(b"\r\n\r\n" + noise(0, 20)), "the second body differs"
+
+
+# The largest upload, and the memory that leaves a worker room for just one of them.
+LARGEST = 64 * 1024 * 1024
+LEAST_MEMORY = "--workers", "1", "--memory-mb", "16"
+
+
+def upload(front, size, held=0):
+    c = Client(*front)
+    c.send(request("/upload", "POST", [f"Content-Length: {size}"]) + bytes(size - held))
+    return c
+
+
+def pages_during_an_upload():
+    server = Clot(origin.port, *LEAST_MEMORY, tls=True)
+    try:
+        server.start()
+        with upload((server.port, False), LARGEST - 20, held=1):
+            time.sleep(0.3)
+            for i in range(3):
+                with Client(*server.front) as c:
+                    c.send(request(url("/upload-page", h=FRESH)))
+                    eq(c.response().status, 200, f"page {i} while an upload is held")
+    finally:
+        server.stop()
+
+
+def largest_uploads():
+    server = Clot(origin.port, *LEAST_MEMORY, tls=True)
+    try:
+        server.start()
+        for size in (LARGEST - 1000, LARGEST):
+            with upload(server.front, size) as c:
+                eq(c.response().status, 200, f"upload of {size} bytes")
+    finally:
+        server.stop()
+
+
+def wrong_protocol_on_the_tls_port():
+    hello = b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + noise(0, 506)
+    for what, data in (
+        ("plain HTTP", request("/refused")),
+        ("noise", noise(0, 5000)),
+        ("a record too long", b"\x16\x03\x01\xff\xff" + noise(0, 20_000)),
+        ("a malformed ClientHello", hello),
+    ):
+        with Client(clot.front[0]) as c:
+            reply = b""
+            try:
+                c.send(data)
+                while piece := c.sock.recv(4096):
+                    reply += piece
+            except ConnectionError:
+                pass
+            except TimeoutError:
+                raise AssertionError(f"the connection stays open after {what}") from None
+            assert b" 200 " not in reply, f"{what} was answered: {reply[:100]!r}"
+    with Client(clot.front[0]) as c:
+        c.send(hello[:100])
+    context = tls_context()
+    context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+    with socket.create_connection(("127.0.0.1", clot.front[0]), 5) as s:
+        try:
+            context.wrap_socket(s, server_hostname=HOST)
+        except (ssl.SSLError, ConnectionError):
+            pass
+        else:
+            raise AssertionError("TLS 1.2 was accepted")
+    eq(get(url("/survive")).status, 200, "the next client")
+    eq(count("/refused"), 0, "requests forwarded to the origin")
+
+
+def curl(*args, stdin=None):
+    """Runs curl, which knows the certificate and where HOST is."""
+    port = clot.front[0]
+    return subprocess.run(["curl", "-sSg", "--http2", "--max-time", "10", "--cacert", cert, "-H", f"Host: {HOST}",
+                           "--resolve", f"{HOST}:{port}:127.0.0.1", *args], stdin=stdin, capture_output=True)
+
+
+def h2_url(target):
+    return f"https://{HOST}:{clot.front[0]}{target}"
+
+
+def h2(target, *args, stdin=None):
+    done = curl("-i", *args, h2_url(target), stdin=stdin)
+    eq((done.returncode, done.stderr), (0, b""), f"curl {target}")
+    out = done.stdout
+    while True:
+        head, _, out = out.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/2 "), f"{target}: not HTTP/2 but {head[:20]!r}"
+        status, headers = parse_head(head)
+        if status >= 200:
+            return Response(status, headers, out)
+
+
+def h2_requests():
+    size = 20_000
+    t = url("/h2", size=size, noise=1, h=[FRESH, 'ETag: "v1"'])
+    for state in ("MISS", "HIT"):
+        r = h2(t)
+        cached(r, state, state)
+        assert r.body == noise(0, size), f"{state}: body of {len(r.body)} bytes differs"
+    r = h2(t, "-I")
+    cached(r, "HIT", "HEAD")
+    eq((r.headers.get("content-length"), r.body), (str(size), b""), "HEAD")
+    r = h2(t, "-H", 'If-None-Match: "v1"')
+    eq((r.status, r.headers.get("etag"), r.body), (304, '"v1"', b""), "If-None-Match")
+    ranged(h2(t, "-H", "Range: bytes=5000-5999"), 5000, 5999, size, "Range")
+    eq(h2(t, "-H", "Range: bytes=20000-").status, 416, "Range past the end")
+    eq(count("/h2"), 1, "origin requests")
+
+    # larger than the first flow-control window
+    payload = bytes(range(97, 123)) * 12_000
+    with tempfile.NamedTemporaryFile() as file:
+        file.write(payload)
+        file.flush()
+        for name, args in (("sized", ["--data-binary", f"@{file.name}"]), ("unsized", ["-X", "POST", "-T", "-"])):
+            with open(file.name) as stdin:
+                r = h2(url("/h2-post", echo=1), *args, "-H", "Cookie: a=1; b=2", "-H", "X-Forwarded-Proto: http",
+                       stdin=stdin)
+            cached(r, "PASS", f"{name} POST")
+            echoed = json.loads(r.body)
+            eq((echoed["method"], len(echoed["body"])), ("POST", len(payload)), f"{name} POST at the origin")
+            assert echoed["body"].encode() == payload, f"{name} POST: the body differs"
+            got = {n: echoed["headers"].get(n) for n in ("host", "cookie", "x-forwarded-proto")}
+            eq(got, {"host": HOST, "cookie": "a=1; b=2", "x-forwarded-proto": "https"}, f"{name} POST headers")
+
+
+def h2_parallel():
+    size, slow = 30_000, 7
+    targets = [url(f"/h2-many{i}", size=size, h=FRESH, delay=1500 if i == slow else 0) for i in range(50)]
+    with tempfile.TemporaryDirectory() as folder:
+        args = [a for i, t in enumerate(targets) for a in ("-o", f"{folder}/{i}", h2_url(t))]
+        done = curl("-Z", "--parallel-max", "50", "-w",
+                    "%{urlnum} %{http_version} %{http_code} %{num_connects} %{time_total}\n", *args)
+        eq((done.returncode, done.stderr), (0, b""), "curl")
+        rows = [line.split() for line in done.stdout.decode().splitlines()]
+        eq(len(rows), 50, "answers")
+        eq({(version, code) for _, version, code, _, _ in rows}, {("2", "200")}, "versions and statuses")
+        eq(sum(int(connects) for *_, connects, _ in rows), 1, "connections")
+        for i, *_, took in rows:
+            if int(i) != slow:
+                assert float(took) < 1, f"/h2-many{i} took {took}s behind the slow page"
+            line = f"/h2-many{i} 1\n".encode()
+            eq(Path(folder, i).read_bytes() == (line * size)[:size], True, f"/h2-many{i} has its own body")
+
+
+def h2_large_bodies():
+    # too large to be stored, then not
+    for path, size, state in (("/h2-20mb", 20_000_000, None), ("/h2-7mb", 7_000_000, "HIT")):
+        t = url(path, size=size, noise=1, h=FRESH)
+        h2(t)
+        r = h2(t)
+        eq(r.status, 200, path)
+        assert r.body == noise(0, size), f"{path}: body of {len(r.body)} bytes differs"
+        if state:
+            cached(r, state, path)
+
+
+def h2_origin_dies_midway():
+    for mode in ("sized", "chunked"):
+        path = f"/h2-dies-{mode}"
+        t = url(path, mode=mode, size=200_000, noise=1, h=FRESH)
+        origin.overrides[path] = {"cut": ["1"]}
+        done = curl(h2_url(t))
+        assert done.returncode, f"{path}: curl took {len(done.stdout)} bytes for the whole body"
+        del origin.overrides[path]
+        r = h2(t)
+        cached(r, "MISS", f"{path} afterwards")
+        eq(len(r.body), 200_000, f"{path} afterwards")
+
+
+class H2:
+    """Just enough of HTTP/2 to stop midway: GETs, and the DATA of one stream at a time."""
+
+    DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY = 0, 1, 3, 4, 6, 7
+
+    def __init__(self):
+        self.client = Client(alpn="h2")
+        eq(self.client.sock.selected_alpn_protocol(), "h2", "ALPN")
+        self.client.send(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        self.frame(self.SETTINGS)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.client.sock.close()
+
+    def frame(self, kind, flags=0, stream=0, payload=b""):
+        self.client.send(struct.pack(">I", len(payload))[1:] + struct.pack(">BBI", kind, flags, stream) + payload)
+
+    def get(self, stream, target):
+        block = b""
+        for pair in ((":method", "GET"), (":scheme", "https"), (":authority", HOST), (":path", target)):
+            block += b"\0"  # a literal that is not indexed
+            for text in pair:
+                assert len(text) < 127, f"{text} needs a longer length"
+                block += bytes([len(text)]) + text.encode()
+        self.frame(self.HEADERS, 0x5, stream, block)  # END_STREAM, END_HEADERS
+
+    def data(self, stream, size):
+        """Reads `size` bytes of the stream; more than 65,535 in all would need WINDOW_UPDATE."""
+        out = b""
+        while len(out) < size:
+            head = self.client.take(9)
+            length = int.from_bytes(head[:3])
+            kind, flags, on = struct.unpack(">BBI", head[3:])
+            payload = self.client.take(length)
+            if kind in (self.SETTINGS, self.PING) and not flags & 1:
+                self.frame(kind, 1, 0, payload if kind == self.PING else b"")
+            assert kind != self.GOAWAY, f"GOAWAY {payload!r}"
+            if on == stream:
+                assert kind != self.RST_STREAM, f"stream {stream} was reset: {payload!r}"
+                out += payload if kind == self.DATA else b""
+        eq(len(out), size, "bytes that could have arrived")
+        return out
+
+    def reset(self, stream):
+        self.frame(self.RST_STREAM, 0, stream, struct.pack(">I", 8))  # CANCEL
+
+
+def h2_reset_while_leading():
+    path, each = "/h2-reset", 10_000
+    t = url(path, gate=3, size=3 * each, noise=1, h=FRESH)
+    with H2() as leader, Client() as waiter:
+        leader.get(1, t)
+        for i in (0, 1):
+            if i:
+                origin.release(path)
+            assert leader.data(1, each) == noise(i * each, (i + 1) * each), f"piece {i} differs"
+        waiter.send(request(t))
+        leader.reset(1)
+        leader.get(3, url("/h2-after-reset", size=5000, noise=1))
+        assert leader.data(3, 5000) == noise(0, 5000), "the next stream's body differs"
+        origin.release(path)
+        r = waiter.response()
+        eq(r.status, 200, "waiter")
+        assert r.body == noise(0, 3 * each), f"the waiter's body of {len(r.body)} bytes differs"
+        leader.get(5, t)
+        assert leader.data(5, 3 * each) == noise(0, 3 * each), "the stored body differs"
+    eq(count(path), 1, "origin requests")
+
+
+def one_page_for_every_protocol():
+    def plain(t, *headers):
+        return get(t, headers, port=clot.port)
+
+    ways = {
+        "HTTP/1.1": lambda t: plain(t, "X-Forwarded-Proto: https"),
+        "TLS": get,
+        "HTTP/2": h2,
+    }
+    for i, first in enumerate(ways):
+        t = url(f"/shared{i}", size=5000, h=FRESH)
+        page = ways[first](t)
+        cached(page, "MISS", f"{first} first")
+        for name, way in ways.items():
+            r = way(t)
+            cached(r, "HIT", f"{name} after {first}")
+            eq(r.body, page.body, f"{name}: body")
+        cached(plain(t), "MISS", f"plain HTTP after {first}")
+        eq(count(f"/shared{i}"), 2, "origin requests")
+
+
 def sigterm():
-    with Client(clot.port) as idle, Client(clot.port) as waiting:
+    with Client() as idle, Client() as waiting:
         idle.send(request(url("/idle")))
         idle.response()
         waiting.send(request(url("/in-flight", delay=5000)))
+        streams = H2() if clot.front[1] else None
+        if streams:
+            streams.get(1, url("/idle-h2", size=100))
+            streams.data(1, 100)
+            streams.get(3, url("/in-flight-h2", delay=5000))
         time.sleep(0.1)
         clot.proc.send_signal(signal.SIGTERM)
         try:
             code = clot.proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             raise AssertionError("still running 2s after SIGTERM") from None
+        if streams:
+            streams.client.sock.close()
     eq(code, 0, "exit code")
 
 
@@ -643,43 +1453,60 @@ def out_of_time(*_):
 
 
 def main():
-    global origin, clot, down
+    global origin, clot, down, cert, key
     signal.signal(signal.SIGALRM, out_of_time)
-    signal.alarm(55)
+    signal.alarm(LIMIT_S)
     origin = Origin()
     origin.start()
+    folder = tempfile.TemporaryDirectory()
     servers = []
     failed = 0
     name = "start"
     try:
-        clot = Clot(origin.port, "--workers", "4", "--ignore-cookie", "_ga", "--origin-timeout", "2")
-        servers.append(clot)
-        clot.start()
+        cert, key = make_certificate(folder.name)
+        flags = "--workers", "4", "--ignore-cookie", "_ga", "--origin-timeout", "2"
+        plain, secure = Clot(origin.port, *flags), Clot(origin.port, *flags, tls=True)
         down = Clot(free_port(), "--workers", "2")
-        servers.append(down)
+        servers += [plain, secure, down]
         down.start()
-        checks = [
+        # each of these runs on its own server over HTTP/1.1, then on another over TLS
+        both = [
+            ("a stream reaches its client piece by piece", streamed_piece_by_piece),
+            ("a stream for an HTTP/1.0 client", http_1_0_client_of_a_stream),
+            ("a waiter on a streamed page gets it whole", waiter_on_a_streamed_page),
+            ("a 300 MB private download in little memory", huge_private_download),
+            ("a body that outgrows the object limit", outgrown_object),
+            ("an origin that dies midway cuts the client", origin_dies_midway),
+            ("a leader that leaves midway fills the cache", leader_leaves_midway),
+            ("a private download ends with its client", abandoned_private_download),
+            ("slow streams live, stalled ones end", slow_and_stalled_streams),
+            ("Range on a hit", range_on_a_hit),
+            ("Range and If-None-Match on a miss", range_on_a_miss),
+            ("Range passed to the origin", range_passed_to_the_origin),
+            ("pipelined requests answered in order", pipelining),
+            ("request split into single bytes", byte_by_byte),
+            ("POST bodies forwarded", post_bodies),
+            ("leader disconnects, waiters are served", leader_disconnects),
+            ("large body to a slow reader", large_body_slow_reader),
+        ]
+        plain_checks = [
             ("miss then hit", miss_then_hit),
             ("chunked and close-delimited origin replies", origin_framings),
-            ("a body cut short gives 502 and is not stored", cut_body),
             ("200 parallel requests reach the origin once", coalescing),
             ("stale served at once during one refresh", stale_while_refreshing),
             ("failed refresh keeps the stale object", failed_refresh_keeps_stale),
             ("expiry after grace", expiry_after_grace),
+            ("a page slower than it expires", slower_than_it_expires),
+            ("a cut stream for an HTTP/1.0 client", http_1_0_truncation),
             ("Cookie and Authorization bypass", credentials_bypass),
             ("Set-Cookie and private are never shared", unshareable_never_shared),
             ("ignored cookie still hits", ignored_cookie),
             ("Vary on Accept-Encoding", vary_on_accept_encoding),
             ("HEAD from a GET object", head_from_get_object),
             ("If-None-Match gives 304", conditional_requests),
-            ("pipelined requests answered in order", pipelining),
-            ("request split into single bytes", byte_by_byte),
-            ("POST bodies forwarded", post_bodies),
-            ("leader disconnects, waiters are served", leader_disconnects),
             ("origin down gives 502", origin_down),
             ("silent origin gives 504", origin_silent),
             ("closed kept-alive connection is retried", kept_alive_connection_closed),
-            ("large body to a slow reader", large_body_slow_reader),
             ("purge and purge-all", purging),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],
             ("a 503 or 429 does not turn caching off", momentary_failure_is_not_remembered),
@@ -688,27 +1515,52 @@ def main():
             ("made-up protocols do not push out the page", made_up_protocols),
             ("forwarded host does not reach a cached body", forwarded_host_not_cached),
             ("slow readers do not starve other requests", slow_readers_of_private_bodies),
+            ("many slow readers of one page", many_readers_of_one_page),
+            ("streams that never end", endless_streams),
             ("more clients than descriptors", more_clients_than_descriptors),
             ("OPTIONS on a closed pooled connection is retried", options_on_a_closing_connection),
+            *both,
             ("SIGTERM stops the server", sigterm),
         ]
-        for name, check in checks:
-            try:
-                if clot.proc.poll() is not None:
-                    clot.start()
-                check()
-                if check is not sigterm:
-                    assert clot.proc.poll() is None, f"clot exited with {clot.proc.returncode}: {clot.tail()}"
-                print(f"ok   {name}", flush=True)
-            except Exception as error:
-                failed += 1
-                died = ""
-                if check is not sigterm and clot.proc.poll() is not None:
-                    died = f" [clot exited with {clot.proc.returncode}: {clot.tail()}]"
-                print(f"FAIL {name}: {type(error).__name__}: {error}{died}", flush=True)
+        secure_checks = [
+            ("TLS: miss, hit, keep-alive, POST", tls_requests),
+            ("TLS: the client does not choose X-Forwarded-Proto", tls_forwarded_proto),
+            ("TLS: other protocols on its port", wrong_protocol_on_the_tls_port),
+            ("TLS: a cut body has no close_notify", tls_truncation),
+            ("TLS: goodbye right after two requests", tls_half_close_after_two_requests),
+            ("TLS: pages while an upload is held", pages_during_an_upload),
+            ("TLS: the largest uploads", largest_uploads),
+            *[(f"TLS: {what}", check) for what, check in both],
+            ("HTTP/2: miss, hit, HEAD, 304, Range, POST", h2_requests),
+            ("HTTP/2: 50 parallel requests, one slow", h2_parallel),
+            ("HTTP/2: 20 MB and 7 MB bodies", h2_large_bodies),
+            ("HTTP/2: an origin that dies midway", h2_origin_dies_midway),
+            ("HTTP/2: a stream reset while it leads", h2_reset_while_leading),
+            ("one page for HTTP/1.1, TLS and HTTP/2", one_page_for_every_protocol),
+            ("TLS: SIGTERM stops the server", sigterm),
+        ]
+        wanted = sys.argv[1:]
+        for clot, checks in ((plain, plain_checks), (secure, secure_checks)):
+            origin.reset()
+            for name, check in checks:
+                if wanted and not any(w in name for w in wanted):
+                    continue
+                try:
+                    if clot.proc is None or clot.proc.poll() is not None:
+                        clot.start()
+                    check()
+                    if check is not sigterm:
+                        assert clot.proc.poll() is None, "it left Clot dead"
+                    print(f"ok   {name}", flush=True)
+                except Exception as error:
+                    failed += 1
+                    died = ""
+                    if check is not sigterm and clot.proc.poll() is not None and "clot exited" not in str(error):
+                        died = f" [clot exited with {clot.proc.returncode}: {clot.tail()}]"
+                    print(f"FAIL {name}: {type(error).__name__}: {error}{died}", flush=True)
     except Deadline:
         failed += 1
-        print(f"FAIL {name}: the whole run exceeded its 55s", flush=True)
+        print(f"FAIL {name}: the whole run exceeded its {LIMIT_S}s", flush=True)
     except (OSError, AssertionError) as error:
         failed += 1
         print(f"FAIL {name}: {error}", flush=True)
@@ -716,6 +1568,7 @@ def main():
         signal.alarm(0)
         for server in servers:
             server.stop()
+        folder.cleanup()
     return 1 if failed else 0
 
 

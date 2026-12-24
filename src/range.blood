@@ -1,0 +1,40 @@
+/// Which part of a cached object answers a request: all of it, a byte range, or only "not modified".
+namespace clot
+
+priv const RANGE_CONDITIONS: u8 = http.HDR_IF_NONE_MATCH | http.HDR_IF_MODIFIED_SINCE
+
+/// `o.body` must be complete. Several ranges, other units and anything malformed get the whole object.
+pub fn form_of(o: Object, rx: [u8], head: http.RequestHead) -> Form {
+    let mask: u8 = head.header_mask
+    if mask & (RANGE_CONDITIONS | http.HDR_RANGE) == 0 || o.status != 200 { return .Whole }
+    if mask & RANGE_CONDITIONS != 0 && not_modified(o, rx, head) { return .NotModified }
+    if mask & http.HDR_RANGE == 0 || !(head.method is .Get) { return .Whole }
+    let range: Option<PolicyLine> = .None
+    let condition: Option<PolicyLine> = .None
+    let at: u64 = head.headers.off.to_u64()
+    let end: u64 = at + head.headers.len.to_u64()
+    while policy_line(rx, at, end) is .Some(l) {
+        at = l.next
+        if policy_is(rx, l, "range") {
+            if range.is_some() { return .Whole }
+            range = .Some(l)
+        } else if policy_is(rx, l, "if-range") {
+            if condition.is_some() { return .Whole }
+            condition = .Some(l)
+        }
+    }
+    let .Some(r) = range else { return .Whole }
+    if condition is .Some(c) && !range_current(o, rx[c.from..c.to]) { return .Whole }
+    let asked: str = std.bytes.to_str(rx[r.from..r.to]) ?? ""
+    match http.parse_byte_range(asked, o.body.len()) {
+        .Satisfied(b) => .Part(Span { from: b.start, to: b.end, of: o.body.len() }),
+        .Unsatisfiable => .Unsatisfiable,
+        .None | .Ignore => .Whole,
+    }
+}
+
+/// Whether an `If-Range` value names this very object: its strong tag, or its date as it was sent.
+priv fn range_current(o: Object, v: [u8]) -> bool {
+    if v.is_empty() { return false }
+    (v[0] == '"' && std.bytes.eq(v, o.etag)) || std.bytes.eq(v, o.last_modified)
+}

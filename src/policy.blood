@@ -67,37 +67,39 @@ pub fn write_key(mut key: std.bytes.Bytes, rx: [u8], head: http.RequestHead) {
     key.push_bytes(rx[at..at + head.target.len.to_u64()])
 }
 
-/// `None`: must not be stored. `wall_s` is unix seconds.
-pub fn life_of(r: Reply, s: Settings, wall_s: u64) -> Option<Life> {
-    let status: u16 = r.status
+/// `None`: must not be stored. `length` is the body's, when the head already tells it; a longer one
+/// must be watched for while it arrives. `wall_s` is unix seconds.
+pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall_s: u64) -> Option<Life> {
     if !(status == 200 || status == 203 || status == 204 || status == 300 || status == 301 || status == 302
         || status == 307 || status == 308 || status == 404 || status == 410) {
         return .None
     }
-    if r.body.len() > s.max_object { return .None }
-    let rx: [u8] = r.fields.view_of()
+    if length is .Some(n) && n > s.max_object { return .None }
     let control = PolicyControl {}
     let expires: Option<i64> = .None
     let date: Option<i64> = .None
     let age: u64 = 0
     let at: u64 = 0
-    while policy_line(rx, at, rx.len()) is .Some(l) {
+    while policy_line(fields, at, fields.len()) is .Some(l) {
         at = l.next
-        if policy_is(rx, l, "set-cookie") { return .None }
-        if policy_is(rx, l, "cache-control") {
-            if !policy_control(rx, l.from, l.to, mut control) { return .None }
-        } else if policy_is(rx, l, "vary") {
-            if !policy_vary_ok(rx, l.from, l.to) { return .None }
-        } else if policy_is(rx, l, "expires") {
+        if policy_is(fields, l, "set-cookie") { return .None }
+        // It never ends, and whoever joins wants what comes next.
+        let kind_end: u64 = std.num.min(l.to, l.from + 17)
+        if policy_is(fields, l, "content-type") && std.bytes.eq_ignore_ascii_case(fields, l.from, kind_end, "text/event-stream") { return .None }
+        if policy_is(fields, l, "cache-control") {
+            if !policy_control(fields, l.from, l.to, mut control) { return .None }
+        } else if policy_is(fields, l, "vary") {
+            if !policy_vary_ok(fields, l.from, l.to) { return .None }
+        } else if policy_is(fields, l, "expires") {
             // Unreadable means already expired; of several, the earliest.
-            let t: i64 = policy_time(rx[l.from..l.to]) ?? 0
+            let t: i64 = policy_time(fields[l.from..l.to]) ?? 0
             expires = .Some(if expires is .Some(seen) && seen < t { seen } else { t })
-        } else if policy_is(rx, l, "date") {
+        } else if policy_is(fields, l, "date") {
             // Unreadable means later than any `Expires`; of several, the latest.
-            let t: i64 = policy_time(rx[l.from..l.to]) ?? std.i64.MAX
+            let t: i64 = policy_time(fields[l.from..l.to]) ?? std.i64.MAX
             date = .Some(if date is .Some(seen) && seen > t { seen } else { t })
-        } else if policy_is(rx, l, "age") {
-            let .Some(n) = policy_number(rx[l.from..l.to]) else { return .None }
+        } else if policy_is(fields, l, "age") {
+            let .Some(n) = policy_number(fields[l.from..l.to]) else { return .None }
             if n > age { age = n }
         }
     }
@@ -120,14 +122,16 @@ pub fn life_of(r: Reply, s: Settings, wall_s: u64) -> Option<Life> {
     .Some(Life { ttl_ms, grace_ms, age_ms })
 }
 
-/// `None` life builds an object that is only sent, never stored.
-pub fn object_of(move r: Reply, life: Option<Life>, rx: [u8], head: http.RequestHead, now_ms: u64) -> Object {
-    let Reply { status, fields, body, reusable: _ } = move r
-    let lines: [u8] = fields.view_of()
+/// `None` life builds an object that is only sent, never stored. `body` may still be on its way.
+/// `length` becomes `Content-Length`; without it there is none, nor a transfer coding: the sender
+/// frames the body. `rx` and `head` are the client's request.
+pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: Option<u64>, life: Option<Life>, rx: [u8], head: http.RequestHead, now_ms: u64) -> Object {
+    let lines: [u8] = fields
     let out = std.bytes.Bytes.with_capacity(lines.len() + 64)
     policy_status_line(mut out, status)
-    // Without a body to measure, only the origin's own length is right.
-    let bodiless: bool = status == 304 || (head.method is .Head && body.is_empty())
+    // Nothing was announced that could be measured, so only the origin's own length is right.
+    // With a life, a HEAD was asked as a GET for the cache and `length` is the real one.
+    let bodiless: bool = status == 304 || (head.method is .Head && life.is_none() && (length ?? 0) == 0)
     let replied = policy_connections(lines, 0, lines.len())
     let from: u64 = head.headers.off.to_u64()
     let asked = policy_connections(rx, from, from + head.headers.len.to_u64())
@@ -136,6 +140,7 @@ pub fn object_of(move r: Reply, life: Option<Life>, rx: [u8], head: http.Request
     let vary: Vec<VaryOn> = []
     let encoded = false
     let sized = false
+    let ranged = false
     let at: u64 = 0
     while policy_line(lines, at, lines.len()) is .Some(l) {
         let start: u64 = at
@@ -166,18 +171,15 @@ pub fn object_of(move r: Reply, life: Option<Life>, rx: [u8], head: http.Request
             if !bodiless || sized || status == 204 { continue }
             sized = true
         }
+        if policy_is(lines, l, "accept-ranges") { ranged = true }
         out.push_bytes(lines[start..l.next])
     }
     // An encoded reply that forgot `Vary` must still not reach a client that cannot decode it.
     if encoded { policy_vary_on(mut vary, "accept-encoding", rx, head, asked) }
     // It reaches the origin and shapes redirects and links, whether or not `Vary` says so.
     if life.is_some() { policy_vary_on(mut vary, "x-forwarded-proto", rx, head, asked) }
-    // A stored HEAD came from a GET for the cache, so its empty body is the real one.
-    if status != 204 && !sized && (!bodiless || (status != 304 && life.is_some())) {
-        out.push_str("Content-Length: ")
-        out.push_u64(body.len())
-        out.push_str("\r\n")
-    }
+    if status == 200 && life.is_some() && !ranged { out.push_str("Accept-Ranges: bytes\r\n") }
+    if length is .Some(n) && status != 204 && !bodiless { policy_length(mut out, n) }
     let born_ms: u64 = now_ms
     let fresh_until_ms: u64 = now_ms
     let stale_until_ms: u64 = now_ms
@@ -186,7 +188,27 @@ pub fn object_of(move r: Reply, life: Option<Life>, rx: [u8], head: http.Request
         fresh_until_ms = now_ms.saturating_add(t.ttl_ms.saturating_sub(t.age_ms))
         stale_until_ms = fresh_until_ms.saturating_add(t.grace_ms)
     }
-    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms }
+    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms, holds: Atomic.new<u64>(0) }
+}
+
+/// Gives an object that was made while its body arrived the whole of it, and the length its head lacked.
+/// Not for the passed answer to a HEAD, whose empty body says nothing about the page.
+pub fn with_length(move o: Object, move body: std.bytes.Bytes) -> Object {
+    let sized = o.status == 204 || o.status == 304
+    let at: u64 = 0
+    while policy_line(o.head.view_of(), at, o.head.len()) is .Some(l) {
+        at = l.next
+        if policy_is(o.head.view_of(), l, "content-length") { sized = true }
+    }
+    if !sized { policy_length(mut o.head, body.len()) }
+    o.body = move body
+    o
+}
+
+priv fn policy_length(mut out: std.bytes.Bytes, n: u64) {
+    out.push_str("Content-Length: ")
+    out.push_u64(n)
+    out.push_str("\r\n")
 }
 
 /// The same for an error Clot answers itself: a short text body.
@@ -198,12 +220,11 @@ pub fn error_object(status: u16, now_ms: u64) -> Object {
     body.push_byte('\n')
     let out = std.bytes.Bytes.new()
     policy_status_line(mut out, status)
-    out.push_str("Content-Type: text/plain; charset=utf-8\r\nContent-Length: ")
-    out.push_u64(body.len())
-    out.push_str("\r\n")
+    out.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+    policy_length(mut out, body.len())
     Object {
         status, head: out, body, etag: "", last_modified: "", vary: [],
-        born_ms: now_ms, fresh_until_ms: now_ms, stale_until_ms: now_ms,
+        born_ms: now_ms, fresh_until_ms: now_ms, stale_until_ms: now_ms, holds: Atomic.new<u64>(0),
     }
 }
 
@@ -244,24 +265,51 @@ pub fn not_modified(o: Object, rx: [u8], head: http.RequestHead) -> bool {
     made <= known
 }
 
-/// Writes the whole response head, blank line included. `not_modified` turns it into a 304.
-pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64, keep_alive: bool, not_modified: bool) {
+/// Writes the whole response head, blank line included. Every `form` but `Whole` needs `o.body`
+/// complete and carries its own length, so it goes with `Length` or `Stream`.
+pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64, keep_alive: bool, form: Form, framed: Framed) {
     let stored: [u8] = o.head.view_of()
-    if not_modified {
-        tx.push_str("HTTP/1.1 304 Not Modified\r\n")
-        let at: u64 = std.bytes.find_byte(stored, 0, stored.len(), '\n') + 1
-        while policy_line(stored, at, stored.len()) is .Some(l) {
-            if policy_is(stored, l, "etag") || policy_is(stored, l, "last-modified")
-                || policy_is(stored, l, "cache-control") || policy_is(stored, l, "expires")
-                || policy_is(stored, l, "vary") || policy_is(stored, l, "date")
-                // Never in a stored object: an answer passed through must not lose it.
-                || policy_is(stored, l, "set-cookie") {
-                tx.push_bytes(stored[at..l.next])
+    match form {
+        .Whole => tx.push_bytes(stored),
+        .NotModified => {
+            policy_status_line(mut tx, 304)
+            let at: u64 = std.bytes.find_byte(stored, 0, stored.len(), '\n') + 1
+            while policy_line(stored, at, stored.len()) is .Some(l) {
+                if policy_is(stored, l, "etag") || policy_is(stored, l, "last-modified")
+                    || policy_is(stored, l, "cache-control") || policy_is(stored, l, "expires")
+                    || policy_is(stored, l, "vary") || policy_is(stored, l, "date")
+                    // Never in a stored object: an answer passed through must not lose it.
+                    || policy_is(stored, l, "set-cookie") {
+                    tx.push_bytes(stored[at..l.next])
+                }
+                at = l.next
             }
-            at = l.next
-        }
-    } else {
-        tx.push_bytes(stored)
+        },
+        .Part(part) => {
+            policy_status_line(mut tx, 206)
+            let at: u64 = std.bytes.find_byte(stored, 0, stored.len(), '\n') + 1
+            while policy_line(stored, at, stored.len()) is .Some(l) {
+                if !policy_is(stored, l, "content-length") && !policy_is(stored, l, "content-range") {
+                    tx.push_bytes(stored[at..l.next])
+                }
+                at = l.next
+            }
+            tx.push_str("Content-Range: bytes ")
+            tx.push_u64(part.from)
+            tx.push_byte('-')
+            tx.push_u64(part.to - 1)
+            tx.push_byte('/')
+            tx.push_u64(part.of)
+            tx.push_str("\r\n")
+            policy_length(mut tx, part.to - part.from)
+        },
+        .Unsatisfiable => {
+            policy_status_line(mut tx, 416)
+            tx.push_str("Content-Range: bytes */")
+            tx.push_u64(o.body.len())
+            tx.push_str("\r\n")
+            policy_length(mut tx, 0)
+        },
     }
     if from is .Hit | .Stale {
         tx.push_str("Age: ")
@@ -274,8 +322,50 @@ pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64,
         .Miss => "X-Cache: MISS\r\n",
         .Pass => "X-Cache: PASS\r\n",
     })
-    if !keep_alive { tx.push_str("Connection: close\r\n") }
+    if framed is .Chunked { tx.push_str("Transfer-Encoding: chunked\r\n") }
+    if framed is .Close || (!keep_alive && !(framed is .Stream)) { tx.push_str("Connection: close\r\n") }
     tx.push_str("\r\n")
+}
+
+priv const POLICY_SECURE: str = "X-Forwarded-Proto: https\r\n"
+
+/// For a request that came over TLS: rewrites the head at `rx[at..at + end]`, blank line included, so that
+/// it says so exactly once whatever the client sent. Only for a head `http.next_head` accepted. Returns its
+/// new `end`: parse it again, allowing one more line than before and 26 more bytes.
+pub fn mark_secure(mut rx: std.bytes.Bytes, at: u64, end: u64) -> u64 {
+    let blank: u64 = at + end - 2
+    let from: u64 = std.bytes.find_byte(rx.view_of(), at, blank, '\n') + 1
+    let to: u64 = from
+    while policy_line(rx.view_of(), from, blank) is .Some(l) {
+        if policy_is(rx.view_of(), l, "connection") { policy_unlist(mut rx, l.from, l.to) }
+        if !policy_is(rx.view_of(), l, "x-forwarded-proto") {
+            rx.copy_within(to, from, l.next - from)
+            to += l.next - from
+        }
+        from = l.next
+    }
+    let line: u64 = POLICY_SECURE.len()
+    let rest: u64 = rx.len() - blank
+    rx.resize(rx.len() + line, 0)
+    rx.copy_within(to + line, blank, rest)
+    rx.truncate(to + line + rest)
+    rx.copy_from_str(to, POLICY_SECURE, 0, line)
+    to + line + 2 - at
+}
+
+/// Blanks `X-Forwarded-Proto` out of the `Connection` list `rx[from..to]`: named there, it would not be forwarded.
+priv fn policy_unlist(mut rx: std.bytes.Bytes, from: u64, to: u64) {
+    let at: u64 = from
+    while at < to {
+        let comma: u64 = std.bytes.find_byte(rx.view_of(), at, to, ',')
+        let a: u64 = at
+        let b: u64 = comma
+        at = comma + 1
+        policy_trim(rx.view_of(), mut a, mut b)
+        if std.bytes.eq_ignore_ascii_case(rx.view_of(), a, b, "x-forwarded-proto") {
+            for i in a..b { rx.set(i, ' ') }
+        }
+    }
 }
 
 /// "gzip" when the request accepts gzip (q > 0), else "".
@@ -321,7 +411,8 @@ priv fn policy_weighted(rx: [u8], from: u64, to: u64) -> bool {
 /// The header line at `at`, among the lines of `rx` that stop at `end`.
 priv fn policy_line(rx: [u8], at: u64, end: u64) -> Option<PolicyLine> {
     if at >= end { return .None }
-    let cr: u64 = std.bytes.find_byte(rx, at, end, '\r')
+    // Not the first CR: one alone would leave the lines out of step.
+    let cr: u64 = http.line_end_of(rx, at, end)
     let colon: u64 = std.bytes.find_byte(rx, at, cr, ':')
     let from: u64 = if colon < cr { colon + 1 } else { cr }
     let to: u64 = cr

@@ -110,6 +110,10 @@ priv fn origin_connection_lists(lines: [u8], token: [u8]) -> bool {
     false
 }
 
+/// How the end of a reply's body is known. `Sized` is the whole length.
+@derive(Copy, Eq, Show)
+pub enum Framing { Empty, Sized(u64), Chunked, UntilClose }
+
 @derive(Copy)
 priv enum OriginPhase {
     Head
@@ -123,12 +127,16 @@ priv enum OriginPhase {
 
 pub struct Reading {
     priv head_request: bool
-    priv max_body: u64
+    priv window: u64
     priv phase: OriginPhase
     /// Where the search for the end of the head resumes.
     priv scan: u64
     priv seen: bool
+    /// The last `feed` left body bytes in `rx`.
+    priv behind: bool
+    priv closed: bool
     priv status: u16
+    priv framing: Framing
     priv fields: std.bytes.Bytes
     priv body: std.bytes.Bytes
     priv decoder: http.ChunkedDecoder
@@ -136,16 +144,26 @@ pub struct Reading {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Progress { More, Done, Bad }
+pub enum Progress {
+    More
+    /// The window is full and the body goes on: `discard` some, then `feed` again, even with nothing new in `rx`.
+    Full
+    Done
+    Bad
+}
 
+/// `max_body`: how many undiscarded body bytes may pile up, as `set_window` says. The whole length has no limit.
 pub fn Reading.new(head_request: bool, max_body: u64) -> Reading {
     Reading {
         head_request,
-        max_body,
+        window: max_body,
         phase: .Head,
         scan: 0,
         seen: false,
+        behind: false,
+        closed: false,
         status: 0,
+        framing: .Empty,
         fields: std.bytes.Bytes.new(),
         body: std.bytes.Bytes.new(),
         decoder: http.ChunkedDecoder.new(),
@@ -153,50 +171,77 @@ pub fn Reading.new(head_request: bool, max_body: u64) -> Reading {
     }
 }
 
-/// Consumes what it can of `rx` (the caller's buffer).
+/// Consumes what it can of `rx` (the caller's buffer). The call that completes the head takes no body
+/// byte: it answers `More` (`Done` without a body) with `has_head` true, and `rx` may already hold
+/// body, so call it again before waiting for more.
 pub fn Reading.feed(mut r: Reading, mut rx: std.bytes.Bytes) -> Progress {
     if !rx.is_empty() { r.seen = true }
-    if r.phase is .Head { origin_head(mut r, mut rx) }
+    let full = false
     let phase = r.phase
     match phase {
+        .Head => origin_head(mut r, mut rx),
         .Sized(left) => {
-            let n = std.num.min(left, rx.len())
+            let room = std.num.min(left, origin_room(r))
+            r.body.reserve(room)
+            let n = std.num.min(room, rx.len())
             r.body.push_bytes(rx.view_of()[0..n])
             rx.consume(n)
             r.phase = if n == left { .Done } else { .Sized(left - n) }
+            full = n < left && origin_room(r) == 0
         },
-        .Chunked => {
-            let used: u64 = try { r.decoder.feed_bounded(rx.view_of(), mut r.body, r.max_body)? } catch {
-                http.BadReply { .. } => { r.phase = .Bad; 0 },
-                http.BodyTooLarge { .. } => { r.phase = .Bad; 0 },
-            }
-            rx.consume(used)
-            if r.decoder.is_done() { r.phase = .Done }
-        },
+        .Chunked => { full = origin_chunks(mut r, mut rx) },
         .UntilClose => {
-            if rx.len() > r.max_body - r.body.len() {
-                r.phase = .Bad
-            } else {
-                r.body.push_bytes(rx.view_of())
-                rx.clear()
-            }
+            let n = std.num.min(rx.len(), origin_room(r))
+            r.body.push_bytes(rx.view_of()[0..n])
+            rx.consume(n)
+            full = !rx.is_empty()
         },
-        .Head | .Done | .Bad => (),
+        .Done | .Bad => (),
     }
+    r.behind = !rx.is_empty()
     if r.phase is .Bad { return .Bad }
     if r.phase is .Done {
-        if !rx.is_empty() { r.reusable = false }
+        if r.behind { r.reusable = false }
         return .Done
     }
+    if full { return .Full }
+    if r.closed && !r.behind { return r.ended() }
     .More
 }
 
-/// The origin closed the connection: `Done` only when the body is delimited by the close.
+/// The origin closed the connection: `Done` only when the body is delimited by the close. `More`: the
+/// last `feed` left body bytes in `rx`, so go on with `feed`, which then ends with `Done` or `Bad`.
 pub fn Reading.ended(mut r: Reading) -> Progress {
+    r.closed = true
+    r.reusable = false
+    if r.phase is .Done { return .Done }
+    if r.phase is .Head | .Bad { return .Bad }
+    if r.behind { return .More }
     if r.phase is .UntilClose { r.phase = .Done }
     if r.phase is .Done { .Done } else { .Bad }
 }
 
+/// The final reply head, as soon as it is whole.
+pub fn Reading.has_head(r: Reading) -> bool { r.status != 0 }
+
+pub fn Reading.status(r: Reading) -> u16 { r.status }
+
+/// Its raw header lines, each ended by CRLF.
+pub fn Reading.fields(r: Reading) -> [u8] { r.fields.view_of() }
+
+pub fn Reading.framing(r: Reading) -> Framing { r.framing }
+
+/// Body bytes decoded so far and not yet discarded.
+pub fn Reading.body(r: Reading) -> [u8] { r.body.view_of() }
+
+/// Drops the first `n` of them: they were sent and are not kept.
+pub fn Reading.discard(mut r: Reading, n: u64) { r.body.consume(n) }
+
+/// Changes how many undiscarded body bytes may pile up. `feed` stops there and answers `Full` once it
+/// knows of one byte more, so a body of exactly `max` bytes still ends with `Done`.
+pub fn Reading.set_window(mut r: Reading, max: u64) { r.window = max }
+
+/// The final head with the undiscarded body.
 pub fn Reading.take(mut r: Reading) -> Reply {
     Reply {
         status: r.status,
@@ -208,6 +253,42 @@ pub fn Reading.take(mut r: Reading) -> Reply {
 
 /// No byte of a response was seen: a request on a reused connection may be retried.
 pub fn Reading.untouched(r: Reading) -> bool { !r.seen }
+
+priv fn origin_room(r: Reading) -> u64 {
+    if r.body.len() < r.window { r.window - r.body.len() } else { 0 }
+}
+
+/// Decodes chunks up to the window: whether it is full and more body follows.
+priv fn origin_chunks(mut r: Reading, mut rx: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    loop {
+        let room = origin_room(r)
+        let left = rx.len() - at
+        // `room` wire bytes never hold more than `room` body bytes. Without room, a cap at what is there
+        // lets only framing through: the last chunk may still follow.
+        let n = if room == 0 { left } else { std.num.min(left, room) }
+        let cap = if room == 0 { r.body.len() } else { std.u64.MAX }
+        let before = r.decoder
+        let used: u64 = try { r.decoder.feed_bounded(rx.view_of()[at..at + n], mut r.body, cap)? } catch {
+            http.BadReply { .. } => { r.phase = .Bad; return false },
+            http.BodyTooLarge { .. } => {
+                if room > 0 {
+                    r.phase = .Bad
+                    return false
+                }
+                r.decoder = before
+                rx.consume(at)
+                return true
+            },
+        }
+        at += used
+        if r.decoder.is_done() { r.phase = .Done }
+        if r.phase is .Done || room == 0 || (at == rx.len() && origin_room(r) > 0) {
+            rx.consume(at)
+            return false
+        }
+    }
+}
 
 /// Reads the final response head once it is whole, skipping 1xx ones, and picks the framing.
 priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
@@ -245,20 +326,21 @@ priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
         r.reusable = head.minor == 1
             && (if no_content { !announced } else { !(head.framing is .UntilClose) })
             && !origin_connection_lists(r.fields.view_of(), "close")
-        r.phase = if no_content {
-            .Done
+        r.framing = if no_content {
+            .Empty
         } else {
             match head.framing {
-                .Empty => .Done,
+                .Empty => .Empty,
                 .Chunked => .Chunked,
                 .UntilClose => .UntilClose,
-                .Sized { len } => if len > r.max_body {
-                    .Bad
-                } else {
-                    r.body.reserve(len)
-                    .Sized(len)
-                },
+                .Sized { len } => .Sized(len),
             }
+        }
+        r.phase = match r.framing {
+            .Empty | .Sized(0) => .Done,
+            .Sized(len) => .Sized(len),
+            .Chunked => .Chunked,
+            .UntilClose => .UntilClose,
         }
         rx.consume(end)
         return

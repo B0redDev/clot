@@ -1,0 +1,937 @@
+namespace clot
+
+priv const FRONT_TEST_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+priv const FRONT_TEST_LATER: std.time.Timestamp = std.time.Timestamp { ns: 1_800_003_600_000_000_000 }
+priv const FRONT_TEST_CA: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const FRONT_TEST_KEY: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+priv const FRONT_TEST_SERIAL: [u8; 16] = [0x81, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// A server and what its clients trust.
+priv linear struct FrontTestSite { server: tls.TlsServer, roots: std.bytes.Bytes }
+
+priv fn front_test_site() -> FrontTestSite fails { tls.CertWriteError, tls.ServerConfigError } {
+    let validity = tls.CertValidity { not_before: FRONT_TEST_NOW, not_after: FRONT_TEST_LATER }
+    let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "test root", key: FRONT_TEST_CA, serial: FRONT_TEST_SERIAL, validity })?
+    let leaf = tls.cert_leaf_p256("example.test", validity, root.view_of(), FRONT_TEST_CA, FRONT_TEST_KEY, FRONT_TEST_SERIAL)?
+    let key = tls.p256_pkcs8_pem(FRONT_TEST_KEY)?
+    let chain = tls.cert_pem(leaf.view_of())
+    let roots = std.bytes.Bytes.from_vec(tls.cert_pem(root.view_of()))
+    FrontTestSite { server: front_server(chain.view_of(), key.view_of())?, roots }
+}
+
+priv fn front_test_leave(move site: FrontTestSite) {
+    let FrontTestSite { server, .. } = move site
+    server.close()
+}
+
+/// The two ends of one connection and the plaintext each side got.
+priv linear struct FrontTestPair {
+    f: Front
+    client: Vec<tls.Session>
+    /// Ciphertext on its way to the front.
+    up: std.bytes.Bytes
+    /// What the client read and did not look at yet.
+    got: std.bytes.Bytes
+    closed: bool
+}
+
+priv fn front_test_front(site: FrontTestSite) -> Front {
+    Front.new(site.server, [7; 32], std.crypto.SipKey.from_bytes([3; 16]))
+}
+
+/// A finished handshake, `step` bytes at a time in both directions.
+priv fn front_test_pair(site: FrontTestSite, alpn: str, step: u64) -> FrontTestPair fails { tls.Error } {
+    let roots = tls.TrustStore.from_pem(site.roots.view_of())?
+    let f = front_test_front(site)
+    let cfg = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots, alpn: if alpn == "" { [] } else { alpn.split(",") } }
+    let hs = tls.TlsHandshake.client(move cfg, [9; 32], FRONT_TEST_NOW)
+    let client: Vec<tls.Session> = Vec.new_linear()
+    let down = std.bytes.Bytes.new()
+    let up = std.bytes.Bytes.new()
+    loop (cur: tls.TlsHandshake = hs) {
+        let moved = try cur.step(mut down, mut up)
+        let next: Option<tls.TlsHandshake> = match move moved {
+            .Ok(.NeedMore { hs }) => .Some(hs),
+            .Ok(.Established { session, .. }) => { client.push_linear(move session); .None },
+            .Err(e) => { f.close(); client.drain_with { move s => s.abort() }; fail e },
+        }
+        let rx = std.bytes.Bytes.new()
+        while !up.is_empty() {
+            let n = std.num.min(step, up.len())
+            rx.push_bytes(up.view_of()[0..n])
+            up.consume(n)
+            // A refusal reaches the client as an alert.
+            let _ = f.feed(mut rx)
+        }
+        match move next {
+            .None => break,
+            .Some(hs) => {
+                let n = std.num.min(step, f.output().len())
+                down.push_bytes(f.output()[0..n])
+                f.sent(n)
+                continue(hs)
+            },
+        }
+    }
+    FrontTestPair { f, client, up: std.bytes.Bytes.new(), got: std.bytes.Bytes.new(), closed: false }
+}
+
+priv fn front_test_close(move p: FrontTestPair) {
+    let FrontTestPair { f, client, .. } = move p
+    f.close()
+    client.drain_with { move s => s.abort() }
+}
+
+/// The client sends `plain`; the front reads it.
+priv fn front_test_say(mut p: FrontTestPair, plain: [u8]) -> bool {
+    p.up.reserve(tls.sealed_len(plain.len()))
+    let _ = p.client[0].seal(plain, mut p.up)
+    p.f.feed(mut p.up)
+}
+
+/// The client reads everything the front has to send.
+priv fn front_test_hear(mut p: FrontTestPair) {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(p.f.output())
+    let n = rx.len()
+    p.f.sent(n)
+    let answer = std.bytes.Bytes.new()
+    while !rx.is_empty() && !p.closed {
+        match try p.client[0].open(mut rx, mut p.got, mut answer) {
+            .Ok(opened) => if opened is .PeerClosed { p.closed = true },
+            .Err(e) => assert std.text.show(e) == "",
+        }
+    }
+}
+
+/// Every event left, as text.
+priv fn front_test_events(mut f: Front) -> str {
+    let out = std.bytes.Bytes.new()
+    let last: u32 = 0
+    while f.next() is .Some(ev) {
+        match ev {
+            .Open(id) => { out.push_str("open $id\n"); last = 0xffff_ffff },
+            .Gone(id) => { out.push_str("gone $id\n"); last = 0xffff_ffff },
+            .Request { stream, bytes } => {
+                if stream != last { out.push_str("$stream> ") }
+                out.push_bytes(bytes.view_of())
+                last = stream
+            },
+        }
+    }
+    out.to_str() ?? "not text"
+}
+
+/// A field as an HPACK literal, whatever it holds.
+priv fn front_test_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    assert name.len() < 127 && value.len() < 127
+    out.push_byte(0)
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    out.push_byte(value.len().to_u8())
+    out.push_str(value)
+}
+
+priv fn front_test_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    out.push_u24_be(payload.len().to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(stream)
+    out.push_bytes(payload)
+}
+
+/// HEADERS from `name=value` lines, valid or not.
+priv fn front_test_head(mut out: std.bytes.Bytes, stream: u32, end: bool, lines: [str]) {
+    let block = std.bytes.Bytes.new()
+    for line in lines {
+        let eq = line.find_from("=", 1) ?? line.len()
+        front_test_field(mut block, line[0..eq], line[eq + 1..line.len()])
+    }
+    front_test_frame(mut out, 1, if end { 5 } else { 4 }, stream, block.view_of())
+}
+
+priv fn front_test_hello() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(http.H2_PREFACE)
+    front_test_frame(mut out, 4, 0, 0, "")
+    out
+}
+
+/// The frames the client got, as `kind stream:code` words; the code is that of RST_STREAM and GOAWAY.
+priv fn front_test_frames(got: [u8]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at + 9 <= got.len() {
+        let n = std.bytes.load_u24_be(got, at).to_u64()
+        let kind = got[at + 3]
+        let id = std.bytes.load_u32_be(got, at + 5)
+        if kind == 3 { out.push("rst $id:${std.bytes.load_u32_be(got, at + 9)} ") }
+        if kind == 7 { out.push("goaway ${std.bytes.load_u32_be(got, at + 13)} ") }
+        if kind == 1 { out.push("headers $id ") }
+        at += 9 + n
+    }
+    assert at == got.len()
+    out
+}
+
+/// An HTTP/2 client over a pair.
+priv fn front_test_h2(mut p: FrontTestPair, cfg: http.H2Config) -> http.H2Conn {
+    let wire = std.bytes.Bytes.new()
+    let c = http.H2Conn.open(.Client, cfg, mut wire)
+    assert front_test_say(mut p, wire.view_of())
+    c
+}
+
+/// What the client's streams got: bodies by stream id, and the rest as words.
+priv struct FrontTestSeen { bodies: Vec<std.bytes.Bytes>, words: str }
+
+priv fn front_test_seen() -> FrontTestSeen {
+    FrontTestSeen { bodies: [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()], words: "" }
+}
+
+/// The client reads everything, gives back credit when `credit`, and answers.
+priv fn front_test_pump(mut p: FrontTestPair, mut c: http.H2Conn, mut seen: FrontTestSeen, credit: bool) {
+    front_test_hear(mut p)
+    let wire = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let got: Result<Option<http.H2StreamEvent>, http.H2Error> = try c.receive_stream(p.got.view_of(), mut at, mut wire)
+        assert got.is_ok()
+        let .Ok(.Some(ev)) = move got else { break }
+        match move ev {
+            .Headers { stream, headers, end_stream } => {
+                seen.words.push("$stream[")
+                for h in headers { seen.words.push("${h.name.to_str() ?? "?"}=${h.value.to_str() ?? "?"};") }
+                seen.words.push(if end_stream { "]end " } else { "] " })
+            },
+            .Data { stream, bytes, end_stream } => {
+                seen.bodies[(stream / 2).to_u64()].push_bytes(bytes.view_of())
+                if credit { c.release_stream_capacity(stream, bytes.len(), mut wire) ?? () }
+                if end_stream { seen.words.push("$stream:end ") }
+            },
+            .Informational { stream, headers } => seen.words.push("$stream:${headers[0].value.to_str() ?? "?"} "),
+            .Reset { stream, code } => seen.words.push("$stream:reset $code "),
+            .GoAway { code, .. } => seen.words.push("goaway $code "),
+            .Trailers { .. } => seen.words.push("trailers "),
+        }
+    }
+    p.got.clear()
+    if !wire.is_empty() { let _ = front_test_say(mut p, wire.view_of()) }
+}
+
+priv fn front_test_ask(path: str) -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "example.test"),
+        http.H2Field.new(":path", path),
+    ]
+}
+
+/// An HTTP/2 connection with `n` GET requests already read.
+priv fn front_test_asked(mut p: FrontTestPair, cfg: http.H2Config, n: u64) -> http.H2Conn {
+    let c = front_test_h2(mut p, cfg)
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..n { assert (try c.open_stream(front_test_ask("/"), true, mut wire)).is_ok() }
+    assert front_test_say(mut p, wire.view_of())
+    let _ = front_test_events(mut p.f)
+    c
+}
+
+priv fn front_test_body(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte((i % 251).to_u8()) }
+    b
+}
+
+test "a handshake cut into single bytes picks HTTP/1.1 or HTTP/2 and then carries data" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    for alpn in ["", "http/1.1", "http/1.1,h2"] {
+        let p = front_test_pair(site, alpn, 1)?
+        assert p.f.is_h2() == alpn.ends_with("h2")
+        if !p.f.is_h2() {
+            assert front_test_say(mut p, "GET / HTTP/1.1\r\n\r\nand more")
+            assert front_test_events(mut p.f) == "open 0\n0> GET / HTTP/1.1\r\n\r\nand more"
+            assert p.f.send(0, "HTTP/1.1 200 OK\r\n\r\n", "body", true) == .Some(23)
+            front_test_hear(mut p)
+            assert std.bytes.eq(p.got.view_of(), "HTTP/1.1 200 OK\r\n\r\nbody")
+            assert p.f.send(1, "", "x", false) is .None
+        }
+        front_test_close(move p)
+    }
+}
+
+test "HTTP/2 requests become exactly these HTTP/1.1 bytes" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    front_test_head(mut wire, 1, true, [
+        ":method=GET", ":scheme=https", ":authority=example.test:8443", ":path=/a?b=c", "cookie=a=1", "accept=*/*",
+        "host=EXAMPLE.test:8443", "te=trailers", "cookie=b=2", "x-odd=\u{e9}",
+    ])
+    // A length, then its body in two frames, padded.
+    front_test_head(mut wire, 3, false, [":method=POST", ":scheme=https", ":path=/p", "host=example.test", "content-length=5", "expect=100-continue"])
+    front_test_frame(mut wire, 0, 0, 3, "he")
+    front_test_frame(mut wire, 0, 9, 3, [2, 108, 108, 111, 0, 0])
+    // No length: chunks. The peer's trailers end the body and go no further.
+    front_test_head(mut wire, 5, false, [":method=PUT", ":scheme=https", ":authority=example.test", ":path=/q"])
+    front_test_frame(mut wire, 0, 0, 5, "0123456789abcdefg")
+    front_test_head(mut wire, 5, true, ["x-sum=1"])
+    front_test_head(mut wire, 7, false, [":method=POST", ":scheme=https", ":authority=example.test", ":path=/r"])
+    front_test_frame(mut wire, 0, 1, 7, "z")
+    front_test_head(mut wire, 9, false, [":method=POST", ":scheme=https", ":authority=example.test", ":path=/s"])
+    front_test_frame(mut wire, 0, 1, 9, "")
+    assert front_test_say(mut p, wire.view_of())
+    assert front_test_events(mut p.f) == "open 1
+1> GET /a?b=c HTTP/1.1\r\nHost: example.test:8443\r\naccept: */*\r\nx-odd: \u{e9}\r\nCookie: a=1; b=2\r\n\r\nopen 3
+3> POST /p HTTP/1.1\r\nHost: example.test\r\ncontent-length: 5\r\n\r\nhelloopen 5
+5> PUT /q HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n0123456789abcdefg\r\n0\r\n\r\nopen 7
+7> POST /r HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\nopen 9
+9> POST /s HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    front_test_close(move p)
+}
+
+/// What becomes of one request, given as `name=value` lines: its events, then what the client is told.
+priv fn front_test_try(mut p: FrontTestPair, stream: u32, end: bool, lines: [str], body: [u8]) -> str {
+    let wire = std.bytes.Bytes.new()
+    front_test_head(mut wire, stream, end, lines)
+    if !end { front_test_frame(mut wire, 0, 1, stream, body) }
+    if !front_test_say(mut p, wire.view_of()) { return "over" }
+    p.got.clear()
+    front_test_hear(mut p)
+    "${front_test_events(mut p.f)}${front_test_frames(p.got.view_of())}"
+}
+
+test "a malformed or smuggling HTTP/2 request is reset and never becomes a request" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    assert front_test_say(mut p, front_test_hello().view_of())
+    let id: u32 = 1
+    // Paths, methods and authorities that would end the line or the token.
+    for path in ["/a b", "/a HTTP/1.1\r\nX: y", "/a\r\n\r\nGET /b", "/a\tb", "/a\u{0}", "/\u{e9}", "/a#b", "", "a", "http://example.test/", "*"] {
+        assert front_test_try(mut p, id, true, [":method=GET", ":scheme=https", ":authority=example.test", ":path=$path"], "") == "rst $id:1 "
+        id += 2
+    }
+    for method in ["", "GET /x HTTP/1.1\r\nA:", "G T", "GET\r\n"] {
+        assert front_test_try(mut p, id, true, [":method=$method", ":scheme=https", ":authority=example.test", ":path=/"], "") == "rst $id:1 "
+        id += 2
+    }
+    for host in ["", "a b", "a\r\nX: y", "user@a", "a/b", "a,b"] {
+        assert front_test_try(mut p, id, true, [":method=GET", ":scheme=https", ":authority=$host", ":path=/"], "") == "rst $id:1 "
+        id += 2
+    }
+    // One bad field after good ones.
+    for line in [
+        "X-Upper=1", "x y=1", "x\r\ny=1", "x:y=1", "x\u{0}=1", "x=a\r\nY: b", "x=a\nb", "x=a\u{0}b", "x= a", "x=a ",
+        "connection=close", "connection=te", "keep-alive=1", "proxy-connection=close", "transfer-encoding=chunked", "upgrade=h2c", "te=gzip",
+        "host=other.test", ":path=/twice", ":status=200", ":protocol=websocket", ":odd=1", "content-length=1x", "content-length=-1",
+        "content-length=+0", "content-length=0, 0", "content-length=99999999999999999999", "content-length=",
+    ] {
+        assert front_test_try(mut p, id, true, [":method=GET", ":scheme=https", ":authority=example.test", ":path=/", line.clone()], "") == "rst $id:1 "
+        id += 2
+    }
+    assert front_test_try(mut p, id, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/", "content-length=0", "content-length=0"], "") == "rst $id:1 "
+    assert front_test_try(mut p, id + 2, true, [":method=GET", ":scheme=https", ":authority=a", "accept=*/*", ":path=/"], "") == "rst ${id + 2}:1 "
+    assert front_test_try(mut p, id + 4, true, [":method=GET", ":scheme=https", ":authority=a"], "") == "rst ${id + 4}:1 "
+    assert front_test_try(mut p, id + 6, true, [":method=GET", ":authority=a", ":path=/"], "") == "rst ${id + 6}:1 "
+    assert front_test_try(mut p, id + 8, true, [":method=GET", ":scheme=https", ":path=/"], "") == "rst ${id + 8}:1 "
+    assert front_test_try(mut p, id + 10, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/", "content-length=3"], "") == "rst ${id + 10}:1 "
+    // A tunnel is answered, not passed on.
+    assert front_test_try(mut p, id + 12, true, [":method=CONNECT", ":authority=a:443"], "") == "headers ${id + 12} "
+    // The connection still serves.
+    assert front_test_try(mut p, id + 14, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/"], "") == "open ${id + 14}\n${id + 14}> GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    front_test_close(move p)
+}
+
+test "a body that does not match its content-length takes the request back" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    assert front_test_say(mut p, front_test_hello().view_of())
+    let id: u32 = 1
+    for body in ["abcd", "abcdef\r\nGET /smuggled HTTP/1.1"] {
+        let got = front_test_try(mut p, id, false, [":method=POST", ":scheme=https", ":authority=a", ":path=/", "content-length=5"], body)
+        assert got == "open $id\n$id> POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 5\r\n\r\ngone $id\nrst $id:1 "
+        assert p.f.send(id, "HTTP/1.1 200 OK\r\n\r\n", "", true) is .None
+        id += 2
+    }
+    front_test_close(move p)
+}
+
+test "an answer head becomes lowercase fields without the ones about the connection" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config.streaming(), 4)
+    let seen = front_test_seen()
+    assert p.f.send(1, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", "", false) is .Some(_)
+    let head = "HTTP/1.1 200 OK\r\nContent-Type:  text/html \r\nConnection: close\r\nKeep-Alive: 5\r\nTransfer-Encoding: chunked\r\nUpgrade: x\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Empty:\r\n\r\n"
+    assert p.f.send(1, head, "abc", false) == .Some(head.len() + 3)
+    assert p.f.send(1, "", "de", false) == .Some(2)
+    assert p.f.send(1, "", "", true) == .Some(0)
+    assert p.f.send(1, "", "x", true) is .None
+    // Origins send a length with a 204.
+    let empty = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+    assert p.f.send(3, empty, "", true) == .Some(empty.len())
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert seen.words == "1:103 1[:status=200;content-type=text/html;set-cookie=a=1;set-cookie=b=2;x-empty=;] 1:end 3[:status=204;]end "
+    assert std.bytes.eq(seen.bodies[0].view_of(), "abcde")
+
+    // Less than the head promised, or no head at all: reset, so the part cannot pass for the whole.
+    seen = front_test_seen()
+    assert p.f.send(5, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", "abc", true) is .None
+    assert p.f.send(7, "HTTP/1.1 200 OK\r\nBroken\r\n\r\n", "", true) is .None
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert seen.words == "5[:status=200;content-length=9;] 5:reset 2 7:reset 2 "
+    front_test_close(move p)
+}
+
+test "an answer stops at the flow-control window and goes on after WINDOW_UPDATE" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config { mode: .Streaming, initial_stream_window: 20_000 }, 1)
+    let seen = front_test_seen()
+    let body = front_test_body(300_000)
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n"
+    let took = p.f.send(1, head, body.view_of(), true) ?? 0
+    assert took == head.len() + 20_000
+    assert p.f.send(1, "", "x", false) == .Some(0)
+    let at = took - head.len()
+    let rounds: u64 = 0
+    while at < body.len() && rounds < 100 {
+        front_test_pump(mut p, mut c, mut seen, true)
+        at += p.f.send(1, "", body.view_of()[at..body.len()], true) ?? 0
+        rounds += 1
+    }
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert std.bytes.eq(seen.bodies[0].view_of(), body.view_of())
+    assert seen.words == "1[:status=200;content-length=300000;] 1:end " && c.active() == 0
+    front_test_close(move p)
+}
+
+test "answers take turns whatever order the caller offers them in, and output stays under 64 KiB" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config.streaming(), 4)
+    let seen = front_test_seen()
+    front_test_pump(mut p, mut c, mut seen, true)
+    let body = front_test_body(400_000)
+    let at: Vec<u64> = [0, 0, 0]
+    for i in 0u64..3 { assert p.f.send((i * 2 + 1).to_u32(), "HTTP/1.1 200 OK\r\n\r\n", "", false) == .Some(19) }
+    let small = false
+    for round in 0u64..40 {
+        // Always the first stream first, as a careless caller would.
+        for i in 0u64..3 {
+            if at[i] == body.len() { continue }
+            at[i] += p.f.send((i * 2 + 1).to_u32(), "", body.view_of()[at[i]..body.len()], true) ?? 0
+        }
+        // A short answer that comes late waits its turn, not for the end of the long ones.
+        if round > 0 && !small { small = p.f.send(7, "HTTP/1.1 200 OK\r\n\r\n", "hi", true) == .Some(21) }
+        assert p.f.output().len() <= 65_536
+        assert round < 6 || small
+        if round == 5 { for i in 0u64..3 { assert at[i] > 60_000 && at[i] < 200_000 } }
+        front_test_pump(mut p, mut c, mut seen, true)
+    }
+    for i in 0u64..3 { assert std.bytes.eq(seen.bodies[i].view_of(), body.view_of()) }
+    assert std.bytes.eq(seen.bodies[3].view_of(), "hi")
+
+    front_test_close(move p)
+}
+
+test "a stream turned away does not hold back the others once its peer takes its credit away" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    for id in [1u32, 3] { front_test_head(mut wire, id, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/"]) }
+    front_test_frame(mut wire, 8, 0, 0, [0, 16, 0, 0])
+    assert front_test_say(mut p, wire.view_of())
+    let body = front_test_body(100_000)
+    for id in [1u32, 3] { assert p.f.send(id, "HTTP/1.1 200 OK\r\n\r\n", "", false) == .Some(19) }
+    assert (p.f.send(1, "", body.view_of(), false) ?? 0) > 60_000
+    assert p.f.send(3, "", "waits", false) == .Some(0)
+    front_test_hear(mut p)
+    // Windows start at 0 from now on, and only stream 1 gets more.
+    wire.clear()
+    front_test_frame(mut wire, 4, 0, 0, [0, 4, 0, 0, 0, 0])
+    front_test_frame(mut wire, 8, 0, 1, [0, 4, 0, 0])
+    assert front_test_say(mut p, wire.view_of())
+    assert p.f.send(3, "", "x", false) == .Some(0)
+    assert p.f.send(1, "", "goes on", false) == .Some(7)
+    front_test_close(move p)
+}
+
+test "a head that does not fit waits whole" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config.streaming(), 2)
+    let seen = front_test_seen()
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert p.f.send(1, "HTTP/1.1 200 OK\r\n\r\n", front_test_body(50_000).view_of(), true) == .Some(50_019)
+    let head = "HTTP/1.1 200 OK\r\n"
+    for _ in 0..100 { head.push("X-Long: ${"v".repeat(200)}\r\n") }
+    head.push("\r\n")
+    assert p.f.send(3, head, "body", true) == .Some(0)
+    assert p.f.output().len() < 51_000
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert p.f.send(3, head, "body", true) == .Some(head.len() + 4)
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert std.bytes.eq(seen.bodies[1].view_of(), "body")
+    front_test_close(move p)
+}
+
+test "an upload larger than the windows keeps getting credit" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_h2(mut p, http.H2Config.streaming())
+    let seen = front_test_seen()
+    front_test_pump(mut p, mut c, mut seen, true)
+    let ask = front_test_ask("/")
+    ask.push(http.H2Field.new("content-length", "400000"))
+    let wire = std.bytes.Bytes.new()
+    assert (try c.open_stream(move ask, false, mut wire)).is_ok()
+    assert front_test_say(mut p, wire.view_of())
+    let _ = front_test_events(mut p.f)
+    let body = front_test_body(400_000)
+    let got = std.bytes.Bytes.new()
+    wire.clear()
+    // The client queues what it has no credit for and sends it as credit comes.
+    assert (try c.send_data(1, body.view_of(), true, mut wire)).is_ok()
+    assert front_test_say(mut p, wire.view_of())
+    for _ in 0..40 {
+        while p.f.next() is .Some(ev) { if ev is .Request { bytes, .. } { got.push_bytes(bytes.view_of()) } }
+        front_test_pump(mut p, mut c, mut seen, true)
+    }
+    assert std.bytes.eq(got.view_of(), body.view_of())
+    front_test_close(move p)
+}
+
+test "when the connection's credit is the limit, a download does not starve a short answer" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config { mode: .Streaming, initial_stream_window: 4_000_000 }, 2)
+    let seen = front_test_seen()
+    front_test_pump(mut p, mut c, mut seen, true)
+    let body = front_test_body(100_000)
+    for id in [1u32, 3] { assert p.f.send(id, "HTTP/1.1 200 OK\r\n\r\n", "", false) == .Some(19) }
+    let done = false
+    for round in 0u64..20 {
+        // The download has no end and always asks first, until it gets nothing.
+        while (p.f.send(1, "", body.view_of(), false) ?? 0) > 0 {}
+        if round > 2 && !done { done = p.f.send(3, "", "hi", true) == .Some(2) }
+        front_test_pump(mut p, mut c, mut seen, true)
+    }
+    assert done && std.bytes.eq(seen.bodies[1].view_of(), "hi")
+    assert seen.bodies[0].len() > 300_000
+    front_test_close(move p)
+}
+
+test "a burst of tiny frames leaves no large buffer behind" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    front_test_head(mut wire, 1, false, [":method=POST", ":scheme=https", ":authority=a", ":path=/"])
+    for _ in 0..5_000 { front_test_frame(mut wire, 0, 0, 1, "x") }
+    assert front_test_say(mut p, wire.view_of())
+    assert p.f.events.cap() >= 5_000
+    let _ = front_test_events(mut p.f)
+    assert p.f.events.cap() <= 64
+    front_test_close(move p)
+}
+
+/// A request that names a 4,000-byte field `times` times, one byte each: HPACK entry 62.
+priv fn front_test_bomb(mut out: std.bytes.Bytes, stream: u32, first: bool, times: u64) {
+    let block = std.bytes.Bytes.new()
+    front_test_field(mut block, ":method", "GET")
+    front_test_field(mut block, ":scheme", "https")
+    front_test_field(mut block, ":authority", "a")
+    front_test_field(mut block, ":path", "/")
+    if first {
+        // Literal with incremental indexing; 4,000 is 127 + 33 + 30 * 128.
+        block.push_bytes([0x40, 1, 120, 0x7f, 0xa1, 0x1e])
+        for _ in 0..4_000 { block.push_byte('v') }
+    }
+    for _ in 0..times { block.push_byte(0xbe) }
+    front_test_frame(mut out, 1, 5, stream, block.view_of())
+}
+
+test "request heads count towards the 1 MiB, and none is larger than 16 KiB" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    for i in 0u32..120 {
+        front_test_bomb(mut wire, i * 2 + 1, i == 0, 3)
+        p.up.reserve(tls.sealed_len(wire.len()))
+        let _ = p.client[0].seal(wire.view_of(), mut p.up)
+        wire.clear()
+    }
+    let total: u64 = 0
+    let rounds: u64 = 0
+    loop {
+        assert p.f.feed(mut p.up)
+        let held: u64 = 0
+        while p.f.next() is .Some(ev) { if ev is .Request { bytes, .. } { held += bytes.len() } }
+        assert held < 1_100_000
+        if held == 0 { break }
+        total += held
+        rounds += 1
+    }
+    assert rounds == 2 && total > 1_400_000 && p.up.is_empty()
+    front_test_close(move p)
+
+    let q = front_test_pair(site, "h2", 65_536)?
+    let long = front_test_hello()
+    front_test_bomb(mut long, 1, true, 4)
+    assert front_test_say(mut q, long.view_of())
+    front_test_hear(mut q)
+    assert front_test_events(mut q.f) == "" && front_test_frames(q.got.view_of()).contains("rst 1:11 ")
+    front_test_close(move q)
+}
+
+test "answers that only HTTP/1.1 allows still reach an HTTP/2 client" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config { mode: .Streaming, max_header_fields: 2_000 }, 4)
+    let seen = front_test_seen()
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert p.f.send(1, "HTTP/1.1 999 Denied\r\nHost: https://a.test/\r\nhost:\r\nContent-Length: 2\r\n\r\n", "hi", true) is .Some(_)
+    // A 205 has no body, whether the origin's comes with the head or after it.
+    assert p.f.send(3, "HTTP/1.1 205 Reset Content\r\n\r\n", "hi", true) == .Some(32)
+    assert p.f.send(5, "HTTP/1.1 205 Reset Content\r\n\r\n", "", false) == .Some(30)
+    assert p.f.send(5, "", "hi", false) == .Some(2)
+    assert p.f.send(5, "", "hi", true) == .Some(2)
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert seen.words == "1[:status=502;content-length=2;] 1:end 3[:status=205;]end 5[:status=205;] 5:end "
+    assert std.bytes.eq(seen.bodies[0].view_of(), "hi")
+    // As many lines as the origin side takes, and a few of Clot's own.
+    let head = "HTTP/1.1 200 OK\r\n"
+    for _ in 0..1_030 { head.push("A: b\r\n") }
+    head.push("\r\n")
+    assert p.f.send(7, head, "", true) == .Some(head.len())
+    front_test_close(move p)
+}
+
+test "a peer that does not read gets at most 64 KiB queued on HTTP/1.1 too" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "", 65_536)?
+    let body = front_test_body(200_000)
+    let at: u64 = 0
+    for _ in 0..50 {
+        at += p.f.send(0, "", body.view_of()[at..body.len()], true) ?? 0
+        assert p.f.output().len() <= 65_536
+    }
+    assert at < 65_536 && at > 60_000 && p.f.send(0, "", "x", false) == .Some(0)
+    // Partial writes: what is left is still the same ciphertext.
+    while at < body.len() || p.f.output().len() > 0 {
+        let n = std.num.min(7_001, p.f.output().len())
+        p.up.push_bytes(p.f.output()[0..n])
+        p.f.sent(n)
+        at += p.f.send(0, "", body.view_of()[at..body.len()], true) ?? 0
+    }
+    let answer = std.bytes.Bytes.new()
+    while !p.up.is_empty() { assert (try p.client[0].open(mut p.up, mut p.got, mut answer)).is_ok() }
+    assert std.bytes.eq(p.got.view_of(), body.view_of())
+    front_test_close(move p)
+}
+
+test "an answer that ends before its request stops the rest of the request" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    let lines: [str; 5] = [":method=POST", ":scheme=https", ":authority=a", ":path=/", "content-length=9"]
+    front_test_head(mut wire, 1, false, lines)
+    assert front_test_say(mut p, wire.view_of())
+    let _ = front_test_events(mut p.f)
+    let head = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"
+    assert p.f.send(1, head, "", true) == .Some(head.len())
+    front_test_hear(mut p)
+    assert front_test_frames(p.got.view_of()) == "headers 1 rst 1:0 "
+    // Already on its way when the client learned it.
+    wire.clear()
+    front_test_frame(mut wire, 0, 1, 1, "123456789")
+    assert front_test_say(mut p, wire.view_of())
+    assert front_test_events(mut p.f) == ""
+    front_test_close(move p)
+}
+
+test "abort resets one stream, and a reset by the peer reports it gone" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config.streaming(), 3)
+    let seen = front_test_seen()
+    assert p.f.send(1, "HTTP/1.1 200 OK\r\n\r\n", "part", false) == .Some(23)
+    p.f.abort(1)
+    assert p.f.send(1, "", "more", true) is .None
+    let wire = std.bytes.Bytes.new()
+    c.cancel(3, mut wire)
+    assert front_test_say(mut p, wire.view_of())
+    assert front_test_events(mut p.f) == "gone 3\n"
+    assert p.f.send(3, "HTTP/1.1 200 OK\r\n\r\n", "", true) is .None
+    assert p.f.send(5, "HTTP/1.1 200 OK\r\n\r\n", "fine", true) == .Some(23)
+    front_test_pump(mut p, mut c, mut seen, true)
+    assert seen.words == "1[:status=200;] 1:reset 2 5[:status=200;] 5:end "
+    front_test_close(move p)
+}
+
+test "aborting an HTTP/1.1 connection leaves out the close_notify that finish sends" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    for clean in [true, false] {
+        let p = front_test_pair(site, "http/1.1", 65_536)?
+        assert p.f.send(0, "", "part", false) == .Some(4)
+        if clean { p.f.finish() } else { p.f.abort(0) }
+        assert p.f.send(0, "", "more", false) is .None
+        assert !front_test_say(mut p, "GET")
+        front_test_hear(mut p)
+        assert std.bytes.eq(p.got.view_of(), "part") && p.closed == clean
+        front_test_close(move p)
+    }
+}
+
+test "finish says GOAWAY then close_notify, and either from the peer is taken as it should" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let c = front_test_asked(mut p, http.H2Config.streaming(), 1)
+    let seen = front_test_seen()
+    // A client's GOAWAY lets the open stream end.
+    let wire = std.bytes.Bytes.new()
+    c.drain(mut wire)
+    assert front_test_say(mut p, wire.view_of())
+    assert p.f.send(1, "HTTP/1.1 200 OK\r\n\r\n", "ok", true) == .Some(21)
+    p.f.finish()
+    front_test_pump(mut p, mut c, mut seen, false)
+    assert seen.words == "1[:status=200;] 1:end goaway 0 " && p.closed
+    front_test_close(move p)
+
+    // A close_notify ends the connection, after the request before it.
+    let q = front_test_pair(site, "h2", 65_536)?
+    let hello = front_test_hello()
+    front_test_head(mut hello, 1, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/"])
+    q.up.reserve(tls.sealed_len(hello.len()))
+    let _ = q.client[0].seal(hello.view_of(), mut q.up)
+    q.client[0].close_notify_in_place(mut q.up)
+    assert q.f.feed(mut q.up) && q.f.read_closed()
+    assert front_test_events(mut q.f) == "open 1\n1> GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert q.f.send(1, "HTTP/1.1 200 OK\r\n\r\n", "ok", true) == .Some(21)
+    q.f.finish()
+    assert !q.f.feed(mut q.up)
+    front_test_close(move q)
+}
+
+test "a client that closes its side after an HTTP/1.1 request still gets the answer" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "http/1.1", 65_536)?
+    p.up.reserve(tls.sealed_len(64))
+    let _ = p.client[0].seal("GET / HTTP/1.1\r\n\r\n", mut p.up)
+    assert !p.f.read_closed()
+    let bye = std.bytes.Bytes.new()
+    p.client[0].close_notify_in_place(mut bye)
+    p.up.push_bytes(bye.view_of())
+    p.up.push_str("ignored")
+    assert p.f.feed(mut p.up) && p.f.read_closed()
+    assert front_test_events(mut p.f) == "open 0\n0> GET / HTTP/1.1\r\n\r\n"
+    // What follows a close_notify is dropped, so the caller's buffer cannot fill up.
+    assert p.f.feed(mut p.up) && p.up.is_empty() && p.f.next() is .None
+    // This client wiped its keys with its close, so what it would read can only be measured.
+    let before = p.f.output().len()
+    assert p.f.send(0, "HTTP/1.1 200 OK\r\n\r\n", "body", true) == .Some(23)
+    assert p.f.output().len() == before + 23 + 22
+    p.f.finish()
+    assert !p.f.feed(mut p.up) && p.f.send(0, "", "x", true) is .None
+    front_test_close(move p)
+}
+
+test "a protocol error ends the connection with its GOAWAY" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    front_test_frame(mut wire, 0, 0, 1, "data on a stream that was never opened")
+    assert !front_test_say(mut p, wire.view_of())
+    front_test_hear(mut p)
+    assert front_test_frames(p.got.view_of()) == "goaway 1 " && p.closed
+    front_test_close(move p)
+}
+
+test "garbage instead of a ClientHello gets an alert, and no common protocol too" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let f = front_test_front(site)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert !f.feed(mut rx) && f.next() is .None
+    assert f.output().len() == 7 && f.output()[0] == 21
+    assert !f.feed(mut rx) && f.send(0, "", "x", false) is .None
+    f.abort(0)
+    f.finish()
+    f.close()
+    // 120 is no_application_protocol.
+    let refused = try { front_test_close(front_test_pair(site, "spdy/3", 65_536)?); "" } catch { e => std.text.show(e) }
+    assert refused.contains("120")
+}
+
+test "bodies nobody takes stop at 1 MiB, and go on once taken" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    let chunk = front_test_body(16_000)
+    // 100 streams of 64,000 bytes each: all within the windows.
+    for i in 0u32..100 {
+        front_test_head(mut wire, i * 2 + 1, false, [":method=POST", ":scheme=https", ":authority=a", ":path=/", "content-length=64000"])
+        for _ in 0..4 { front_test_frame(mut wire, 0, 0, i * 2 + 1, chunk.view_of()) }
+    }
+    assert front_test_say(mut p, wire.view_of())
+    let total: u64 = 0
+    let rounds: u64 = 0
+    loop {
+        let held: u64 = 0
+        while p.f.next() is .Some(ev) { if ev is .Request { bytes, .. } { held += bytes.len() } }
+        assert held < 1_100_000
+        if held == 0 { break }
+        total += held
+        rounds += 1
+        assert p.f.feed(mut p.up)
+    }
+    assert rounds >= 6 && p.up.is_empty()
+    assert total == 100 * (64_000 + "POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 64000\r\n\r\n".len())
+    front_test_close(move p)
+}
+
+test "a peer that makes the front talk without reading it is cut off" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let p = front_test_pair(site, "h2", 65_536)?
+    let wire = front_test_hello()
+    front_test_head(mut wire, 1, false, [":method=POST", ":scheme=https", ":authority=a", ":path=/"])
+    let turns: u64 = 0
+    while turns < 200 && front_test_say(mut p, wire.view_of()) {
+        while p.f.next() is .Some(_) {}
+        wire.clear()
+        for _ in 0..200 {
+            front_test_frame(mut wire, 6, 0, 0, "12345678")
+            front_test_frame(mut wire, 0, 0, 1, "x")
+        }
+        turns += 1
+    }
+    assert turns > 50 && turns < 100 && p.f.output().len() < 300_000
+    front_test_close(move p)
+}
+
+@overflow(wrap)
+priv fn front_test_random(mut seed: u64) -> u64 {
+    seed ^= seed >> 12
+    seed ^= seed << 25
+    seed ^= seed >> 27
+    (seed * 2_685_821_657_736_338_717) >> 16
+}
+
+/// Flips, drops, repeats or cuts a few bytes.
+priv fn front_test_mutate(good: [u8], mut seed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(good)
+    for _ in 0..1 + front_test_random(mut seed) % 4 {
+        if out.is_empty() { break }
+        let at = front_test_random(mut seed) % out.len()
+        match front_test_random(mut seed) % 5 {
+            0 => out.truncate(at),
+            1 => {
+                let tail = std.bytes.Bytes.new()
+                tail.push_bytes(out.view_of()[at..out.len()])
+                out.push_bytes(tail.view_of())
+            },
+            2 => out.set(at, [0u8, 1, 5, 9, 0x7f, 0x80, 0xff, 13][front_test_random(mut seed) % 8]),
+            _ => out.set(at, (front_test_random(mut seed) & 255).to_u8()),
+        }
+    }
+    out
+}
+
+test "no mutated record or frame traps, and every request that comes out is one whole head" {
+    let site = front_test_site()?
+    defer front_test_leave(move site)
+    let good = std.bytes.Bytes.new()
+    front_test_frame(mut good, 4, 0, 0, [0, 4, 0, 0, 0x40, 0, 0, 3, 0, 0, 0, 9])
+    front_test_head(mut good, 1, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/a", "cookie=a=1", "x-y=z"])
+    front_test_frame(mut good, 6, 0, 0, "12345678")
+    front_test_head(mut good, 3, false, [":method=POST", ":scheme=https", ":path=/b", "host=a", "content-length=5"])
+    front_test_frame(mut good, 0, 1, 3, "hello")
+    front_test_frame(mut good, 8, 0, 0, [0, 1, 0, 0])
+    front_test_head(mut good, 5, false, [":method=PUT", ":scheme=https", ":authority=a", ":path=/c"])
+    front_test_frame(mut good, 0, 8, 5, [1, 120, 121, 0])
+    front_test_frame(mut good, 3, 0, 1, [0, 0, 0, 8])
+    front_test_head(mut good, 5, true, ["x-end=1"])
+    let seed: u64 = 0x243f_6a88_85a3_08d3
+    let requests: u64 = 0
+    let ends: u64 = 0
+    for round in 0u64..150 {
+        let p = front_test_pair(site, "h2", 65_536)?
+        assert front_test_say(mut p, http.H2_PREFACE)
+        let ok = true
+        if round % 4 == 0 {
+            // Broken records.
+            p.up.reserve(tls.sealed_len(good.len()))
+            let _ = p.client[0].seal(good.view_of(), mut p.up)
+            let bad = front_test_mutate(p.up.view_of(), mut seed)
+            ok = p.f.feed(mut bad)
+        } else {
+            // Broken frames, whole or cut in two.
+            let bad = front_test_mutate(good.view_of(), mut seed)
+            let cut = front_test_random(mut seed) % (bad.len() + 1)
+            ok = front_test_say(mut p, bad.view_of()[0..cut]) && front_test_say(mut p, bad.view_of()[cut..bad.len()])
+        }
+        if !ok { ends += 1 }
+        let opened: u32 = 0
+        while p.f.next() is .Some(ev) {
+            match ev {
+                .Request { stream, bytes } => {
+                    // The first bytes of a stream are its head and nothing else.
+                    let at: u64 = 0
+                    if opened == stream {
+                        assert (http.scan_head(bytes.view_of(), mut at) ?? 0) == bytes.len()
+                        requests += 1
+                    }
+                    opened = 0
+                    let _ = p.f.send(stream, "HTTP/1.1 200 OK\r\nA: b\r\n\r\n", bytes.view_of(), round % 2 == 0)
+                },
+                .Open(id) => opened = id,
+                .Gone(id) => { assert p.f.send(id, "", "x", true) is .None; p.f.abort(id) },
+            }
+        }
+        front_test_close(move p)
+    }
+    assert requests > 100 && ends > 40
+
+    // Broken ClientHellos.
+    let hs = tls.TlsHandshake.client(tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots: tls.TrustStore.new() }, [9; 32], FRONT_TEST_NOW)
+    let none = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let step = try hs.step(mut none, mut hello)
+    match move step {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() },
+        .Ok(.Established { session, .. }) => session.abort(),
+        .Err(e) => fail e,
+    }
+    for _ in 0..400 {
+        let f = front_test_front(site)
+        let bad = front_test_mutate(hello.view_of(), mut seed)
+        if !f.feed(mut bad) { assert f.output().len() > 0 }
+        f.close()
+    }
+}
