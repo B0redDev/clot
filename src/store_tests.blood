@@ -1,0 +1,484 @@
+namespace clot
+
+/// 64 shards of `shard_bytes` each; uncacheable marks last 100 ms.
+priv fn store_test_open(shard_bytes: u64) -> Store needs { std.sys.Random } fails { std.sys.IoError } {
+    let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+    Store.open(Settings { listen: any, admin: any, origin: any, workers: 1, max_bytes: shard_bytes * 64, skip_ms: 100, ignored_cookies: [] })?
+}
+
+priv fn store_test_drop(move o: Shared<Object>) -> u16 {
+    let status = o.with { x => x.status }
+    o.release()
+    status
+}
+
+priv fn store_test_kind(move f: Found) -> str {
+    match move f {
+        .Fresh(o) => {
+            let tag = store_test_drop(move o)
+            "fresh $tag"
+        },
+        .Stale { object, lead } => {
+            let tag = store_test_drop(move object)
+            if lead { "stale $tag lead" } else { "stale $tag" }
+        },
+        .Lead => "lead",
+        .Queued => "queued",
+        .Skip => "skip",
+    }
+}
+
+/// A request with `X-V: variant`, and `Accept-Encoding: gzip` when `gzip`.
+priv fn store_test_request(variant: str, gzip: bool) -> std.bytes.Bytes {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /p HTTP/1.1\r\nHost: a\r\nX-V: $variant\r\n")
+    if gzip { rx.push_str("Accept-Encoding: gzip\r\n") }
+    rx.push_str("\r\n")
+    rx
+}
+
+/// Looks `key` up for such a request.
+priv fn store_test_ask(st: Store, key: str, variant: str, now_ms: u64, slot: u32 = 0, gzip: bool = false) -> str {
+    let rx = store_test_request(variant, gzip)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan, http.ConnLimits { max_head: 32_768 }) {
+        .Whole { head, .. } => store_test_kind(st.find(key, rx, head, Waiter { worker: 0, slot, gen: 1 }, now_ms)),
+        _ => "bad request",
+    }
+}
+
+/// What `object_of` makes of a reply told apart by `status`, fresh for 100 ms and stale for `grace_ms`
+/// more. A `variant` makes it `Vary: X-V` and `gzip` makes it `Vary: Accept-Encoding`.
+priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzip: bool = false, grace_ms: u64 = 100) -> Shared<Object> {
+    let rx = store_test_request(variant, gzip)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan, http.ConnLimits { max_head: 32_768 }) {
+        .Whole { head, .. } => {
+            let fields = std.bytes.Bytes.new()
+            if variant != "" { fields.push_str("Vary: X-V\r\n") }
+            if gzip { fields.push_str("Vary: Accept-Encoding\r\n") }
+            let data = std.bytes.Bytes.new()
+            data.resize(body, 'x')
+            let reply = Reply { status, fields, body: data, reusable: true }
+            let life = Life { ttl_ms: 100, grace_ms, age_ms: 0 }
+            Shared.new(object_of(move reply, .Some(life), rx, head, now_ms))
+        },
+        _ => Shared.new(error_object(500, now_ms)),
+    }
+}
+
+priv fn store_test_fill(st: Store, key: str, status: u16, variant: str = "", body: u64 = 10, now_ms: u64 = 0, gzip: bool = false) -> Vec<Waiter> {
+    let object = store_test_object(status, variant, body, now_ms, gzip)
+    let waiters = st.fill(key, object, now_ms)
+    object.release()
+    waiters
+}
+
+/// `count` keys that land in the same shard.
+priv fn store_test_neighbours(st: Store, count: u64) -> Vec<str> {
+    let keys: Vec<str> = []
+    let n: u64 = 0
+    while keys.len() < count {
+        let key = "n$n"
+        if store_shard(st, key) == 0 { keys.push(key) }
+        n += 1
+    }
+    keys
+}
+
+priv struct StoreTestTally {
+    queued: Vec<u32>
+    woken: Vec<u32>
+}
+
+/// Ends the fetch of `key` in one of the three ways.
+priv fn store_test_end(st: Store, key: str, n: u32, mut woken: Vec<u32>) {
+    let now_ms = n.to_u64()
+    let waiters = if n % 11 == 0 {
+        st.skip(key, true, now_ms)
+    } else if n % 3 == 0 {
+        st.give_up(key, now_ms)
+    } else {
+        store_test_fill(st, key, 200, "", 10, now_ms)
+    }
+    for w in waiters { woken.push(w.slot) }
+}
+
+/// Keeps each lead across one more lookup, so that other threads queue behind it.
+priv fn store_test_worker(st: Store, id: u64) -> StoreTestTally {
+    let queued: Vec<u32> = []
+    let woken: Vec<u32> = []
+    let base = id.to_u32() * 10_000
+    // The test itself leads "x", so every thread has a waiter whatever the timing.
+    if store_test_ask(st, "x", "", 0, base + 9_999) == "queued" { queued.push(base + 9_999) }
+    let held: str = ""
+    for n in 0u32..600 {
+        let key = "k${(n + id.to_u32()) % 3}"
+        let answer = store_test_ask(st, key, "", n.to_u64(), base + n)
+        if answer == "queued" { queued.push(base + n) }
+        if held != "" {
+            store_test_end(st, held, n, mut woken)
+            held = ""
+        }
+        if answer == "lead" || answer.ends_with(" lead") { held = key.clone() }
+        if n % 7 == 0 { let _ = st.purge(key) }
+    }
+    if held != "" { store_test_end(st, held, 1, mut woken) }
+    StoreTestTally { queued, woken }
+}
+
+/// Leads and fills `count` distinct keys, asking for `hot` again after each.
+priv fn store_test_flood(st: Store, count: u64, body: u64, hot: str) {
+    for n in 0..count {
+        let key = "k$n"
+        let _ = store_test_ask(st, key, "", 0)
+        let _ = store_test_fill(st, key, 201, "", body)
+        if hot != "" { let _ = store_test_ask(st, hot, "", 0) }
+    }
+}
+
+test "an object is fresh, then stale with one leader, then gone" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = store_test_fill(st, "a", 200)
+        assert store_test_ask(st, "a", "", 99) == "fresh 200"
+        assert store_test_ask(st, "a", "", 100) == "stale 200 lead"
+        assert store_test_ask(st, "a", "", 150) == "stale 200"
+        assert store_test_ask(st, "a", "", 199) == "stale 200"
+        let _ = st.give_up("a", 199)
+        assert store_test_ask(st, "a", "", 200) == "lead"
+        let after = st.totals()
+        assert after.objects == 0 && after.bytes == 0
+        st.close()
+    }
+}
+
+test "a failed refresh holds back the next one for a second" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let object = store_test_object(200, "", 10, 0, false, 5000)
+        let _ = st.fill("a", object, 0)
+        object.release()
+        assert store_test_ask(st, "a", "", 100) == "stale 200 lead"
+        let _ = st.give_up("a", 150)
+        assert store_test_ask(st, "a", "", 150) == "stale 200"
+        assert store_test_ask(st, "a", "", 1149) == "stale 200"
+        assert store_test_ask(st, "a", "", 1150) == "stale 200 lead"
+        assert store_test_ask(st, "a", "", 1150) == "stale 200"
+        // With nothing to serve meanwhile there is no pause.
+        assert store_test_ask(st, "b", "", 0) == "lead"
+        let _ = st.give_up("b", 0)
+        assert store_test_ask(st, "b", "", 0) == "lead"
+        st.close()
+    }
+}
+
+test "fill, skip and give_up each return their waiters once" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0, 1) == "lead"
+        assert store_test_ask(st, "a", "", 0, 2) == "queued"
+        assert store_test_ask(st, "a", "", 0, 3) == "queued"
+        let filled = store_test_fill(st, "a", 200)
+        assert filled.len() == 2 && filled[0].slot == 2 && filled[1].slot == 3
+
+        assert store_test_ask(st, "a", "", 200, 4) == "lead"
+        assert store_test_ask(st, "a", "", 200, 5) == "queued"
+        let failed = st.give_up("a", 200)
+        assert failed.len() == 1 && failed[0].slot == 5
+
+        assert store_test_ask(st, "a", "", 200, 6) == "lead"
+        assert store_test_ask(st, "a", "", 200, 7) == "queued"
+        let skipped = st.skip("a", false, 200)
+        assert skipped.len() == 1 && skipped[0].slot == 7
+        st.close()
+    }
+}
+
+test "variants coexist and a fill replaces the one with the same vary values" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        let _ = store_test_fill(st, "a", 201, "1")
+        assert store_test_ask(st, "a", "2", 0) == "lead"
+        let _ = store_test_fill(st, "a", 202, "2")
+        assert store_test_ask(st, "a", "1", 0) == "fresh 201"
+        assert store_test_ask(st, "a", "2", 0) == "fresh 202"
+        assert store_test_ask(st, "a", "1", 150) == "stale 201 lead"
+        let _ = store_test_fill(st, "a", 301, "1", 10, 150)
+        assert store_test_ask(st, "a", "1", 150) == "fresh 301"
+        assert store_test_ask(st, "a", "2", 150) == "stale 202 lead"
+        assert st.totals().objects == 2
+        st.close()
+    }
+}
+
+test "the 17th variant drops the oldest" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        for n in 1u64..=17 {
+            let v = "$n"
+            assert store_test_ask(st, "a", v, 0) == "lead"
+            let _ = store_test_fill(st, "a", 200, v)
+        }
+        assert st.totals().objects == 16
+        assert store_test_ask(st, "a", "2", 0) == "fresh 200"
+        assert store_test_ask(st, "a", "17", 0) == "fresh 200"
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        st.close()
+    }
+}
+
+test "a purge during a miss stores nothing and keeps the waiters" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0, 1) == "lead"
+        assert store_test_ask(st, "a", "", 0, 2) == "queued"
+        assert !st.purge("a")
+        assert store_test_ask(st, "a", "", 0, 3) == "queued"
+        let waiters = store_test_fill(st, "a", 200)
+        assert waiters.len() == 2
+        assert st.totals().objects == 0
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = store_test_fill(st, "a", 201)
+        assert store_test_ask(st, "a", "", 0) == "fresh 201"
+        st.close()
+    }
+}
+
+test "a purge during a refresh stores nothing" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = store_test_fill(st, "a", 200)
+        assert store_test_ask(st, "a", "", 150) == "stale 200 lead"
+        assert st.purge("a")
+        assert store_test_ask(st, "a", "", 150, 1) == "queued"
+        let waiters = store_test_fill(st, "a", 201, "", 10, 150)
+        assert waiters.len() == 1
+        assert st.totals().objects == 0
+        assert store_test_ask(st, "a", "", 150) == "lead"
+        st.close()
+    }
+}
+
+test "an uncacheable key is skipped until the mark expires" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = st.skip("a", false, 0)
+        assert store_test_ask(st, "a", "", 99) == "skip"
+        assert store_test_ask(st, "a", "", 100) == "lead"
+        st.close()
+    }
+}
+
+test "an uncacheable refresh drops the stale object" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = store_test_fill(st, "a", 200)
+        assert store_test_ask(st, "a", "", 150) == "stale 200 lead"
+        let _ = st.skip("a", true, 150)
+        assert store_test_ask(st, "a", "", 150) == "skip"
+        assert st.totals().objects == 0
+        assert store_test_ask(st, "a", "", 250) == "lead"
+        st.close()
+    }
+}
+
+test "an uncacheable miss leaves the other variants" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        let _ = store_test_fill(st, "a", 201, "1")
+        assert store_test_ask(st, "a", "2", 0) == "lead"
+        let _ = st.skip("a", false, 50)
+        assert store_test_ask(st, "a", "1", 50) == "fresh 201"
+        assert store_test_ask(st, "a", "2", 50) == "skip"
+        assert st.totals().objects == 1
+        // The mark, good until 150, does not keep the stored one from being refreshed.
+        assert store_test_ask(st, "a", "1", 100) == "stale 201 lead"
+        assert store_test_ask(st, "a", "2", 100) == "skip"
+        st.close()
+    }
+}
+
+test "eviction keeps bytes under the limit and spares a visited entry" {
+    provide { std.sys.Host } {
+        // Room for three objects a shard; about sixteen keys land in each.
+        let st = store_test_open(4000)?
+        assert store_test_ask(st, "hot", "", 0) == "lead"
+        let _ = store_test_fill(st, "hot", 200, "", 1000)
+        store_test_flood(st, 1000, 1000, "hot")
+        let t = st.totals()
+        assert t.bytes <= 4000 * 64
+        assert t.evicted > 0 && t.objects + t.evicted == 1001
+        assert store_test_ask(st, "hot", "", 0) == "fresh 200"
+        st.close()
+    }
+}
+
+test "eviction keeps the waiters of an entry being fetched" {
+    provide { std.sys.Host } {
+        let st = store_test_open(4000)?
+        assert store_test_ask(st, "w", "1", 0) == "lead"
+        let _ = store_test_fill(st, "w", 200, "1", 1000)
+        assert store_test_ask(st, "w", "1", 150) == "stale 200 lead"
+        assert store_test_ask(st, "w", "2", 150, 1) == "queued"
+        // Each of these needs the whole shard, so even a visited entry goes.
+        store_test_flood(st, 1000, 3600, "")
+        assert store_test_ask(st, "w", "1", 150, 2) == "queued"
+        let waiters = st.give_up("w", 150)
+        assert waiters.len() == 2 && waiters[0].slot == 1 && waiters[1].slot == 2
+        st.close()
+    }
+}
+
+test "an object larger than a shard is refused without evicting others" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        store_test_flood(st, 1000, 10, "")
+        assert store_test_ask(st, "big", "", 0, 1) == "lead"
+        assert store_test_ask(st, "big", "", 0, 2) == "queued"
+        let waiters = store_test_fill(st, "big", 200, "", 100_000)
+        assert waiters.len() == 1 && waiters[0].slot == 2
+        let t = st.totals()
+        assert t.objects == 1000 && t.evicted == 0
+        assert store_test_ask(st, "big", "", 0) == "skip"
+        st.close()
+    }
+}
+
+test "bytes are counted per object and return to zero after purge_all" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        let object = store_test_object(200, "1", 1000, 0)
+        let blocks = object.with { o => o.head.cap() + o.body.cap() }
+        let _ = st.fill("a", object, 0)
+        object.release()
+        // Two vary pairs ("x-v" with "1\n", "x-forwarded-proto" absent), the key "a" twice, the overhead.
+        assert st.totals().bytes == blocks + (3 + 2 + 48) + (17 + 48) + 2 * 1 + 256
+        assert store_test_ask(st, "b", "1", 0) == "lead"
+        let _ = store_test_fill(st, "b", 200, "1")
+        assert store_test_ask(st, "b", "2", 0) == "lead"
+        let _ = store_test_fill(st, "b", 200, "2")
+        assert store_test_ask(st, "c", "", 0) == "lead"
+        let _ = st.skip("c", false, 0)
+        st.purge_all()
+        let t = st.totals()
+        assert t.objects == 0 && t.bytes == 0
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        assert store_test_ask(st, "c", "", 0) == "lead"
+        st.close()
+    }
+}
+
+test "a large vary value is charged to its object" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        let long: str = ""
+        for _ in 0..15_000 { long.push("v") }
+        assert store_test_ask(st, "a", long, 0) == "lead"
+        let _ = store_test_fill(st, "a", 200, long)
+        assert st.totals().objects == 1
+        assert st.totals().bytes > 15_000
+        st.close()
+    }
+}
+
+test "a refresh that adds Vary is served instead of the stale copy" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        let _ = store_test_fill(st, "a", 200)
+        assert store_test_ask(st, "a", "", 150, 0, true) == "stale 200 lead"
+        let _ = store_test_fill(st, "a", 201, "", 10, 150, true)
+        assert store_test_ask(st, "a", "", 150, 0, true) == "fresh 201"
+        st.close()
+    }
+}
+
+test "skip after a purge during the fetch leaves no mark" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        assert store_test_ask(st, "a", "", 0, 1) == "queued"
+        let _ = st.purge("a")
+        let waiters = st.skip("a", false, 0)
+        assert waiters.len() == 1 && waiters[0].slot == 1
+        assert st.totals().bytes == 0
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        st.close()
+    }
+}
+
+test "purge_all during a fetch stores nothing and keeps the waiters" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        assert store_test_ask(st, "a", "", 0, 1) == "queued"
+        st.purge_all()
+        assert store_test_ask(st, "a", "", 0, 2) == "queued"
+        let waiters = store_test_fill(st, "a", 200)
+        assert waiters.len() == 2 && waiters[0].slot == 1 && waiters[1].slot == 2
+        let t = st.totals()
+        assert t.objects == 0 && t.bytes == 0
+        assert store_test_ask(st, "a", "", 0) == "lead"
+        st.close()
+    }
+}
+
+test "purging the entry under the SIEVE hand moves the hand on" {
+    provide { std.sys.Host } {
+        // Room for three objects in the one shard these keys share.
+        let st = store_test_open(4000)?
+        let k = store_test_neighbours(st, 6)
+        for n in 0..3 {
+            assert store_test_ask(st, k[n], "", 0) == "lead"
+            let _ = store_test_fill(st, k[n], 200, "", 900)
+        }
+        assert store_test_ask(st, k[0], "", 0) == "fresh 200"
+        // Evicts the second and leaves the hand on the third.
+        assert store_test_ask(st, k[3], "", 0) == "lead"
+        let _ = store_test_fill(st, k[3], 200, "", 900)
+        assert st.purge(k[2])
+        // The fifth takes the purged slot; the sixth needs room, taken from the fourth.
+        for n in 4..6 {
+            assert store_test_ask(st, k[n], "", 0) == "lead"
+            let _ = store_test_fill(st, k[n], 200, "", 900)
+        }
+        assert st.totals().evicted == 2
+        assert store_test_ask(st, k[0], "", 0) == "fresh 200"
+        assert store_test_ask(st, k[4], "", 0) == "fresh 200"
+        assert store_test_ask(st, k[5], "", 0) == "fresh 200"
+        assert store_test_ask(st, k[3], "", 0) == "lead"
+        st.close()
+    }
+}
+
+test "concurrent fetches and purges return every waiter once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "x", "", 0) == "lead"
+        let tallies = std.tasks.run_workers(4, { id => store_test_worker(st, id) })
+        let queued: Vec<u32> = []
+        let woken: Vec<u32> = []
+        for t in tallies {
+            for slot in t.queued { queued.push(slot) }
+            for slot in t.woken { woken.push(slot) }
+        }
+        for w in st.give_up("x", 0) { woken.push(w.slot) }
+        queued.sort()
+        woken.sort()
+        assert queued.len() >= 4 && queued.len() == woken.len()
+        for n in 0..queued.len() { assert queued[n] == woken[n] }
+        st.purge_all()
+        let t = st.totals()
+        assert t.objects == 0 && t.bytes == 0
+        st.close()
+    }
+}

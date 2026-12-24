@@ -1,0 +1,335 @@
+namespace clot
+
+priv fn policy_test_head(rx: [u8]) -> http.RequestHead fails { std.NotFound } {
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan) {
+        .Whole { head, end: _ } => head,
+        _ => fail std.NotFound {},
+    }
+}
+
+priv fn policy_test_settings() -> Settings {
+    let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+    let ignored: Vec<str> = ["_ga", "_utm"]
+    Settings { listen: any, admin: any, origin: any, workers: 1, max_object: 16, ignored_cookies: ignored }
+}
+
+priv fn policy_test_route(rx: str) -> Route fails { std.NotFound } {
+    route_of(rx, policy_test_head(rx)?, policy_test_settings())
+}
+
+/// A `GET` with `extra` header lines, each ended by CRLF.
+priv fn policy_test_get(extra: str) -> str {
+    "GET /p HTTP/1.1\r\nHost: a\r\n$extra\r\n"
+}
+
+priv fn policy_test_reply(status: u16, fields: str, body: str) -> Reply {
+    let f = std.bytes.Bytes.new()
+    f.push_str(fields)
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    Reply { status, fields: f, body: b, reusable: true }
+}
+
+/// The life of a reply with these header lines, at unix second 1000000000.
+priv fn policy_test_life(status: u16, fields: str) -> Option<Life> {
+    life_of(policy_test_reply(status, fields, "x"), policy_test_settings(), 1_000_000_000)
+}
+
+priv fn policy_test_ttl(fields: str) -> u64 {
+    if policy_test_life(200, fields) is .Some(l) { l.ttl_ms } else { 0 }
+}
+
+priv fn policy_test_object(rx: str, status: u16, fields: str, body: str, life: Option<Life>) -> Object fails { std.NotFound } {
+    object_of(policy_test_reply(status, fields, body), life, rx, policy_test_head(rx)?, 100_000)
+}
+
+priv fn policy_test_written(o: Object, from: Source, keep_alive: bool, unchanged: bool) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    write_head(mut tx, o, from, 107_500, keep_alive, unchanged)
+    tx.to_str()?
+}
+
+priv fn policy_test_matches(o: Object, rx: str) -> bool fails { std.NotFound } {
+    let head = policy_test_head(rx)?
+    vary_matches(o.vary, accepted_encoding(rx, head), rx, head)
+}
+
+priv fn policy_test_unchanged(o: Object, rx: str) -> bool fails { std.NotFound } {
+    not_modified(o, rx, policy_test_head(rx)?)
+}
+
+priv fn policy_test_accepted(rx: str) -> str fails { std.NotFound } {
+    accepted_encoding(rx, policy_test_head(rx)?)
+}
+
+priv fn policy_test_minute() -> Option<Life> {
+    .Some(Life { ttl_ms: 60_000, grace_ms: 10_000, age_ms: 0 })
+}
+
+test "policy: only ignored cookies keep a request cacheable" {
+    assert policy_test_route(policy_test_get(""))? == .Cached
+    assert policy_test_route(policy_test_get("Cookie: _ga=GA1.2.3; _utmz=(direct)|a=b;\r\n"))? == .Cached
+    assert policy_test_route(policy_test_get("Cookie: _ga=1\r\nCookie: _utm=2\r\n"))? == .Cached
+}
+
+test "policy: any other cookie goes to the origin" {
+    assert policy_test_route(policy_test_get("Cookie: session=1\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: _ga=1; session=2\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: _ga=1\r\nCOOKIE: session=2\r\n"))? == .Direct
+}
+
+test "policy: an unreadable cookie counts as a real one" {
+    assert policy_test_route(policy_test_get("Cookie: _ga\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: =1\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: _ga session=1\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: _ga=1, session=2\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Cookie: _ga=\"; session=2\"\r\n"))? == .Direct
+}
+
+test "policy: Authorization, bodies and unsafe methods are not cached" {
+    assert policy_test_route(policy_test_get("authorization: Basic eA==\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Content-Length: 2\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("Transfer-Encoding: chunked\r\n"))? == .Direct
+    assert policy_test_route("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n")? == .Cached
+    assert policy_test_route("POST / HTTP/1.1\r\nHost: a\r\n\r\n")? == .Direct
+    assert policy_test_route("OPTIONS / HTTP/1.1\r\nHost: a\r\n\r\n")? == .Direct
+}
+
+test "policy: tunnels and upgrades are refused" {
+    assert policy_test_route("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n")? == .Refused(501)
+    assert policy_test_route("TRACE / HTTP/1.1\r\nHost: a\r\n\r\n")? == .Refused(501)
+    assert policy_test_route(policy_test_get("Connection: Upgrade\r\nUpgrade: websocket\r\n"))? == .Refused(501)
+}
+
+test "policy: only a plain X-Forwarded-Proto can pick a cached variant" {
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto: http\r\n"))? == .Cached
+    assert policy_test_route(policy_test_get("x-forwarded-proto: https\r\n"))? == .Cached
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto: HTTPS\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto: https, http\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto: x1\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto:\r\n"))? == .Direct
+    assert policy_test_route(policy_test_get("X-Forwarded-Proto: https\r\nX-Forwarded-Proto: https\r\n"))? == .Direct
+}
+
+test "policy: long Connection lists are refused" {
+    let half: str = ""
+    for _ in 0..128 { half.push("a") }
+    assert policy_test_route(policy_test_get("Connection: $half$half\r\n"))? == .Cached
+    assert policy_test_route(policy_test_get("Connection: $half$half\r\nconnection: a\r\n"))? == .Refused(431)
+    assert policy_test_route("POST / HTTP/1.1\r\nHost: a\r\nConnection: $half$half$half\r\n\r\n")? == .Refused(431)
+}
+
+test "policy: without a Host there is no cache key" {
+    let rx: str = "GET / HTTP/1.0\r\n\r\n"
+    let head = policy_test_head(rx)?
+    assert route_of(rx, head, policy_test_settings()) == .Direct
+    head.minor = 1
+    assert route_of(rx, head, policy_test_settings()) == .Refused(400)
+    assert policy_test_route("GET http://a/p HTTP/1.1\r\nHost: b\r\n\r\n")? == .Direct
+}
+
+test "policy: the key lowercases the host and keeps the target as sent" {
+    let rx: str = "GET /A?B=%2F HTTP/1.1\r\nHost: ExAmple.COM:81\r\n\r\n"
+    let key = std.bytes.Bytes.new()
+    key.push_str(">")
+    write_key(mut key, rx, policy_test_head(rx)?)
+    assert key.to_str()? == ">example.com:81\u{0}/A?B=%2F"
+}
+
+test "policy: every Cache-Control, Set-Cookie and Vary line counts" {
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\nCache-Control: private\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\ncache-control: no-store\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: no-cache\r\n").is_none()
+    assert policy_test_life(200, "X-A: 1\r\nSet-Cookie: s=1\r\n").is_none()
+    assert policy_test_life(200, "Vary: Accept\r\nVary: Accept-Encoding, *\r\n").is_none()
+    assert policy_test_life(200, "Vary: Accept; X-A\r\n").is_none()
+}
+
+test "policy: directives are read whatever their case and quoting" {
+    assert policy_test_ttl("Cache-Control: PUBLIC, MAX-AGE=\"30\"\r\n") == 30_000
+    assert policy_test_ttl("Cache-Control: ext=\"a, private\", max-age=5\r\n") == 5_000
+    assert policy_test_life(200, "Cache-Control: PRIVATE\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: private=\"a, b\"\r\n").is_none()
+}
+
+test "policy: a Cache-Control line that does not parse is not cached" {
+    assert policy_test_life(200, "Cache-Control: private;max-age=5\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: public private\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: a=1 private\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: a=\"1\" private=\"\"\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: a=\", private\r\n").is_none()
+}
+
+test "policy: s-maxage wins over max-age, and the smaller of two wins" {
+    assert policy_test_ttl("Cache-Control: max-age=100, s-maxage=7\r\n") == 7_000
+    assert policy_test_life(200, "Cache-Control: s-maxage=0, max-age=100\r\n").is_none()
+    assert policy_test_ttl("Cache-Control: max-age=100\r\nCache-Control: max-age=3\r\n") == 3_000
+    assert policy_test_ttl("Cache-Control: max-age=3, max-age=100\r\n") == 3_000
+}
+
+test "policy: a number that overflows or is not one means no freshness" {
+    assert policy_test_life(200, "Cache-Control: max-age=99999999999999999999\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age=1x\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age=-1\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age\r\n").is_none()
+    assert policy_test_ttl("Cache-Control: max-age=18446744073709551615\r\n") == 2_147_483_648_000
+}
+
+test "policy: status and size decide what may be stored" {
+    assert policy_test_life(200, "") == .Some(Life { ttl_ms: 120_000, grace_ms: 10_000, age_ms: 0 })
+    assert policy_test_life(404, "").is_some()
+    assert policy_test_life(302, "").is_none()
+    assert policy_test_life(307, "Cache-Control: max-age=5\r\n").is_some()
+    let refused: [u16; 4] = [206, 304, 401, 500]
+    for status in refused {
+        assert policy_test_life(status, "Cache-Control: max-age=5\r\n").is_none()
+    }
+    let big = policy_test_reply(200, "", "seventeen bytes!!")
+    assert life_of(big, policy_test_settings(), 0).is_none()
+}
+
+test "policy: Expires counts from Date, or from the clock without one" {
+    let date: str = "Date: Sun, 09 Sep 2001 01:46:40 GMT\r\n"
+    assert policy_test_ttl("${date}Expires: Sun, 09 Sep 2001 01:47:40 GMT\r\n") == 60_000
+    assert policy_test_ttl("Expires: Sun, 09 Sep 2001 01:47:10 GMT\r\n") == 30_000
+    assert policy_test_life(200, "Expires: Sun, 06 Nov 1994 08:49:37 GMT\r\n").is_none()
+    assert policy_test_life(200, "Expires: 0\r\n").is_none()
+    assert policy_test_life(200, "Date: today\r\nExpires: Sun, 09 Sep 2001 01:47:40 GMT\r\n").is_none()
+    assert policy_test_ttl("Expires: 0\r\nCache-Control: max-age=9\r\n") == 9_000
+}
+
+test "policy: Age is taken off the TTL" {
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\nAge: 20\r\n") == .Some(Life { ttl_ms: 60_000, grace_ms: 10_000, age_ms: 20_000 })
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\nAge: 60\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\nAge: 90\r\n").is_none()
+    assert policy_test_life(200, "Cache-Control: max-age=60\r\nAge: old\r\n").is_none()
+    let o = policy_test_object(policy_test_get(""), 200, "", "x", .Some(Life { ttl_ms: 60_000, grace_ms: 5_000, age_ms: 20_000 }))?
+    assert o.born_ms == 80_000 && o.fresh_until_ms == 140_000 && o.stale_until_ms == 145_000
+}
+
+test "policy: stale-while-revalidate sets the grace, must-revalidate removes it" {
+    assert policy_test_life(200, "Cache-Control: max-age=60, stale-while-revalidate=30\r\n") == .Some(Life { ttl_ms: 60_000, grace_ms: 30_000, age_ms: 0 })
+    assert policy_test_life(200, "Cache-Control: max-age=60, must-revalidate\r\n") == .Some(Life { ttl_ms: 60_000, grace_ms: 0, age_ms: 0 })
+}
+
+test "policy: a variant is only served for the same request values" {
+    let o = policy_test_object(policy_test_get("X-Lang: it\r\nAccept-Encoding: gzip, br\r\n"), 200,
+        "Vary: Accept-Encoding, X-Lang\r\n", "x", policy_test_minute())?
+    assert policy_test_matches(o, policy_test_get("x-lang: it\r\nAccept-Encoding: br, GZIP;q=0.5\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("X-Lang: fr\r\nAccept-Encoding: gzip\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("X-Lang: it\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("Accept-Encoding: gzip\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("X-Lang: it\r\nX-Lang: fr\r\nAccept-Encoding: gzip\r\n"))?
+}
+
+test "policy: an absent header differs from an empty one" {
+    let o = policy_test_object(policy_test_get(""), 200, "Vary: X-A\r\n", "x", policy_test_minute())?
+    assert policy_test_matches(o, policy_test_get(""))?
+    assert !policy_test_matches(o, policy_test_get("X-A:\r\n"))?
+}
+
+test "policy: what the origin was not sent does not split variants" {
+    let o = policy_test_object(policy_test_get("Cookie: _ga=1\r\nConnection: X-Lang\r\nX-Lang: fr\r\n"), 200,
+        "Vary: Cookie, X-Lang\r\n", "x", policy_test_minute())?
+    assert policy_test_matches(o, policy_test_get("Cookie: _ga=2\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("X-Lang: fr\r\n"))?
+}
+
+test "policy: stored answers vary on X-Forwarded-Proto without being told" {
+    let o = policy_test_object(policy_test_get("X-Forwarded-Proto: https\r\n"), 200, "", "x", policy_test_minute())?
+    assert policy_test_matches(o, policy_test_get("x-forwarded-proto: https\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("X-Forwarded-Proto: http\r\n"))?
+    assert !policy_test_matches(o, policy_test_get(""))?
+    // Named by `Connection`, it never reached the origin.
+    let stripped = policy_test_object(policy_test_get("Connection: X-Forwarded-Proto\r\nX-Forwarded-Proto: https\r\n"),
+        301, "", "x", policy_test_minute())?
+    assert policy_test_matches(stripped, policy_test_get(""))?
+    assert !policy_test_matches(stripped, policy_test_get("X-Forwarded-Proto: https\r\n"))?
+}
+
+test "policy: an encoded reply varies on Accept-Encoding even if it forgot to say so" {
+    let o = policy_test_object(policy_test_get("Accept-Encoding: gzip\r\n"), 200, "Content-Encoding: gzip\r\n", "x", policy_test_minute())?
+    assert policy_test_matches(o, policy_test_get("Accept-Encoding: gzip\r\n"))?
+    assert !policy_test_matches(o, policy_test_get(""))?
+}
+
+test "policy: hop-by-hop headers stay with the origin connection" {
+    let fields: str = "Connection: close, X-Secret\r\nX-Secret: 1\r\nKeep-Alive: 5\r\nProxy-Authenticate: a\r\nTE: a\r\nTrailer: a\r\nTransfer-Encoding: chunked\r\nUpgrade: a\r\nAge: 3\r\nX-Cache: HIT\r\nContent-Length: 99\r\nETag: \"v\"\r\nLast-Modified: then\r\nX-Kept: 1\r\n"
+    let o = policy_test_object(policy_test_get(""), 200, fields, "body", policy_test_minute())?
+    assert o.head.to_str()? == "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nLast-Modified: then\r\nX-Kept: 1\r\nContent-Length: 4\r\n"
+    assert o.etag == "\"v\"" && o.last_modified == "then"
+    assert o.body.to_str()? == "body"
+}
+
+test "policy: a 204 has no Content-Length" {
+    let o = policy_test_object(policy_test_get(""), 204, "Content-Length: 0\r\n", "", .None)?
+    assert o.head.to_str()? == "HTTP/1.1 204 No Content\r\n"
+}
+
+test "policy: HEAD keeps the origin's length, a stored GET gets its own" {
+    let rx: str = "HEAD /p HTTP/1.1\r\nHost: a\r\n\r\n"
+    let direct = policy_test_object(rx, 200, "Content-Length: 1234\r\n", "", .None)?
+    assert direct.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\n"
+    let unknown = policy_test_object(rx, 200, "", "", .None)?
+    assert unknown.head.to_str()? == "HTTP/1.1 200 OK\r\n"
+    // A HEAD that missed: the origin was asked with GET.
+    let filled = policy_test_object(rx, 200, "", "abc", policy_test_minute())?
+    assert filled.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n"
+    let empty = policy_test_object(rx, 200, "", "", policy_test_minute())?
+    assert empty.head.to_str()? == "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+}
+
+test "policy: the written head says where it came from" {
+    let o = policy_test_object(policy_test_get(""), 200, "", "x", .None)?
+    let stored: str = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n"
+    assert policy_test_written(o, .Hit, true, false)? == "${stored}Age: 7\r\nX-Cache: HIT\r\n\r\n"
+    assert policy_test_written(o, .Stale, true, false)? == "${stored}Age: 7\r\nX-Cache: STALE\r\n\r\n"
+    assert policy_test_written(o, .Miss, true, false)? == "${stored}X-Cache: MISS\r\n\r\n"
+    assert policy_test_written(o, .Pass, false, false)? == "${stored}X-Cache: PASS\r\nConnection: close\r\n\r\n"
+}
+
+test "policy: a 304 head keeps only the validators, caching headers and cookies" {
+    let fields: str = "Content-Type: a\r\nETag: \"v\"\r\nLast-Modified: then\r\nCache-Control: max-age=1\r\nExpires: 0\r\nVary: X-A\r\nDate: now\r\nSet-Cookie: s=1\r\nX-Other: 1\r\n"
+    let o = policy_test_object(policy_test_get(""), 200, fields, "x", .None)?
+    assert policy_test_written(o, .Miss, true, true)? == "HTTP/1.1 304 Not Modified\r\nETag: \"v\"\r\nLast-Modified: then\r\nCache-Control: max-age=1\r\nExpires: 0\r\nVary: X-A\r\nDate: now\r\nSet-Cookie: s=1\r\nX-Cache: MISS\r\n\r\n"
+}
+
+test "policy: If-None-Match compares weakly, over lists and `*`" {
+    let o = policy_test_object(policy_test_get(""), 200, "ETag: W/\"a,b\"\r\n", "x", .None)?
+    assert policy_test_unchanged(o, policy_test_get("If-None-Match: \"a,b\"\r\n"))?
+    assert policy_test_unchanged(o, policy_test_get("If-None-Match: \"z\", W/\"a,b\"\r\n"))?
+    assert policy_test_unchanged(o, policy_test_get("If-None-Match: \"z\"\r\nIf-None-Match: \"a,b\"\r\n"))?
+    assert policy_test_unchanged(o, policy_test_get("If-None-Match: *\r\n"))?
+    assert !policy_test_unchanged(o, policy_test_get("If-None-Match: \"a\"\r\n"))?
+    assert !policy_test_unchanged(o, policy_test_get(""))?
+    assert !policy_test_unchanged(o, "POST /p HTTP/1.1\r\nHost: a\r\nIf-None-Match: *\r\n\r\n")?
+    let gone = policy_test_object(policy_test_get(""), 404, "ETag: \"a\"\r\n", "x", .None)?
+    assert !policy_test_unchanged(gone, policy_test_get("If-None-Match: \"a\"\r\n"))?
+}
+
+test "policy: If-Modified-Since compares dates, and If-None-Match wins over it" {
+    let o = policy_test_object(policy_test_get(""), 200, "ETag: \"v\"\r\nLast-Modified: Sun, 09 Sep 2001 01:46:40 GMT\r\n", "x", .None)?
+    let same: str = "If-Modified-Since: Sun, 09 Sep 2001 01:46:40 GMT\r\n"
+    assert policy_test_unchanged(o, policy_test_get(same))?
+    assert policy_test_unchanged(o, policy_test_get("If-Modified-Since: Sun, 09 Sep 2001 01:47:00 GMT\r\n"))?
+    assert !policy_test_unchanged(o, policy_test_get("If-Modified-Since: Sun, 09 Sep 2001 01:46:00 GMT\r\n"))?
+    assert !policy_test_unchanged(o, policy_test_get("If-Modified-Since: yesterday\r\n"))?
+    assert !policy_test_unchanged(o, policy_test_get("If-None-Match: \"old\"\r\n$same"))?
+}
+
+test "policy: gzip is accepted only with a weight above zero" {
+    assert policy_test_accepted(policy_test_get("Accept-Encoding: br, gzip\r\n"))? == "gzip"
+    assert policy_test_accepted(policy_test_get("accept-encoding: X-GZIP;q=0.001\r\n"))? == "gzip"
+    assert policy_test_accepted(policy_test_get(""))? == ""
+    assert policy_test_accepted(policy_test_get("Accept-Encoding: br\r\n"))? == ""
+    assert policy_test_accepted(policy_test_get("Accept-Encoding: gzip;q=0\r\n"))? == ""
+    assert policy_test_accepted(policy_test_get("Accept-Encoding: gzip; q=0.000\r\n"))? == ""
+    assert policy_test_accepted(policy_test_get("Accept-Encoding: gzip\r\nAccept-Encoding: gzip;q=0\r\n"))? == ""
+}
+
+test "policy: an error answer carries its own length" {
+    let o = error_object(502, 5)
+    assert o.head.to_str()? == "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 16\r\n"
+    assert o.body.to_str()? == "502 Bad Gateway\n"
+}

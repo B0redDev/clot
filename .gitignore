@@ -1,0 +1,5 @@
+.blood/
+/clot
+/target/
+__pycache__/
+bench/results/

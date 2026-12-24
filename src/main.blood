@@ -1,0 +1,151 @@
+/// The command line: reads the flags, then runs one worker per thread until a signal.
+namespace clot
+
+priv const MAIN_USAGE: str = "usage: clot --origin IP:PORT [--listen IP:PORT] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]..."
+/// `run_workers` runs at most this many side by side.
+priv const MAIN_MAX_WORKERS: u64 = 64
+/// Descriptors kept from clients: for the process, and per worker for the origin.
+priv const MAIN_SPARE_FDS: u64 = 64
+priv const MAIN_ORIGIN_FDS: u64 = 160
+priv const MAIN_MIN_CLIENTS: u64 = 16
+
+priv struct BadFlag { text: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let parsed: Result<Settings, BadFlag> = try main_settings(std.os.args())
+        match parsed {
+            .Ok(s) => main_run(s),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("clot: ${e.text}")
+                2
+            },
+        }
+    }
+}
+
+priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // Before anything starts the thread pool: its threads must inherit the blocked signals.
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clot: cannot watch signals")
+            return 1
+        },
+    }
+    let signal_fd: i32 = match std.sys.Signals.poll_fd(watcher) {
+        .Some(fd) => fd.raw_fd(),
+        .None => -1,
+    }
+    let code = main_serve(s, signal_fd)
+    watcher.close() ?? ()
+    code
+}
+
+priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    // A worker holds its thread for good: one more than the pool has would never run.
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
+    if workers > width {
+        std.sys.Stdio.eprintln("clot: --workers $workers is more than the $width threads available")
+        return 2
+    }
+    let descriptors = main_descriptors()
+    let max_clients = descriptors.saturating_sub(MAIN_SPARE_FDS + workers * MAIN_ORIGIN_FDS) / workers
+    if max_clients < MAIN_MIN_CLIENTS {
+        let least = MAIN_SPARE_FDS + workers * (MAIN_ORIGIN_FDS + MAIN_MIN_CLIENTS)
+        std.sys.Stdio.eprintln("clot: $workers workers need at least $least open files and the limit is $descriptors: raise it (ulimit -n) or lower --workers")
+        return 1
+    }
+    let st = Store.open(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clot: cannot read random bytes")
+            return 1
+        },
+    }
+    let hub = Hub.open(workers, signal_fd, max_clients)
+    let codes: Vec<u8> = std.tasks.run_workers(workers, { id => run_worker(st, hub, s, id) })
+    hub.close()
+    st.close()
+    for code in codes {
+        if code != 0 {
+            std.sys.Stdio.eprintln("clot: cannot serve on ${s.listen.text()} (admin ${s.admin.text()}): address in use or not allowed")
+            return code
+        }
+    }
+    0
+}
+
+/// The soft limit on open files. Read from Linux itself: `std.os.nofile_soft_limit` needs `Libc`,
+/// which this package may not use without an `ffi` entry in its manifest.
+priv fn main_descriptors() -> u64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/self/limits") ?? ""
+    for line in text.lines() {
+        if !line.starts_with("Max open files") { continue }
+        for word in line.split(" ") {
+            let n = std.num.parse_u64(word) ?? 0
+            if n > 0 { return n }
+        }
+        // "unlimited"
+        return 1_048_576
+    }
+    // Not Linux, or no /proc: the usual default.
+    1024
+}
+
+/// `workers` stays 0 when not given: one per thread.
+priv fn main_settings(args: Vec<str>) -> Settings fails { BadFlag } {
+    let s = Settings {
+        listen: std.sys.SocketAddr.unspecified(8080),
+        admin: std.sys.SocketAddr.localhost(6082),
+        origin: std.sys.SocketAddr.localhost(0),
+        workers: 0,
+        ignored_cookies: [],
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { fail BadFlag { text: "${args[i]} is unknown or needs a value; $MAIN_USAGE" } }
+        main_flag(mut s, args[i], args[i + 1])?
+        i += 2
+    }
+    if s.origin.port() == 0 { fail BadFlag { text: "--origin is required; $MAIN_USAGE" } }
+    s
+}
+
+priv fn main_flag(mut s: Settings, flag: str, value: str) fails { BadFlag } {
+    if flag == "--origin" {
+        s.origin = main_addr(flag, value)?
+    } else if flag == "--listen" {
+        s.listen = main_addr(flag, value)?
+    } else if flag == "--admin" {
+        s.admin = main_addr(flag, value)?
+    } else if flag == "--workers" {
+        s.workers = main_number(flag, value, 1, MAIN_MAX_WORKERS)?
+    } else if flag == "--memory-mb" {
+        s.max_bytes = main_number(flag, value, 1, 16_777_216)? * 1_048_576
+    } else if flag == "--ttl" {
+        s.default_ttl_ms = main_number(flag, value, 0, 315_360_000)? * 1000
+    } else if flag == "--grace" {
+        s.grace_ms = main_number(flag, value, 0, 315_360_000)? * 1000
+    } else if flag == "--origin-timeout" {
+        s.origin_ms = main_number(flag, value, 1, 86_400)? * 1000
+    } else if flag == "--ignore-cookie" {
+        // An empty prefix would match every cookie, sessions included.
+        if value.is_empty() { fail BadFlag { text: "--ignore-cookie needs a name prefix" } }
+        s.ignored_cookies.push(value.clone())
+    } else {
+        fail BadFlag { text: "unknown flag $flag; $MAIN_USAGE" }
+    }
+}
+
+priv fn main_addr(flag: str, value: str) -> std.sys.SocketAddr fails { BadFlag } {
+    std.sys.SocketAddr.parse(value) catch {
+        std.Malformed { .. } => fail BadFlag { text: "$flag wants an address like 127.0.0.1:8080, not $value" },
+    }
+}
+
+/// `max` is below `std.u64.MAX`, which stands for an unreadable number.
+priv fn main_number(flag: str, value: str, min: u64, max: u64) -> u64 fails { BadFlag } {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n < min || n > max { fail BadFlag { text: "$flag wants a number from $min to $max, not $value" } }
+    n
+}

@@ -1,0 +1,438 @@
+/// The cache: sharded by a keyed hash, several variants per key, one fetch per key, SIEVE eviction.
+namespace clot
+
+priv const STORE_SHARDS: u64 = 64
+priv const STORE_VARIANTS: u64 = 16
+priv const STORE_OVERHEAD: u64 = 256
+priv const STORE_NIL: u64 = std.u64.MAX
+/// After a failed fetch, a stale object is served this long before the next refresh.
+priv const STORE_RETRY_MS: u64 = 1_000
+
+/// One key. It is in the index while it has bytes or a fetch is running.
+priv struct StoreEntry {
+    key: Vec<u8>
+    /// Oldest first.
+    variants: Vec<Shared<Object>>
+    waiters: Vec<Waiter>
+    /// Uncacheable until then, or 0.
+    skip_until_ms: u64
+    /// No refresh of a stale object before then.
+    retry_at_ms: u64
+    /// What it counts against the shard: it is in the SIEVE list exactly when this is above 0.
+    bytes: u64
+    fetching: bool
+    /// A purge came during the running fetch.
+    purged: bool
+    visited: bool
+    newer: u64
+    older: u64
+}
+
+priv struct StoreShard {
+    index: std.SecureMap<Vec<u8>, u64>
+    slab: Vec<StoreEntry>
+    free: Vec<u64>
+    newest: u64
+    oldest: u64
+    hand: u64
+    max_bytes: u64
+    bytes: u64
+    objects: u64
+    evicted: u64
+}
+
+pub struct Store {
+    shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>>
+    key: std.crypto.SipKey
+    skip_ms: u64
+}
+
+pub linear enum Found {
+    Fresh(Shared<Object>)
+    /// Past its TTL, within grace. `lead`: the caller must refresh it, everyone else must not.
+    Stale { object: Shared<Object>, lead: bool }
+    /// The caller must fetch it, then call `fill`, `skip` or `give_up` exactly once.
+    Lead
+    /// Someone else is fetching: `waiter` was queued and comes back when that fetch ends.
+    Queued
+    /// Known to be uncacheable for now: fetch it alone, without filling.
+    Skip
+}
+
+pub struct Totals {
+    pub objects: u64
+    pub bytes: u64
+    pub evicted: u64
+}
+
+pub fn Store.open(s: Settings) -> Store needs { std.sys.Random } fails { std.sys.IoError } {
+    let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    let shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>> = Vec.new_linear()
+    for _ in 0..STORE_SHARDS {
+        shards.push_linear(std.sync.CachePadded.new(Mutex.new(StoreShard {
+            index: std.SecureMap.with_key(key),
+            slab: Vec.new_linear(),
+            free: [],
+            newest: STORE_NIL,
+            oldest: STORE_NIL,
+            hand: STORE_NIL,
+            max_bytes: s.max_bytes / STORE_SHARDS,
+            bytes: 0,
+            objects: 0,
+            evicted: 0,
+        })))
+    }
+    Store { shards, key, skip_ms: s.skip_ms }
+}
+
+pub fn Store.close(move st: Store) {
+    let Store { shards, .. } = move st
+    shards.drain_with { move p =>
+        let StoreShard { slab, .. } = Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+        slab.drain_with { move e =>
+            let StoreEntry { variants, .. } = move e
+            store_release(move variants)
+        }
+    }
+}
+
+pub fn Store.find(st: Store, key: [u8], rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
+    // Parsed once, and outside the lock.
+    let accepted = accepted_encoding(rx, head)
+    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    let found = st.shards[store_shard(st, key)].value.with { mut sh =>
+        let i = store_entry(mut sh, key)
+        store_expire(mut sh, i, now_ms, mut dead)
+        store_answer(mut sh, i, accepted, rx, head, waiter, now_ms)
+    }
+    store_release(move dead)
+    found
+}
+
+/// Stores a variant of `object`, ends the fetch and returns who waited.
+pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> Vec<Waiter> {
+    let size = store_size(object, key.len())
+    let skip_until = now_ms.saturating_add(st.skip_ms)
+    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
+        let i = store_lookup(sh, key)
+        if i == STORE_NIL {
+            []
+        } else {
+            if !sh.slab[i].purged { store_put(mut sh, i, object, size, skip_until, mut dead) }
+            store_finish(mut sh, i, 0)
+        }
+    }
+    store_release(move dead)
+    waiters
+}
+
+/// The reply must not be stored: marks the key, ends the fetch and returns who waited. Only the
+/// reply to a `refresh` speaks for what is stored; after a miss the other variants stay.
+pub fn Store.skip(st: Store, key: [u8], refresh: bool, now_ms: u64) -> Vec<Waiter> {
+    let skip_until = now_ms.saturating_add(st.skip_ms)
+    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
+        let i = store_lookup(sh, key)
+        if i == STORE_NIL {
+            []
+        } else {
+            if !sh.slab[i].purged {
+                if refresh { store_empty(mut sh, i, mut dead) }
+                store_mark_skip(mut sh, i, skip_until, mut dead)
+            }
+            store_finish(mut sh, i, 0)
+        }
+    }
+    store_release(move dead)
+    waiters
+}
+
+/// The fetch failed: keeps any stale object, holds back its next refresh, ends the fetch and
+/// returns who waited.
+pub fn Store.give_up(st: Store, key: [u8], now_ms: u64) -> Vec<Waiter> {
+    let retry_at = now_ms.saturating_add(STORE_RETRY_MS)
+    st.shards[store_shard(st, key)].value.with { mut sh =>
+        let i = store_lookup(sh, key)
+        if i == STORE_NIL { [] } else { store_finish(mut sh, i, retry_at) }
+    }
+}
+
+/// Removes every variant of a key. A fetch already running must not store what it brings back.
+pub fn Store.purge(st: Store, key: [u8]) -> bool {
+    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    let had = st.shards[store_shard(st, key)].value.with { mut sh =>
+        let i = store_lookup(sh, key)
+        if i == STORE_NIL { false } else { store_purge_entry(mut sh, i, mut dead) }
+    }
+    store_release(move dead)
+    had
+}
+
+pub fn Store.purge_all(st: Store) {
+    // ponytail: a whole shard under one lock; batch, looking keys up again after relocking, if it shows.
+    for n in 0..STORE_SHARDS {
+        let dead: Vec<Shared<Object>> = Vec.new_linear()
+        st.shards[n].value.with { mut sh =>
+            // Copied out: purging removes from the index.
+            let live: Vec<u64> = std.slice.to_vec(sh.index.values_view())
+            for i in live { let _ = store_purge_entry(mut sh, i, mut dead) }
+        }
+        store_release(move dead)
+    }
+}
+
+pub fn Store.totals(st: Store) -> Totals {
+    let sum = Totals { objects: 0, bytes: 0, evicted: 0 }
+    for n in 0..STORE_SHARDS {
+        let one = st.shards[n].value.with { sh => Totals { objects: sh.objects, bytes: sh.bytes, evicted: sh.evicted } }
+        sum.objects += one.objects
+        sum.bytes += one.bytes
+        sum.evicted += one.evicted
+    }
+    sum
+}
+
+priv fn store_shard(st: Store, key: [u8]) -> u64 {
+    // Middle bits: the map picks its slot from the low ones and tags it with the high ones.
+    (st.key.hash13(key) >> 32) % STORE_SHARDS
+}
+
+priv fn store_release(move dead: Vec<Shared<Object>>) {
+    dead.drain_with { move o => o.release() }
+}
+
+/// What one variant holds in memory: the client picks the vary values, so they count too.
+priv fn store_size(object: Shared<Object>, key_len: u64) -> u64 {
+    let held = object.with { o =>
+        let n = o.head.cap() + o.body.cap() + o.etag.len() + o.last_modified.len()
+        // 48: the two `str` headers of a `VaryOn`.
+        for v in o.vary { n += v.name.len() + v.value.len() + 48 }
+        n
+    }
+    held + store_mark_size(key_len)
+}
+
+/// An entry's own cost: its key is held twice, by the slot and by the index.
+priv fn store_mark_size(key_len: u64) -> u64 {
+    2 * key_len + STORE_OVERHEAD
+}
+
+priv fn store_lookup(sh: StoreShard, key: [u8]) -> u64 {
+    match sh.index.index_of_slice_opt(key) {
+        .Some(at) => sh.index.values_view()[at],
+        .None => STORE_NIL,
+    }
+}
+
+/// The slot of `key`, made empty when absent: the caller must give it a fetch.
+priv fn store_entry(mut sh: StoreShard, key: [u8]) -> u64 {
+    let found = store_lookup(sh, key)
+    if found != STORE_NIL { return found }
+    let i: u64 = sh.free.pop() ?? sh.slab.len()
+    if i == sh.slab.len() {
+        sh.slab.push_linear(StoreEntry {
+            key: [],
+            variants: Vec.new_linear(),
+            waiters: [],
+            skip_until_ms: 0,
+            retry_at_ms: 0,
+            bytes: 0,
+            fetching: false,
+            purged: false,
+            visited: false,
+            newer: STORE_NIL,
+            older: STORE_NIL,
+        })
+    }
+    sh.slab[i].key = std.slice.to_vec(key)
+    sh.slab[i].visited = false
+    sh.slab[i].retry_at_ms = 0
+    sh.index.insert(std.slice.to_vec(key), i)
+    i
+}
+
+priv fn store_answer(mut sh: StoreShard, i: u64, accepted: str, rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
+    let j = sh.slab[i].variants.len()
+    // Newest first: a refresh may vary on more than the copy it did not replace.
+    while j > 0 {
+        j -= 1
+        // `Some(fresh)` when the variant answers this request.
+        let hit = sh.slab[i].variants[j].with { o =>
+            if vary_matches(o.vary, accepted, rx, head) { Option<bool>.Some(now_ms < o.fresh_until_ms) } else { Option<bool>.None }
+        }
+        if hit is .Some(fresh) {
+            sh.slab[i].visited = true
+            if fresh { return Found.Fresh(sh.slab[i].variants[j].share()) }
+            let lead = !sh.slab[i].fetching && now_ms >= sh.slab[i].retry_at_ms
+            if lead { sh.slab[i].fetching = true }
+            return Found.Stale { object: sh.slab[i].variants[j].share(), lead }
+        }
+    }
+    if sh.slab[i].skip_until_ms != 0 {
+        sh.slab[i].visited = true
+        return Found.Skip
+    }
+    if sh.slab[i].fetching {
+        sh.slab[i].waiters.push(waiter)
+        return Found.Queued
+    }
+    sh.slab[i].fetching = true
+    Found.Lead
+}
+
+/// Drops what is past its time.
+priv fn store_expire(mut sh: StoreShard, i: u64, now_ms: u64, mut dead: Vec<Shared<Object>>) {
+    let changed = false
+    let j = sh.slab[i].variants.len()
+    while j > 0 {
+        j -= 1
+        let gone = sh.slab[i].variants[j].with { o => now_ms >= o.stale_until_ms }
+        if gone {
+            store_drop_variant(mut sh, i, j, mut dead)
+            changed = true
+        }
+    }
+    if sh.slab[i].skip_until_ms != 0 && now_ms >= sh.slab[i].skip_until_ms {
+        sh.slab[i].skip_until_ms = 0
+        changed = true
+    }
+    if changed { store_account(mut sh, i) }
+}
+
+priv fn store_drop_variant(mut sh: StoreShard, i: u64, j: u64, mut dead: Vec<Shared<Object>>) {
+    match move sh.slab[i].variants.try_remove(j) {
+        .Some(o) => {
+            dead.push_linear(move o)
+            sh.objects -= 1
+        },
+        .None => (),
+    }
+}
+
+/// Drops the variants and the uncacheable mark.
+priv fn store_empty(mut sh: StoreShard, i: u64, mut dead: Vec<Shared<Object>>) {
+    while sh.slab[i].variants.len() > 0 {
+        let last = sh.slab[i].variants.len() - 1
+        store_drop_variant(mut sh, i, last, mut dead)
+    }
+    sh.slab[i].skip_until_ms = 0
+    store_account(mut sh, i)
+}
+
+priv fn store_purge_entry(mut sh: StoreShard, i: u64, mut dead: Vec<Shared<Object>>) -> bool {
+    let had = sh.slab[i].variants.len() > 0
+    store_empty(mut sh, i, mut dead)
+    sh.slab[i].purged = sh.slab[i].fetching
+    store_reclaim(mut sh, i)
+    had
+}
+
+/// Frees the slot of an entry that holds nothing and that nobody is fetching.
+priv fn store_reclaim(mut sh: StoreShard, i: u64) {
+    if sh.slab[i].fetching || sh.slab[i].bytes != 0 { return }
+    let key = std.mem.take(mut sh.slab[i].key)
+    let _ = sh.index.remove(key)
+    sh.free.push(i)
+}
+
+/// Ends the fetch of an entry and returns who waited on it.
+priv fn store_finish(mut sh: StoreShard, i: u64, retry_at_ms: u64) -> Vec<Waiter> {
+    let waiters = std.mem.take(mut sh.slab[i].waiters)
+    sh.slab[i].retry_at_ms = retry_at_ms
+    sh.slab[i].fetching = false
+    sh.slab[i].purged = false
+    store_reclaim(mut sh, i)
+    waiters
+}
+
+priv fn store_same_vary(a: Shared<Object>, b: Shared<Object>) -> bool {
+    a.with { x => b.with { y => store_vary_eq(x.vary, y.vary) } }
+}
+
+priv fn store_vary_eq(a: Vec<VaryOn>, b: Vec<VaryOn>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].value != b[i].value { return false }
+    }
+    true
+}
+
+/// Adds a variant. The entry is still marked as fetching, so eviction keeps its slot.
+priv fn store_put(mut sh: StoreShard, i: u64, object: Shared<Object>, size: u64, skip_until_ms: u64, mut dead: Vec<Shared<Object>>) {
+    let j = sh.slab[i].variants.len()
+    while j > 0 {
+        j -= 1
+        if store_same_vary(sh.slab[i].variants[j], object) { store_drop_variant(mut sh, i, j, mut dead) }
+    }
+    // Too big to ever fit: uncacheable, so that requests for it do not queue behind each other.
+    if size > sh.max_bytes {
+        store_mark_skip(mut sh, i, skip_until_ms, mut dead)
+        return
+    }
+    if sh.slab[i].variants.len() == STORE_VARIANTS { store_drop_variant(mut sh, i, 0, mut dead) }
+    store_account(mut sh, i)
+    store_make_room(mut sh, size, mut dead)
+    sh.slab[i].variants.push_linear(object.share())
+    sh.objects += 1
+    sh.slab[i].skip_until_ms = 0
+    store_account(mut sh, i)
+}
+
+priv fn store_mark_skip(mut sh: StoreShard, i: u64, until_ms: u64, mut dead: Vec<Shared<Object>>) {
+    store_account(mut sh, i)
+    if sh.slab[i].variants.len() == 0 {
+        let cost = store_mark_size(sh.slab[i].key.len())
+        if cost > sh.max_bytes { return }
+        store_make_room(mut sh, cost, mut dead)
+    }
+    sh.slab[i].skip_until_ms = until_ms
+    store_account(mut sh, i)
+}
+
+/// Recounts an entry after a change and keeps its place in the SIEVE list in step.
+priv fn store_account(mut sh: StoreShard, i: u64) {
+    let key_len = sh.slab[i].key.len()
+    let total: u64 = 0
+    for j in 0..sh.slab[i].variants.len() {
+        total += store_size(sh.slab[i].variants[j], key_len)
+    }
+    if sh.slab[i].variants.len() == 0 && sh.slab[i].skip_until_ms != 0 { total = store_mark_size(key_len) }
+    let was = sh.slab[i].bytes
+    sh.slab[i].bytes = total
+    sh.bytes = sh.bytes - was + total
+    if was == 0 && total != 0 { store_link(mut sh, i) }
+    if was != 0 && total == 0 { store_unlink(mut sh, i) }
+}
+
+priv fn store_link(mut sh: StoreShard, i: u64) {
+    let head = sh.newest
+    sh.slab[i].newer = STORE_NIL
+    sh.slab[i].older = head
+    if head == STORE_NIL { sh.oldest = i } else { sh.slab[head].newer = i }
+    sh.newest = i
+}
+
+priv fn store_unlink(mut sh: StoreShard, i: u64) {
+    let newer = sh.slab[i].newer
+    let older = sh.slab[i].older
+    if sh.hand == i { sh.hand = newer }
+    if newer == STORE_NIL { sh.newest = older } else { sh.slab[newer].older = older }
+    if older == STORE_NIL { sh.oldest = newer } else { sh.slab[older].newer = newer }
+}
+
+/// SIEVE: until `need` more bytes fit, the hand walks from old to new and drops the first entry
+/// not hit since it last passed. An entry being fetched loses its variants and keeps its waiters.
+priv fn store_make_room(mut sh: StoreShard, need: u64, mut dead: Vec<Shared<Object>>) {
+    while sh.bytes + need > sh.max_bytes && sh.oldest != STORE_NIL {
+        let i = if sh.hand == STORE_NIL { sh.oldest } else { sh.hand }
+        if sh.slab[i].visited {
+            sh.slab[i].visited = false
+            sh.hand = sh.slab[i].newer
+        } else {
+            sh.evicted += sh.slab[i].variants.len()
+            store_empty(mut sh, i, mut dead)
+            store_reclaim(mut sh, i)
+        }
+    }
+}

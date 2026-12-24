@@ -1,0 +1,1562 @@
+/// One event loop per worker: clients on one side, origin connections on the other.
+///
+/// Whoever gets `Lead` or `lead: true` from the store goes to `worker_fetch`. Past the fetch limit it ends
+/// there (`worker_overloaded`); else it owns an `Upstream`, which ends only in `worker_complete` or `worker_fail`.
+namespace clot
+
+priv const WORKER_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16_384, max_headers: 64 }
+priv const WORKER_READ: u64 = 16_384
+priv const WORKER_BULK_READ: u64 = 65_536
+/// What an origin slot keeps of a buffer between requests, and what a client does.
+priv const WORKER_KEEP_BYTES: u64 = 65_536
+priv const WORKER_REST_BYTES: u64 = 4_096
+/// Bytes per millisecond an answer must average, once `idle_ms` is used up.
+priv const WORKER_MIN_RATE: u64 = 32
+/// At the client limit: among how many slots to compare idle clients, and how long one must have been
+/// idle. No longer than `WORKER_ACCEPT_PAUSE_MS`, so that whoever came before a pause can go after it.
+priv const WORKER_SWEEP: u64 = 64
+priv const WORKER_REST_MS: u64 = 100
+priv const WORKER_IDLE_ORIGINS: u64 = 128
+/// Fetches outlive their clients, so clients alone do not bound them.
+priv const WORKER_MAX_FETCHES: u64 = 1_024
+/// From the first byte of a request to the end of its head.
+priv const WORKER_HEAD_MS: u64 = 10_000
+priv const WORKER_ACCEPT_PAUSE_MS: u64 = 100
+priv const WORKER_LINGER_MS: u64 = 1_000
+priv const WORKER_DRAIN_MS: u64 = 500
+
+// Tokens: two bits of kind, 30 of generation, 32 of slot. Kind 3 belongs to `std.sys`.
+priv const WORKER_CLIENT: u64 = 0
+priv const WORKER_ORIGIN: u64 = 4_611_686_018_427_387_904
+priv const WORKER_LISTENER: u64 = 9_223_372_036_854_775_808
+priv const WORKER_ADMIN: u64 = 9_223_372_036_854_775_809
+priv const WORKER_SIGNAL: u64 = 9_223_372_036_854_775_810
+
+/// `Note.status`: the reply was only about the leader's own request.
+priv const WORKER_TURNED_AWAY: u16 = 1
+
+/// A message for a waiting client. `status` 0 or `WORKER_TURNED_AWAY`: look the key up again;
+/// else answer with that error.
+@derive(Copy)
+pub struct Note {
+    pub waiter: Waiter
+    pub status: u16
+}
+
+pub struct Counters {
+    pub hits: Atomic<u64>
+    pub stale: Atomic<u64>
+    pub misses: Atomic<u64>
+    pub passes: Atomic<u64>
+    pub errors: Atomic<u64>
+}
+
+/// What the workers share besides the store.
+pub struct Hub {
+    mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>>
+    /// Empty until the worker has opened its poller.
+    wakers: Vec<Mutex<Vec<std.sys.Waker>>>
+    counts: Vec<std.sync.CachePadded<Counters>>
+    stop: Atomic<u32>
+    /// Readable once the process is told to stop, or -1.
+    signal_fd: i32
+    /// Per worker, so that descriptors are left for the origin.
+    max_clients: u64
+}
+
+pub fn Hub.open(workers: u64, signal_fd: i32, max_clients: u64) -> Hub {
+    let mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>> = Vec.new_linear()
+    let wakers: Vec<Mutex<Vec<std.sys.Waker>>> = Vec.new_linear()
+    let counts: Vec<std.sync.CachePadded<Counters>> = Vec.with_capacity(workers)
+    for _ in 0..workers {
+        let notes: Vec<Note> = []
+        mail.push_linear(std.sync.CachePadded.new(Mutex.new(move notes)))
+        let none: Vec<std.sys.Waker> = Vec.new_linear()
+        wakers.push_linear(Mutex.new(move none))
+        counts.push(std.sync.CachePadded.new(Counters {
+            hits: Atomic.new<u64>(0),
+            stale: Atomic.new<u64>(0),
+            misses: Atomic.new<u64>(0),
+            passes: Atomic.new<u64>(0),
+            errors: Atomic.new<u64>(0),
+        }))
+    }
+    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), signal_fd, max_clients }
+}
+
+pub fn Hub.close(move hub: Hub) {
+    let Hub { mail, wakers, .. } = move hub
+    mail.drain_with { move m =>
+        let _ = Mutex.into_inner(std.sync.CachePadded.into_inner(move m))
+    }
+    wakers.drain_with { move m =>
+        let ws = Mutex.into_inner(move m)
+        ws.drain_with { move x => x.release() }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Watch { Off, Read, Write, Both }
+
+@derive(Copy)
+priv enum ClientPhase {
+    Free
+    /// Reading the next request head.
+    Reading
+    /// Reading the body of the request whose head is `end` bytes long.
+    Body { head: http.RequestHead, end: u64 }
+    /// The request is with a fetch of its own or queued behind another's.
+    Waiting { head: http.RequestHead, end: u64 }
+    /// An answer is half written: `tx`, then the body of the held object.
+    Sending { keep: bool }
+    /// Answered without reading everything: closing now would reset the answer away.
+    Closing
+}
+
+priv struct Client {
+    fd: i32
+    /// Which connection of this slot: checked against poll tokens.
+    gen: u32
+    /// Which request of this slot: checked against waiters.
+    turn: u32
+    admin: bool
+    linger: bool
+    /// Its current request already waited once for a reply that was not for it.
+    turned_away: bool
+    /// Part of a request head is here, and its deadline runs.
+    partial: bool
+    /// Its shares of `Worker.uploading` and `Worker.sending`.
+    uploaded: u64
+    owed: u64
+    /// When its half-sent answer last moved.
+    moved_ms: u64
+    phase: ClientPhase
+    watch: Watch
+    rx: std.bytes.Bytes
+    /// Where the current request starts in `rx`, how far its head was searched, where the next one starts.
+    at: u64
+    scan: u64
+    next: u64
+    body: std.bytes.Bytes
+    chunks: http.ChunkedDecoder
+    /// The rest of a half-written head, then `sent..body_end` of the held body.
+    tx: std.bytes.Bytes
+    sent: u64
+    body_end: u64
+    /// The wheel is only moved when it fires, so a request costs no timer change.
+    until_ms: u64
+}
+
+@derive(Copy)
+priv enum Errand {
+    /// Got `Lead`: fills the cache and answers a client.
+    Fill
+    /// Got `lead: true`: fills the cache, nobody waits for the answer.
+    Refresh
+    /// Answers one client and leaves the cache alone.
+    Pass
+}
+
+@derive(Copy)
+priv enum UpstreamPhase { Free, Connecting, Writing, Reading, Idle }
+
+/// An origin connection and the request it carries.
+priv struct Upstream {
+    fd: i32
+    gen: u32
+    phase: UpstreamPhase
+    watch: Watch
+    /// The connection served another request before this one.
+    reused: bool
+    kind: Errand
+    client: Option<Waiter>
+    key: std.bytes.Bytes
+    /// The client's request head: the client may leave before the reply is here.
+    request: std.bytes.Bytes
+    head: http.RequestHead
+    tx: std.bytes.Bytes
+    sent: u64
+    rx: std.bytes.Bytes
+    reading: Reading
+    /// Its shares of `Worker.buffered`, the reply so far, and of `Worker.uploading`, the body in `tx`.
+    charged: u64
+    uploaded: u64
+}
+
+priv struct Worker {
+    id: u64
+    s: Settings
+    poll: std.sys.Poller
+    ready: Vec<std.sys.PollEvent>
+    timers: http.TimerWheel
+    listen_fd: i32
+    admin_fd: i32
+    clients: Vec<Client>
+    /// The object each client is half-way through, by slot.
+    held: Vec<Option<Shared<Object>>>
+    free_clients: Vec<u64>
+    ups: Vec<Upstream>
+    free_ups: Vec<u64>
+    idle: Vec<u64>
+    notes: Vec<Note>
+    /// Clients answered outside `worker_serve`: they may have more requests buffered.
+    again: Vec<u64>
+    key: std.bytes.Bytes
+    head: std.bytes.Bytes
+    /// Lent to a client that starts a request, so idle ones hold no buffer.
+    inbox: std.bytes.Bytes
+    /// Where the search for an idle client goes on.
+    sweep: u64
+    /// Bytes in flight, each always the sum of its shares and each under `max_buffered` on its own:
+    /// replies being read, request bodies, answers that did not go out in one send.
+    buffered: u64
+    uploading: u64
+    sending: u64
+    max_buffered: u64
+    max_clients: u64
+    now_ms: u64
+    wall_s: u64
+    stopping: bool
+    stop_by: u64
+}
+
+/// Runs until the hub says stop. Answers 1 when it cannot listen or poll, and then stops the others too.
+pub fn run_worker(st: Store, hub: Hub, s: Settings, id: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let code: u8 = try {
+        let w = worker_open(hub, s, id)?
+        let ok = worker_loop(st, hub, mut w)
+        worker_close(st, hub, mut w)
+        let Worker { held, .. } = move w
+        held.drain_with { move h => worker_let_go(move h) }
+        if ok { 0 } else { 1 }
+    } catch { std.sys.IoError { .. } => 1 }
+    worker_stop_all(hub)
+    code
+}
+
+// ---- start, loop, stop
+
+priv fn worker_open(hub: Hub, s: Settings, id: u64) -> Worker needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listen_fd = worker_listen(s.listen, true)?
+    let admin_fd: i32 = if id == 0 { worker_listen(s.admin, false)? } else { -1 }
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listen_fd, std.sys.Token { raw: WORKER_LISTENER }, std.sys.Interest.of(.Readable))?
+    if id == 0 {
+        std.sys.Poll.register(mut poll, admin_fd, std.sys.Token { raw: WORKER_ADMIN }, std.sys.Interest.of(.Readable))?
+        if hub.signal_fd >= 0 {
+            std.sys.Poll.register(mut poll, hub.signal_fd, std.sys.Token { raw: WORKER_SIGNAL }, std.sys.Interest.of(.Readable))?
+        }
+    }
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    hub.wakers[id].with { mut ws => ws.push_linear(waker.share()) }
+    waker.release()
+    let w = Worker {
+        id,
+        s: s.clone(),
+        poll,
+        ready: Vec.with_capacity(512),
+        timers: http.TimerWheel.new(),
+        listen_fd,
+        admin_fd,
+        clients: [],
+        held: Vec.new_linear(),
+        free_clients: [],
+        ups: [],
+        free_ups: [],
+        idle: [],
+        notes: [],
+        again: [],
+        key: std.bytes.Bytes.with_capacity(256),
+        head: std.bytes.Bytes.with_capacity(1024),
+        inbox: std.bytes.Bytes.with_capacity(WORKER_READ),
+        sweep: 0,
+        buffered: 0,
+        uploading: 0,
+        sending: 0,
+        // One mailbox per worker; `s.workers` may be 0.
+        max_buffered: std.num.max(s.max_bytes / hub.mail.len() / 4, s.max_body),
+        max_clients: hub.max_clients,
+        now_ms: 0,
+        wall_s: 0,
+        stopping: false,
+        stop_by: 0,
+    }
+    worker_clock(mut w)
+    w
+}
+
+priv fn worker_listen(addr: std.sys.SocketAddr, reuse_port: bool) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port, backlog: 4096 })?
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    std.os.into_raw(move l)
+}
+
+/// The only place that reads the clock: once per turn.
+priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
+    w.now_ms = std.sys.Clock.now() / 1_000_000
+    let wall: i64 = std.sys.Clock.wall().ns
+    w.wall_s = if wall > 0 { wall.to_u64() / 1_000_000_000 } else { 0 }
+}
+
+/// `false` when polling failed.
+priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if !w.stopping && hub.stop.load(std.sync.Ordering.SeqCst) != 0 { worker_drain(mut w) }
+        if w.stopping && (w.now_ms >= w.stop_by || w.free_clients.len() == w.clients.len()) { return true }
+        let now = w.now_ms
+        let timeout: Option<u64> = match w.timers.next_cached() {
+            .Some(due) => .Some(due.saturating_sub(now).saturating_mul(1_000_000)),
+            .None => .None,
+        }
+        let ok = try {
+            let _ = std.sys.Poll.wait(mut w.poll, mut w.ready, timeout)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !ok { return false }
+        worker_clock(mut w)
+        for i in 0..w.ready.len() {
+            let ev = w.ready[i]
+            worker_event(st, hub, mut w, ev)
+        }
+        let due_ms = w.now_ms
+        while w.timers.pop_due(due_ms) is .Some(t) { worker_due(st, hub, mut w, t) }
+        worker_catch_up(st, hub, mut w)
+    }
+}
+
+/// Runs what the events of this turn left to do. Queued, not nested, so pipelining cannot grow the stack.
+priv fn worker_catch_up(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if w.notes.try_pop() is .Some(n) {
+            worker_note(st, hub, mut w, n)
+        } else if w.again.try_pop() is .Some(slot) {
+            worker_serve(st, hub, mut w, slot)
+            worker_rest(mut w, slot)
+        } else {
+            return
+        }
+    }
+}
+
+/// Stops accepting and gives the answers in flight a moment to leave.
+priv fn worker_drain(mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    w.stopping = true
+    w.stop_by = w.now_ms + WORKER_DRAIN_MS
+    worker_close_listeners(mut w)
+    let stop_by = w.stop_by
+    w.timers.set(worker_listener_timer(false), .Some(stop_by))
+    w.timers.set(worker_listener_timer(true), .None)
+    for slot in 0..w.clients.len() {
+        if w.clients[slot].phase is .Reading && w.clients[slot].rx.is_empty() { worker_close_client(mut w, slot) }
+    }
+}
+
+priv fn worker_close_listeners(mut w: Worker) needs { std.sys.Net } {
+    if w.listen_fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.listen_fd)) }
+    if w.admin_fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.admin_fd)) }
+    w.listen_fd = -1
+    w.admin_fd = -1
+}
+
+/// Ends every fetch still running, then closes everything.
+priv fn worker_close(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+    // Answers now carry `Connection: close`, so nothing below can start another fetch.
+    w.stopping = true
+    for u in 0..w.ups.len() {
+        if w.ups[u].phase is .Connecting | .Writing | .Reading { worker_fail(st, hub, mut w, u, 502) }
+    }
+    worker_catch_up(st, hub, mut w)
+    for slot in 0..w.clients.len() { worker_close_client(mut w, slot) }
+    for u in 0..w.ups.len() { worker_hang_up(mut w, u) }
+    worker_close_listeners(mut w)
+    std.sys.Poll.close(mut w.poll) ?? ()
+}
+
+priv fn worker_stop_all(hub: Hub) {
+    hub.stop.store(1, std.sync.Ordering.SeqCst)
+    for id in 0..hub.wakers.len() { worker_wake(hub, id) }
+}
+
+/// Waking under the lock is forbidden, hence the share.
+priv fn worker_wake(hub: Hub, id: u64) {
+    let got: Option<std.sys.Waker> = hub.wakers[id].with { ws =>
+        if ws.len() > 0 { Option<std.sys.Waker>.Some(ws[0].share()) } else { Option<std.sys.Waker>.None }
+    }
+    if move got is .Some(x) {
+        x.wake()
+        x.release()
+    }
+}
+
+// ---- events
+
+priv fn worker_token(kind: u64, slot: u64, gen: u32) -> u64 { kind | ((gen & 0x3fff_ffff).to_u64() << 32) | slot }
+
+// Timer slots: the two listeners, then clients and origins in turn.
+priv fn worker_listener_timer(admin: bool) -> u64 { if admin { 1 } else { 0 } }
+priv fn worker_client_timer(slot: u64) -> u64 { 2 + slot * 2 }
+priv fn worker_origin_timer(u: u64) -> u64 { 3 + u * 2 }
+
+priv fn worker_event(st: Store, hub: Hub, mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let raw = ev.token.raw
+    if raw == std.sys.WAKE_TOKEN.raw {
+        let got: Vec<Note> = hub.mail[w.id].value.with { mut mail => std.mem.replace(mut mail, Vec.new()) }
+        for n in got { w.notes.push(n) }
+        return
+    }
+    if raw == WORKER_LISTENER || raw == WORKER_ADMIN {
+        worker_accept(mut w, raw == WORKER_ADMIN)
+        return
+    }
+    if raw == WORKER_SIGNAL {
+        // Left unread, so it must not be watched any more.
+        std.sys.Poll.deregister(mut w.poll, hub.signal_fd) ?? ()
+        worker_stop_all(hub)
+        return
+    }
+    let slot = raw & 0xffff_ffff
+    // A slot reused since the event was queued has another generation.
+    if raw >= WORKER_ORIGIN {
+        if slot < w.ups.len() && raw == worker_token(WORKER_ORIGIN, slot, w.ups[slot].gen) {
+            worker_origin_event(st, hub, mut w, slot, ev)
+        }
+    } else if slot < w.clients.len() && raw == worker_token(WORKER_CLIENT, slot, w.clients[slot].gen) {
+        worker_client_event(st, hub, mut w, slot)
+    }
+}
+
+priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.Net, std.sys.Poll } {
+    if t < 2 {
+        if !w.stopping { worker_accept_again(mut w, t == 1) }
+        return
+    }
+    let slot = (t - 2) / 2
+    if t % 2 == 0 {
+        worker_client_due(mut w, slot)
+        return
+    }
+    match w.ups[slot].phase {
+        .Connecting | .Writing | .Reading => worker_fail(st, hub, mut w, slot, 504),
+        .Idle => worker_drop_idle(mut w, slot),
+        .Free => (),
+    }
+}
+
+priv fn worker_client_due(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if w.clients[slot].until_ms <= w.now_ms {
+        let phase = w.clients[slot].phase
+        if phase is .Waiting { .. } {
+            // Bounded by the timeouts of the fetch it waits for.
+            w.clients[slot].until_ms = w.now_ms + w.s.idle_ms
+        } else if phase is .Body { .. } || (phase is .Reading && w.clients[slot].partial) {
+            worker_refuse(mut w, slot, 408)
+        } else {
+            worker_close_client(mut w, slot)
+        }
+        if w.clients[slot].phase is .Free { return }
+    }
+    let until = w.clients[slot].until_ms
+    w.timers.set(worker_client_timer(slot), .Some(until))
+}
+
+/// A waiter's fetch ended.
+priv fn worker_note(st: Store, hub: Hub, mut w: Worker, n: Note) needs { std.sys.Net, std.sys.Poll } {
+    let slot = n.waiter.slot.to_u64()
+    if w.clients[slot].turn != n.waiter.gen { return }
+    let phase = w.clients[slot].phase
+    let .Waiting { head, end } = phase else { return }
+    if n.status == WORKER_TURNED_AWAY && w.clients[slot].turned_away {
+        // Twice is enough: queueing again could go on for as long as others arrive.
+        worker_fetch(st, hub, mut w, slot, head, end, .Pass)
+    } else if n.status == 0 || n.status == WORKER_TURNED_AWAY {
+        if n.status != 0 { w.clients[slot].turned_away = true }
+        worker_lookup(st, hub, mut w, slot, head, end)
+        w.again.push(slot)
+    } else {
+        let o = Shared.new(error_object(n.status, w.now_ms))
+        worker_deliver(mut w, n.waiter, o, .Miss)
+        o.release()
+    }
+}
+
+// ---- sockets
+
+@derive(Copy)
+priv enum WorkerGot { Data, Nothing, Closed, Failed }
+
+priv fn worker_recv(fd: i32, mut rx: std.bytes.Bytes, max: u64) -> WorkerGot needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: WorkerGot = try {
+        if std.sys.Net.recv_upto(f, mut rx, max)? > 0 { WorkerGot.Data } else { WorkerGot.Closed }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { WorkerGot.Nothing } else { WorkerGot.Failed },
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// How much the socket took (0 when it is full), or `None` when the connection is gone.
+priv fn worker_send(fd: i32, a: [u8], b: [u8]) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let sent: Option<u64> = try { Option<u64>.Some(std.sys.Net.send_vectored2(f, a, b)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { Option<u64>.Some(0) } else { Option<u64>.None },
+    }
+    let _ = std.os.into_raw(move f)
+    sent
+}
+
+/// `false` when the poll refused: nothing would ever wake the connection again.
+priv fn worker_watch(mut p: std.sys.Poller, fd: i32, token: u64, mut have: Watch, want: Watch) -> bool needs { std.sys.Poll } {
+    if have == want { return true }
+    let t = std.sys.Token { raw: token }
+    let interest = match want {
+        .Off => std.sys.Interest.empty(),
+        .Read => std.sys.Interest.of(.Readable),
+        .Write => std.sys.Interest.of(.Writable),
+        .Both => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    let ok = try {
+        if want is .Off {
+            std.sys.Poll.deregister(mut p, fd)?
+        } else if have is .Off {
+            std.sys.Poll.register(mut p, fd, t, interest)?
+        } else {
+            std.sys.Poll.modify(mut p, fd, t, interest)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { have = want }
+    ok
+}
+
+/// May close the client, so it is the last thing a caller does with it.
+priv fn worker_watch_client(mut w: Worker, slot: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.clients[slot].fd
+    let token = worker_token(WORKER_CLIENT, slot, w.clients[slot].gen)
+    let ok = worker_watch(mut w.poll, fd, token, mut w.clients[slot].watch, want)
+    if !ok { worker_close_client(mut w, slot) }
+}
+
+/// May end the fetch, so it is the last thing a caller does with it.
+priv fn worker_watch_origin(st: Store, hub: Hub, mut w: Worker, u: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.ups[u].fd
+    let token = worker_token(WORKER_ORIGIN, u, w.ups[u].gen)
+    let ok = worker_watch(mut w.poll, fd, token, mut w.ups[u].watch, want)
+    if !ok { worker_fail(st, hub, mut w, u, 502) }
+}
+
+// ---- memory in flight
+
+/// The only place that adds to a sum of bytes in flight.
+priv fn worker_charge(mut sum: u64, mut share: u64, n: u64) {
+    sum += n
+    share += n
+}
+
+/// The only place that takes away, and only what its owner added: it cannot go below zero.
+priv fn worker_discharge(mut sum: u64, mut share: u64) {
+    sum -= share
+    share = 0
+}
+
+priv fn worker_weigh_body(mut w: Worker, slot: u64) {
+    let n = w.clients[slot].body.len()
+    worker_discharge(mut w.uploading, mut w.clients[slot].uploaded)
+    worker_charge(mut w.uploading, mut w.clients[slot].uploaded, n)
+}
+
+priv fn worker_weigh_reply(mut w: Worker, u: u64) {
+    let n = w.ups[u].reading.body.len()
+    worker_discharge(mut w.buffered, mut w.ups[u].charged)
+    worker_charge(mut w.buffered, mut w.ups[u].charged, n)
+}
+
+priv fn worker_drop_body(mut w: Worker, slot: u64) {
+    worker_slim(mut w.clients[slot].body)
+    worker_discharge(mut w.uploading, mut w.clients[slot].uploaded)
+}
+
+/// Whether an answer of `need` bytes may stay half sent: only one too big on its own may not. The
+/// clients whose answers have not moved for longest are closed to make room.
+priv fn worker_make_room(mut w: Worker, need: u64) -> bool needs { std.sys.Net } {
+    if need > w.max_buffered { return false }
+    while w.sending + need > w.max_buffered {
+        // ponytail: scans every client, only while the limit is reached; keep them in a list if it shows.
+        let stuck: Option<u64> = .None
+        let least = std.u64.MAX
+        for slot in 0..w.clients.len() {
+            if w.clients[slot].phase is .Sending { .. } && w.clients[slot].moved_ms < least {
+                least = w.clients[slot].moved_ms
+                stuck = .Some(slot)
+            }
+        }
+        // Never missing: `sending` is the sum of their shares.
+        let .Some(slot) = stuck else { return false }
+        worker_close_client(mut w, slot)
+    }
+    true
+}
+
+priv fn worker_trim(mut b: std.bytes.Bytes) {
+    if b.cap() > WORKER_KEEP_BYTES { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+priv fn worker_slim(mut b: std.bytes.Bytes) {
+    if b.cap() > WORKER_REST_BYTES { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+/// A client with nothing buffered keeps no large buffer.
+priv fn worker_rest(mut w: Worker, slot: u64) {
+    if w.clients[slot].rx.is_empty() { worker_slim(mut w.clients[slot].rx) }
+}
+
+/// Ends the loan of `inbox`: what the client still needs moves to a buffer of its own, at the same offsets.
+priv fn worker_take_back(mut w: Worker, slot: u64) {
+    std.mem.swap(mut w.inbox, mut w.clients[slot].rx)
+    if !w.inbox.is_empty() {
+        w.clients[slot].rx.push_bytes(w.inbox.view_of())
+        w.inbox.clear()
+    }
+}
+
+// ---- accepting
+
+@derive(Copy)
+priv enum WorkerAccept { Conn(i32), Empty, Aborted, Starved }
+
+priv fn worker_accept(mut w: Worker, admin: bool) needs { std.sys.Net, std.sys.Poll } {
+    let raw = if admin { w.admin_fd } else { w.listen_fd }
+    // Bounded: a listener that still has more is reported again next turn.
+    for _ in 0..256 {
+        let full = !admin && w.clients.len() - w.free_clients.len() >= w.max_clients
+        if full && !worker_evict_idle(mut w) {
+            worker_accept_later(mut w, admin)
+            return
+        }
+        let l = std.os.from_raw(raw)
+        let got: WorkerAccept = try { WorkerAccept.Conn(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => WorkerAccept.Empty,
+                .Other { code } if code == std.os.ECONNABORTED => WorkerAccept.Aborted,
+                _ => WorkerAccept.Starved,
+            },
+        }
+        let _ = std.os.into_raw(move l)
+        match got {
+            .Conn(fd) => worker_add_client(mut w, fd, admin),
+            .Empty => return,
+            .Aborted => (),
+            .Starved => {
+                worker_accept_later(mut w, admin)
+                return
+            },
+        }
+        // One eviction per event: only the first accept is sure to find somebody. The listener is still
+        // watched, so if more are waiting the next turn comes at once.
+        if full { return }
+    }
+}
+
+/// The listener stays readable while nobody can be accepted, so it is not watched for a while.
+priv fn worker_accept_later(mut w: Worker, admin: bool) needs { std.sys.Poll } {
+    let fd = if admin { w.admin_fd } else { w.listen_fd }
+    std.sys.Poll.deregister(mut w.poll, fd) ?? ()
+    let retry = w.now_ms + WORKER_ACCEPT_PAUSE_MS
+    w.timers.set(worker_listener_timer(admin), .Some(retry))
+}
+
+/// Closes an idle client, sent requests or not, and says whether there was one: the longest idle
+/// among the next few slots, or the first one after them. Finding none costs a whole pass, but then
+/// the listener pauses.
+priv fn worker_evict_idle(mut w: Worker) -> bool needs { std.sys.Net } {
+    let total = w.clients.len()
+    let oldest: Option<u64> = .None
+    let least = w.now_ms + w.s.idle_ms.saturating_sub(WORKER_REST_MS)
+    for looked in 0..total {
+        if looked >= WORKER_SWEEP && oldest.is_some() { break }
+        let slot = w.sweep % total
+        w.sweep = slot + 1
+        let quiet = w.clients[slot].phase is .Reading && !w.clients[slot].partial && w.clients[slot].rx.is_empty()
+        if quiet && !w.clients[slot].admin && w.clients[slot].until_ms <= least {
+            least = w.clients[slot].until_ms
+            oldest = .Some(slot)
+        }
+    }
+    let .Some(slot) = oldest else { return false }
+    worker_close_client(mut w, slot)
+    true
+}
+
+priv fn worker_accept_again(mut w: Worker, admin: bool) needs { std.sys.Poll } {
+    let fd = if admin { w.admin_fd } else { w.listen_fd }
+    let token = std.sys.Token { raw: if admin { WORKER_ADMIN } else { WORKER_LISTENER } }
+    let ok = try {
+        std.sys.Poll.register(mut w.poll, fd, token, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        let retry = w.now_ms + WORKER_ACCEPT_PAUSE_MS
+        w.timers.set(worker_listener_timer(admin), .Some(retry))
+    }
+}
+
+priv fn worker_add_client(mut w: Worker, fd: i32, admin: bool) needs { std.sys.Net, std.sys.Poll } {
+    let slot: u64 = w.free_clients.pop() ?? w.clients.len()
+    if slot == w.clients.len() {
+        w.clients.push(Client {
+            fd: -1,
+            gen: 0,
+            turn: 0,
+            admin: false,
+            linger: false,
+            turned_away: false,
+            partial: false,
+            uploaded: 0,
+            owed: 0,
+            moved_ms: 0,
+            phase: .Free,
+            watch: .Off,
+            rx: std.bytes.Bytes.new(),
+            at: 0,
+            scan: 0,
+            next: 0,
+            body: std.bytes.Bytes.new(),
+            chunks: http.ChunkedDecoder.new(),
+            tx: std.bytes.Bytes.new(),
+            sent: 0,
+            body_end: 0,
+            until_ms: 0,
+        })
+        w.held.push_linear(Option<Shared<Object>>.None)
+    }
+    let until = w.now_ms + w.s.idle_ms
+    w.clients[slot].fd = fd
+    w.clients[slot].admin = admin
+    w.clients[slot].phase = .Reading
+    w.clients[slot].until_ms = until
+    w.timers.set(worker_client_timer(slot), .Some(until))
+    worker_watch_client(mut w, slot, .Read)
+}
+
+/// Closing the descriptor also takes it out of the poll.
+priv fn worker_close_client(mut w: Worker, slot: u64) needs { std.sys.Net } {
+    if w.clients[slot].phase is .Free { return }
+    std.sys.Net.close_quiet(std.os.from_raw(w.clients[slot].fd))
+    w.timers.set(worker_client_timer(slot), .None)
+    worker_hold(mut w, slot, Option<Shared<Object>>.None)
+    worker_discharge(mut w.uploading, mut w.clients[slot].uploaded)
+    worker_discharge(mut w.sending, mut w.clients[slot].owed)
+    worker_forget(mut w.clients[slot])
+    w.free_clients.push(slot)
+}
+
+priv fn worker_forget(mut c: Client) {
+    c.fd = -1
+    c.gen = c.gen.wrapping_add(1)
+    c.turn = c.turn.wrapping_add(1)
+    c.linger = false
+    c.turned_away = false
+    c.partial = false
+    c.phase = .Free
+    c.watch = .Off
+    c.at = 0
+    c.scan = 0
+    c.next = 0
+    worker_slim(mut c.rx)
+    worker_slim(mut c.body)
+    worker_slim(mut c.tx)
+}
+
+// ---- clients: requests
+
+priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.clients[slot].fd
+    let phase = w.clients[slot].phase
+    match phase {
+        .Free => (),
+        .Reading => {
+            // Swapped in, not copied: most requests are over before the loan ends.
+            let lent = w.clients[slot].rx.is_empty()
+            if lent { std.mem.swap(mut w.inbox, mut w.clients[slot].rx) }
+            match worker_recv(fd, mut w.clients[slot].rx, WORKER_READ) {
+                .Data => worker_serve(st, hub, mut w, slot),
+                .Nothing => (),
+                .Closed | .Failed => worker_close_client(mut w, slot),
+            }
+            if lent { worker_take_back(mut w, slot) } else { worker_rest(mut w, slot) }
+        },
+        .Body { head, end } => match worker_recv(fd, mut w.clients[slot].rx, WORKER_BULK_READ) {
+            .Data => {
+                worker_body(st, hub, mut w, slot, head, end)
+                worker_serve(st, hub, mut w, slot)
+                worker_rest(mut w, slot)
+            },
+            .Nothing => (),
+            .Closed | .Failed => worker_close_client(mut w, slot),
+        },
+        // Pipelined bytes, a half-close or a reset: all wait until the answer is there to send.
+        .Waiting { .. } => worker_watch_client(mut w, slot, .Off),
+        .Sending { keep } => {
+            worker_resume(mut w, slot, keep)
+            worker_serve(st, hub, mut w, slot)
+            worker_rest(mut w, slot)
+        },
+        .Closing => {
+            let got = worker_recv(fd, mut w.inbox, WORKER_BULK_READ)
+            w.inbox.clear()
+            if got is .Closed | .Failed { worker_close_client(mut w, slot) }
+        },
+    }
+}
+
+/// Answers the buffered requests in order, up to the first one that has to wait.
+priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    while w.clients[slot].phase is .Reading {
+        let at = w.clients[slot].at
+        if at >= w.clients[slot].rx.len() {
+            w.clients[slot].rx.clear()
+            w.clients[slot].at = 0
+            return
+        }
+        let scan = w.clients[slot].scan
+        let step = http.next_head(w.clients[slot].rx.view_of()[at..], mut scan, WORKER_LIMITS)
+        w.clients[slot].scan = scan
+        match step {
+            .Whole { head, end } => worker_request(st, hub, mut w, slot, head, end),
+            .More => {
+                w.clients[slot].rx.consume(at)
+                w.clients[slot].at = 0
+                if !w.clients[slot].partial {
+                    w.clients[slot].partial = true
+                    worker_deadline(mut w, slot, WORKER_HEAD_MS)
+                }
+                return
+            },
+            .Refused { status, .. } => worker_refuse(mut w, slot, status),
+        }
+    }
+}
+
+/// A deadline that may come before the one the wheel has.
+priv fn worker_deadline(mut w: Worker, slot: u64, ms: u64) {
+    let until = w.now_ms + ms
+    w.clients[slot].until_ms = until
+    w.timers.set(worker_client_timer(slot), .Some(until))
+}
+
+priv fn worker_request(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+    let at = w.clients[slot].at
+    w.clients[slot].next = at + end
+    if w.clients[slot].admin {
+        worker_admin(st, hub, mut w, slot, head)
+        return
+    }
+    match route_of(w.clients[slot].rx.view_of()[at..], head, w.s) {
+        .Cached => worker_lookup(st, hub, mut w, slot, head, end),
+        .Refused(status) => worker_refuse(mut w, slot, status),
+        .Direct => if !head.chunked && head.content_length == 0 {
+            worker_fetch(st, hub, mut w, slot, head, end, .Pass)
+        } else if head.content_length > w.s.max_body {
+            worker_refuse(mut w, slot, 413)
+        } else if w.uploading + head.content_length > w.max_buffered {
+            worker_bump(hub.counts[w.id].value.errors)
+            worker_refuse(mut w, slot, 503)
+        } else {
+            let whole_ms = w.s.origin_ms
+            w.clients[slot].chunks = http.ChunkedDecoder.new()
+            w.clients[slot].phase = .Body { head, end }
+            // For the whole body: reads do not extend it.
+            worker_deadline(mut w, slot, whole_ms)
+            if head.expect_continue && w.clients[slot].rx.len() == at + end {
+                let _ = worker_send(w.clients[slot].fd, b"HTTP/1.1 100 Continue\r\n\r\n", b"")
+            }
+            worker_body(st, hub, mut w, slot, head, end)
+        },
+    }
+}
+
+@derive(Copy)
+priv enum WorkerBody { More, Done, Refused(u16) }
+
+/// Moves on the request in `Body` with what is in `rx`.
+priv fn worker_body(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+    let step = worker_take_body(mut w.clients[slot], head, w.s.max_body)
+    worker_weigh_body(mut w, slot)
+    if w.uploading > w.max_buffered {
+        worker_bump(hub.counts[w.id].value.errors)
+        worker_refuse(mut w, slot, 503)
+        return
+    }
+    match step {
+        .More => {
+            if w.clients[slot].next == w.clients[slot].rx.len() {
+                let kept = w.clients[slot].at + end
+                w.clients[slot].rx.truncate(kept)
+                w.clients[slot].next = kept
+            }
+        },
+        .Done => {
+            // The body's deadline may be far away, and the wheel only looks again when it fires.
+            let idle_ms = w.s.idle_ms
+            worker_deadline(mut w, slot, idle_ms)
+            worker_fetch(st, hub, mut w, slot, head, end, .Pass)
+        },
+        .Refused(status) => worker_refuse(mut w, slot, status),
+    }
+}
+
+priv fn worker_take_body(mut c: Client, head: http.RequestHead, max: u64) -> WorkerBody {
+    let from = c.next
+    if head.chunked {
+        let used: u64 = try { c.chunks.feed_bounded(c.rx.view_of()[from..], mut c.body, max)? } catch {
+            http.BadReply { .. } => return .Refused(400),
+            http.BodyTooLarge { .. } => return .Refused(413),
+        }
+        c.next = from + used
+        return if c.chunks.is_done() { .Done } else { .More }
+    }
+    let n = std.num.min(head.content_length - c.body.len(), c.rx.len() - from)
+    c.body.push_bytes(c.rx.view_of()[from..from + n])
+    c.next = from + n
+    if c.body.len() == head.content_length { .Done } else { .More }
+}
+
+/// Asks the store, and does what it says.
+priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+    let keep = worker_keeps(w, head)
+    match worker_find(st, mut w, slot, head) {
+        .Fresh(o) => {
+            worker_bump(hub.counts[w.id].value.hits)
+            let sent = worker_answer(mut w, slot, o, .Hit, .Some(head), keep)
+            o.release()
+            worker_settle(mut w, slot, sent, keep)
+        },
+        .Stale { object, lead } => {
+            worker_bump(hub.counts[w.id].value.stale)
+            let sent = worker_answer(mut w, slot, object, .Stale, .Some(head), keep)
+            object.release()
+            // Before settling, which gives up the request bytes the refresh is made from.
+            if lead { worker_fetch(st, hub, mut w, slot, head, end, .Refresh) }
+            worker_settle(mut w, slot, sent, keep)
+        },
+        .Lead => worker_fetch(st, hub, mut w, slot, head, end, .Fill),
+        .Queued => { w.clients[slot].phase = .Waiting { head, end } },
+        .Skip => worker_fetch(st, hub, mut w, slot, head, end, .Pass),
+    }
+}
+
+/// Leaves the key in `w.key`.
+priv fn worker_find(st: Store, mut w: Worker, slot: u64, head: http.RequestHead) -> Found {
+    let me = worker_waiter(w, slot)
+    let now = w.now_ms
+    w.key.clear()
+    let rx = w.clients[slot].rx.view_of()[w.clients[slot].at..]
+    write_key(mut w.key, rx, head)
+    st.find(w.key.view_of(), rx, head, me, now)
+}
+
+priv fn worker_waiter(w: Worker, slot: u64) -> Waiter {
+    Waiter { worker: w.id.to_u32(), slot: slot.to_u32(), gen: w.clients[slot].turn }
+}
+
+/// HTTP/1.0 clients always get a close.
+priv fn worker_keeps(w: Worker, head: http.RequestHead) -> bool { head.keep_alive && head.minor >= 1 && !w.stopping }
+
+priv fn worker_bump(a: Atomic<u64>) { let _ = a.fetch_add(1, std.sync.Ordering.Relaxed) }
+priv fn worker_count(a: Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+
+// ---- clients: answers
+
+@derive(Copy)
+priv enum WorkerSent { All, Part, Broken }
+
+/// Sends what fits now. On `Part` the client holds the rest. The caller settles.
+/// `head` is the request answered, `None` when it could not be read.
+priv fn worker_answer(mut w: Worker, slot: u64, o: Shared<Object>, from: Source, head: Option<http.RequestHead>, keep: bool) -> WorkerSent needs { std.sys.Net } {
+    let fd = w.clients[slot].fd
+    let now = w.now_ms
+    // Moved out for the closure to write to; an empty `Bytes` owns no memory.
+    let scratch = std.mem.replace(mut w.head, std.bytes.Bytes.new())
+    let (taken, body_end): (Option<u64>, u64) = {
+        let rx = w.clients[slot].rx.view_of()[w.clients[slot].at..]
+        o.with { x => worker_write(fd, mut scratch, x, rx, from, head, now, keep) }
+    }
+    w.head = move scratch
+    let .Some(n) = taken else { return .Broken }
+    let head_len = w.head.len()
+    if n == head_len + body_end { return .All }
+    let size = o.with { x => x.body.len() }
+    if !worker_make_room(mut w, size) { return .Broken }
+    worker_charge(mut w.sending, mut w.clients[slot].owed, size)
+    w.clients[slot].moved_ms = now
+    w.clients[slot].tx.clear()
+    if n < head_len { w.clients[slot].tx.push_bytes(w.head.view_of()[n..]) }
+    w.clients[slot].sent = n.saturating_sub(head_len)
+    w.clients[slot].body_end = body_end
+    w.clients[slot].phase = .Sending { keep }
+    worker_hold(mut w, slot, Option<Shared<Object>>.Some(o.share()))
+    .Part
+}
+
+/// How much was sent, and how much of the body this answer has.
+priv fn worker_write(fd: i32, mut scratch: std.bytes.Bytes, x: Object, rx: [u8], from: Source, head: Option<http.RequestHead>, now: u64, keep: bool) -> (Option<u64>, u64) needs { std.sys.Net } {
+    let unchanged = false
+    let bodiless = false
+    if head is .Some(h) {
+        // A passed request took its conditions to the origin.
+        unchanged = !(from is .Pass) && not_modified(x, rx, h)
+        bodiless = h.method is .Head
+    }
+    let body_end: u64 = if unchanged || bodiless { 0 } else { x.body.len() }
+    scratch.clear()
+    write_head(mut scratch, x, from, now, keep, unchanged)
+    (worker_send(fd, scratch.view_of(), x.body.view_of()[0..body_end]), body_end)
+}
+
+priv fn worker_hold(mut w: Worker, slot: u64, move next: Option<Shared<Object>>) {
+    worker_let_go(std.mem.replace(mut w.held[slot], move next))
+}
+
+priv fn worker_let_go(move held: Option<Shared<Object>>) {
+    if move held is .Some(o) { o.release() }
+}
+
+priv fn worker_settle(mut w: Worker, slot: u64, sent: WorkerSent, keep: bool) needs { std.sys.Net, std.sys.Poll } {
+    match sent {
+        .All => worker_answered(mut w, slot, keep),
+        .Part => {
+            // For the whole answer: progress does not extend it.
+            let whole_ms = w.s.idle_ms + w.clients[slot].body_end / WORKER_MIN_RATE
+            worker_deadline(mut w, slot, whole_ms)
+            worker_watch_client(mut w, slot, .Write)
+        },
+        .Broken => worker_close_client(mut w, slot),
+    }
+}
+
+/// The current request is over.
+priv fn worker_answered(mut w: Worker, slot: u64, keep: bool) needs { std.sys.Net, std.sys.Poll } {
+    let now = w.now_ms
+    if keep {
+        w.clients[slot].at = w.clients[slot].next
+        w.clients[slot].scan = 0
+        w.clients[slot].turn = w.clients[slot].turn.wrapping_add(1)
+        w.clients[slot].turned_away = false
+        w.clients[slot].partial = false
+        w.clients[slot].phase = .Reading
+        w.clients[slot].until_ms = now + w.s.idle_ms
+        worker_watch_client(mut w, slot, .Read)
+        return
+    }
+    if !w.clients[slot].linger {
+        worker_close_client(mut w, slot)
+        return
+    }
+    let f = std.os.from_raw(w.clients[slot].fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
+    w.clients[slot].phase = .Closing
+    w.clients[slot].rx.clear()
+    worker_deadline(mut w, slot, WORKER_LINGER_MS)
+    worker_watch_client(mut w, slot, .Read)
+}
+
+/// The socket has room for more of a half-written answer.
+priv fn worker_resume(mut w: Worker, slot: u64, keep: bool) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.clients[slot].fd
+    let sent = w.clients[slot].sent
+    let body_end = w.clients[slot].body_end
+    let taken: Option<u64> = {
+        let tx = w.clients[slot].tx.view_of()
+        match w.held[slot] {
+            .Some(o) => o.with { x => worker_send(fd, tx, x.body.view_of()[sent..body_end]) },
+            .None => Option<u64>.None,
+        }
+    }
+    let .Some(n) = taken else {
+        worker_close_client(mut w, slot)
+        return
+    }
+    if n > 0 { w.clients[slot].moved_ms = w.now_ms }
+    let left = w.clients[slot].tx.len()
+    if n < left {
+        w.clients[slot].tx.consume(n)
+    } else {
+        w.clients[slot].tx.clear()
+        w.clients[slot].sent = sent + (n - left)
+    }
+    if w.clients[slot].tx.is_empty() && w.clients[slot].sent == body_end {
+        let idle_ms = w.s.idle_ms
+        worker_hold(mut w, slot, Option<Shared<Object>>.None)
+        worker_discharge(mut w.sending, mut w.clients[slot].owed)
+        worker_deadline(mut w, slot, idle_ms)
+        worker_answered(mut w, slot, keep)
+    }
+}
+
+/// Answers an error and closes: what follows in the stream cannot be trusted.
+priv fn worker_refuse(mut w: Worker, slot: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+    w.clients[slot].linger = true
+    worker_drop_body(mut w, slot)
+    let o = Shared.new(error_object(status, w.now_ms))
+    let sent = worker_answer(mut w, slot, o, .Pass, .None, false)
+    o.release()
+    worker_settle(mut w, slot, sent, false)
+}
+
+/// Gives a fetched object to the client that asked for it, if it is still waiting for it.
+priv fn worker_deliver(mut w: Worker, to: Waiter, o: Shared<Object>, from: Source) needs { std.sys.Net, std.sys.Poll } {
+    let slot = to.slot.to_u64()
+    if w.clients[slot].turn != to.gen { return }
+    let phase = w.clients[slot].phase
+    let .Waiting { head, .. } = phase else { return }
+    let keep = worker_keeps(w, head)
+    let sent = worker_answer(mut w, slot, o, from, .Some(head), keep)
+    worker_settle(mut w, slot, sent, keep)
+    w.again.push(slot)
+}
+
+// ---- origin
+
+/// Sends the client's request upstream. For `Fill` and `Refresh` the key is in `w.key`.
+priv fn worker_fetch(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll } {
+    let me = worker_waiter(w, slot)
+    if w.ups.len() - w.free_ups.len() - w.idle.len() >= WORKER_MAX_FETCHES || w.buffered > w.max_buffered {
+        worker_overloaded(st, hub, mut w, slot, head, end, kind)
+        return
+    }
+    let max_body = w.s.max_body
+    let u = worker_take_origin(mut w, head)
+    worker_prepare(mut w.ups[u], w.clients[slot], w.key.view_of(), head, end, kind, max_body)
+    match kind {
+        .Fill => worker_bump(hub.counts[w.id].value.misses),
+        .Pass => worker_bump(hub.counts[w.id].value.passes),
+        .Refresh => (),
+    }
+    if kind is .Refresh {
+        w.ups[u].client = .None
+    } else {
+        let uploaded = w.clients[slot].body.len()
+        w.ups[u].client = .Some(me)
+        w.clients[slot].phase = .Waiting { head, end }
+        worker_drop_body(mut w, slot)
+        worker_charge(mut w.uploading, mut w.ups[u].uploaded, uploaded)
+    }
+    if w.ups[u].reused {
+        let until = w.now_ms + w.s.origin_ms
+        w.timers.set(worker_origin_timer(u), .Some(until))
+        w.ups[u].phase = .Writing
+        worker_send_request(st, hub, mut w, u)
+    } else {
+        worker_dial(st, hub, mut w, u)
+    }
+}
+
+/// Too many fetches or bytes in flight: ends a lead with `give_up` before it takes an origin slot.
+priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll } {
+    worker_bump(hub.counts[w.id].value.errors)
+    if !(kind is .Pass) {
+        let waiting = st.give_up(w.key.view_of(), w.now_ms)
+        worker_post(hub, mut w, waiting, 503)
+    }
+    // The client of a refresh has its stale answer.
+    if kind is .Refresh { return }
+    let me = worker_waiter(w, slot)
+    w.clients[slot].phase = .Waiting { head, end }
+    worker_drop_body(mut w, slot)
+    let o = Shared.new(error_object(503, w.now_ms))
+    worker_deliver(mut w, me, o, worker_source(kind))
+    o.release()
+}
+
+/// An idle connection, else an empty slot. A request that must not be sent twice never gets a used
+/// connection, which can die under it with no way to tell whether the origin acted.
+priv fn worker_take_origin(mut w: Worker, head: http.RequestHead) -> u64 needs { std.sys.Net } {
+    let once = head.method is .Post | .Put | .Patch | .Delete | .Query
+    if !once {
+        while w.idle.try_pop() is .Some(u) {
+            // Quiet is the only good answer: bytes nobody asked for would pass for the next reply. Those
+            // still on their way at this moment cannot be told from it, here or in any HTTP/1.1 proxy.
+            let fd = w.ups[u].fd
+            let got = worker_recv(fd, mut w.ups[u].rx, 1)
+            if got is .Nothing {
+                w.ups[u].reused = true
+                return u
+            }
+            worker_free_origin(mut w, u)
+        }
+    }
+    let u: u64 = w.free_ups.pop() ?? w.ups.len()
+    if u == w.ups.len() {
+        w.ups.push(Upstream {
+            fd: -1,
+            gen: 0,
+            phase: .Free,
+            watch: .Off,
+            reused: false,
+            kind: .Pass,
+            client: .None,
+            key: std.bytes.Bytes.new(),
+            request: std.bytes.Bytes.new(),
+            head,
+            tx: std.bytes.Bytes.new(),
+            sent: 0,
+            rx: std.bytes.Bytes.new(),
+            reading: Reading.new(false, 0),
+            charged: 0,
+            uploaded: 0,
+        })
+    }
+    w.ups[u].reused = false
+    u
+}
+
+priv fn worker_prepare(mut up: Upstream, c: Client, key: [u8], head: http.RequestHead, end: u64, kind: Errand, max_body: u64) {
+    let rx = c.rx.view_of()[c.at..c.at + end]
+    let cacheable = !(kind is .Pass)
+    up.kind = kind
+    up.request.clear()
+    up.request.push_bytes(rx)
+    // The cache is always filled by a GET, whatever the client asked.
+    up.head = if cacheable { http.RequestHead { method: .Get, ..head } } else { head }
+    up.key.clear()
+    if cacheable { up.key.push_bytes(key) }
+    up.tx.clear()
+    write_request(mut up.tx, rx, head, c.body.view_of(), cacheable, accepted_encoding(rx, head))
+    worker_rewind(mut up, max_body)
+}
+
+/// Ready to send the prepared request from its first byte.
+priv fn worker_rewind(mut up: Upstream, max_body: u64) {
+    up.sent = 0
+    up.rx.clear()
+    up.reading = Reading.new(up.head.method is .Head, max_body)
+}
+
+priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect_start(w.s.origin)?)
+    } catch { err => Result.Err(err) }
+    // Connected or not, the socket turns writable and `connect_finish` tells.
+    let fd: i32 = match move started {
+        Result.Ok(std.os.TcpConnectStart.Connected { fd }) => std.os.into_raw(move fd),
+        Result.Ok(std.os.TcpConnectStart.InProgress { fd }) => std.os.into_raw(move fd),
+        Result.Err(_) => -1,
+    }
+    if fd < 0 {
+        worker_fail(st, hub, mut w, u, 502)
+        return
+    }
+    let until = w.now_ms + w.s.connect_ms
+    w.ups[u].fd = fd
+    w.ups[u].phase = .Connecting
+    w.timers.set(worker_origin_timer(u), .Some(until))
+    worker_watch_origin(st, hub, mut w, u, .Write)
+}
+
+priv fn worker_origin_event(st: Store, hub: Hub, mut w: Worker, u: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    match w.ups[u].phase {
+        .Free => (),
+        // Closed by the origin, or it speaks out of turn.
+        .Idle => worker_drop_idle(mut w, u),
+        .Connecting => worker_connected(st, hub, mut w, u),
+        .Writing | .Reading => {
+            // Reading first: an origin may answer, and close, before it has the whole request.
+            if ev.readable { worker_read_reply(st, hub, mut w, u) }
+            if ev.writable && w.ups[u].phase is .Writing { worker_send_request(st, hub, mut w, u) }
+        },
+    }
+}
+
+priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(w.ups[u].fd)
+    let ok = try {
+        std.sys.Net.connect_finish(f)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    if !ok {
+        worker_fail(st, hub, mut w, u, 502)
+        return
+    }
+    let until = w.now_ms + w.s.origin_ms
+    w.timers.set(worker_origin_timer(u), .Some(until))
+    w.ups[u].phase = .Writing
+    worker_send_request(st, hub, mut w, u)
+}
+
+priv fn worker_send_request(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let sent = w.ups[u].sent
+    let taken = worker_send(w.ups[u].fd, w.ups[u].tx.view_of()[sent..], b"")
+    let .Some(n) = taken else {
+        worker_broken(st, hub, mut w, u)
+        return
+    }
+    w.ups[u].sent = sent + n
+    if sent + n < w.ups[u].tx.len() {
+        worker_watch_origin(st, hub, mut w, u, .Both)
+        return
+    }
+    w.ups[u].phase = .Reading
+    // Only a used connection can ask for the request again.
+    if !w.ups[u].reused {
+        worker_trim(mut w.ups[u].tx)
+        worker_discharge(mut w.uploading, mut w.ups[u].uploaded)
+    }
+    // For the whole reply: reads do not extend it.
+    let until = w.now_ms + w.s.origin_ms
+    w.timers.set(worker_origin_timer(u), .Some(until))
+    worker_watch_origin(st, hub, mut w, u, .Read)
+}
+
+priv fn worker_read_reply(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.ups[u].fd
+    let got = worker_recv(fd, mut w.ups[u].rx, WORKER_BULK_READ)
+    let step: Progress = match got {
+        .Nothing => return,
+        .Data => worker_feed(mut w.ups[u]),
+        .Closed => w.ups[u].reading.ended(),
+        .Failed => Progress.Bad,
+    }
+    match step {
+        .More => {
+            worker_weigh_reply(mut w, u)
+            if w.buffered > w.max_buffered { worker_fail(st, hub, mut w, u, 503) }
+        },
+        .Done => worker_complete(st, hub, mut w, u),
+        .Bad => if got is .Data { worker_fail(st, hub, mut w, u, 502) } else { worker_broken(st, hub, mut w, u) },
+    }
+}
+
+priv fn worker_feed(mut up: Upstream) -> Progress { up.reading.feed(mut up.rx) }
+
+/// The connection died. A pooled one may just have been idle too long: that is worth one new connection.
+priv fn worker_broken(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let retry = w.ups[u].reused && w.ups[u].reading.untouched() && w.ups[u].head.method is .Get | .Head | .Options
+    if !retry {
+        worker_fail(st, hub, mut w, u, 502)
+        return
+    }
+    let max_body = w.s.max_body
+    worker_hang_up(mut w, u)
+    w.ups[u].reused = false
+    worker_rewind(mut w.ups[u], max_body)
+    worker_dial(st, hub, mut w, u)
+}
+
+/// Whether the request it carries has `Authorization`: some origins then trust the whole connection.
+priv fn worker_signed(up: Upstream) -> bool {
+    let _ = http.header(up.request.view_of(), up.head, "authorization") ?? return false
+    true
+}
+
+/// Whether the status is about the page: the ones `life_of` can store. Only these may mark a key uncacheable.
+priv fn worker_about_page(status: u16) -> bool {
+    match status {
+        200 | 203 | 204 | 300 | 301 | 302 | 307 | 308 | 404 | 410 => true,
+        _ => false,
+    }
+}
+
+/// Ends a fetch with a whole reply: the one `fill`, `skip` or, when the reply says nothing about
+/// the page, `give_up` of a leader.
+priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    let now = w.now_ms
+    let kind = w.ups[u].kind
+    let client = w.ups[u].client
+    let reply = w.ups[u].reading.take()
+    let status = reply.status
+    // A reply that came before the whole request was sent leaves the connection half used. After a
+    // HEAD or a 304, a broken origin may still send the body it announced.
+    let bodiless = status == 304 || w.ups[u].head.method is .Head
+    let clean = reply.reusable && !bodiless && w.ups[u].phase is .Reading && !worker_signed(w.ups[u])
+    let failed = status >= 500 || status == 408 || status == 429
+    // The origin disliked this one request, not the page.
+    let turned_away = !failed && !worker_about_page(status)
+    let news: u16 = if failed { status } else if turned_away { WORKER_TURNED_AWAY } else { 0 }
+    if kind is .Refresh && news != 0 {
+        // Keeps the stale object.
+        let waiting = st.give_up(w.ups[u].key.view_of(), now)
+        worker_post(hub, mut w, waiting, news)
+        worker_recycle(mut w, u, clean)
+        return
+    }
+    let life: Option<Life> = if kind is .Pass { .None } else { life_of(reply, w.s, w.wall_s) }
+    let o = Shared.new(object_of(move reply, life, w.ups[u].request.view_of(), w.ups[u].head, now))
+    if !(kind is .Pass) {
+        let waiting = if news != 0 {
+            st.give_up(w.ups[u].key.view_of(), now)
+        } else if life.is_some() {
+            st.fill(w.ups[u].key.view_of(), o, now)
+        } else {
+            st.skip(w.ups[u].key.view_of(), kind is .Refresh, now)
+        }
+        worker_post(hub, mut w, waiting, news)
+    }
+    if client is .Some(to) { worker_deliver(mut w, to, o, worker_source(kind)) }
+    o.release()
+    worker_recycle(mut w, u, clean)
+}
+
+/// Ends a fetch without a reply: the one `give_up` of a leader.
+priv fn worker_fail(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+    let kind = w.ups[u].kind
+    let client = w.ups[u].client
+    worker_bump(hub.counts[w.id].value.errors)
+    if !(kind is .Pass) {
+        let waiting = st.give_up(w.ups[u].key.view_of(), w.now_ms)
+        worker_post(hub, mut w, waiting, status)
+    }
+    if client is .Some(to) {
+        let o = Shared.new(error_object(status, w.now_ms))
+        worker_deliver(mut w, to, o, worker_source(kind))
+        o.release()
+    }
+    worker_free_origin(mut w, u)
+}
+
+priv fn worker_source(kind: Errand) -> Source { if kind is .Pass { .Pass } else { .Miss } }
+
+/// Tells every waiter its fetch ended, on whichever worker it lives.
+priv fn worker_post(hub: Hub, mut w: Worker, waiting: Vec<Waiter>, status: u16) {
+    for one in waiting {
+        let n = Note { waiter: one, status }
+        let to = one.worker.to_u64()
+        if to == w.id {
+            w.notes.push(n)
+        } else {
+            hub.mail[to].value.with { mut mail => mail.push(n) }
+            worker_wake(hub, to)
+        }
+    }
+}
+
+/// Back to the pool when the connection can carry another request.
+priv fn worker_recycle(mut w: Worker, u: u64, clean: bool) needs { std.sys.Net } {
+    if !clean || w.stopping || w.idle.len() >= WORKER_IDLE_ORIGINS {
+        worker_free_origin(mut w, u)
+        return
+    }
+    let until = w.now_ms + w.s.idle_ms
+    worker_tidy(mut w, u)
+    w.ups[u].phase = .Idle
+    w.timers.set(worker_origin_timer(u), .Some(until))
+    w.idle.push(u)
+}
+
+priv fn worker_drop_idle(mut w: Worker, u: u64) needs { std.sys.Net } {
+    // ponytail: linear scan of at most 128, on a rare event.
+    if w.idle.find_index({ x => x == u }) is .Some(i) { let _ = w.idle.swap_remove(i) ?? 0 }
+    worker_free_origin(mut w, u)
+}
+
+priv fn worker_free_origin(mut w: Worker, u: u64) needs { std.sys.Net } {
+    worker_hang_up(mut w, u)
+    worker_tidy(mut w, u)
+    w.ups[u].phase = .Free
+    w.free_ups.push(u)
+}
+
+priv fn worker_tidy(mut w: Worker, u: u64) {
+    w.ups[u].client = .None
+    worker_trim(mut w.ups[u].tx)
+    worker_trim(mut w.ups[u].rx)
+    // A failed fetch leaves part of a reply in it.
+    w.ups[u].reading = Reading.new(false, 0)
+    worker_discharge(mut w.buffered, mut w.ups[u].charged)
+    worker_discharge(mut w.uploading, mut w.ups[u].uploaded)
+}
+
+priv fn worker_hang_up(mut w: Worker, u: u64) needs { std.sys.Net } {
+    if w.ups[u].fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.ups[u].fd)) }
+    w.ups[u].fd = -1
+    w.ups[u].gen = w.ups[u].gen.wrapping_add(1)
+    w.ups[u].watch = .Off
+    w.timers.set(worker_origin_timer(u), .None)
+}
+
+// ---- admin
+
+priv fn worker_admin(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead) needs { std.sys.Net, std.sys.Poll } {
+    let bodied = head.chunked || head.content_length > 0
+    let keep = worker_keeps(w, head) && !bodied
+    // Nobody reads a body here.
+    w.clients[slot].linger = bodied
+    let o = Shared.new(worker_admin_reply(st, hub, w, slot, head))
+    let sent = worker_answer(mut w, slot, o, .Pass, .Some(head), keep)
+    o.release()
+    worker_settle(mut w, slot, sent, keep)
+}
+
+priv fn worker_admin_reply(st: Store, hub: Hub, w: Worker, slot: u64, head: http.RequestHead) -> Object {
+    let rx = w.clients[slot].rx.view_of()[w.clients[slot].at..]
+    let path = http.path(rx, head)
+    let out = std.bytes.Bytes.new()
+    if head.method is .Get && path == "/stats" {
+        worker_stats(mut out, st, hub)
+    } else if head.method is .Post && path == "/purge-all" {
+        st.purge_all()
+        out.push_str("{\"purged\":true}")
+    } else if head.method is .Post && path == "/purge" {
+        let host = http.header(rx, head, "x-host") ?? return error_object(400, w.now_ms)
+        let target = http.header(rx, head, "x-target") ?? return error_object(400, w.now_ms)
+        // The same bytes as `write_key`.
+        let key = std.bytes.Bytes.new()
+        let from = host.off.to_u64()
+        for i in from..from + host.len.to_u64() { key.push_byte(std.text.ascii_lower(rx[i])) }
+        key.push_byte(0)
+        key.push_bytes(rx[target.off.to_u64()..target.off.to_u64() + target.len.to_u64()])
+        out.push_str(if st.purge(key.view_of()) { "{\"purged\":true}" } else { "{\"purged\":false}" })
+    } else {
+        return error_object(404, w.now_ms)
+    }
+    out.push_byte('\n')
+    let lines = std.bytes.Bytes.new()
+    lines.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
+    lines.push_u64(out.len())
+    lines.push_str("\r\n")
+    Object {
+        status: 200,
+        head: lines,
+        body: out,
+        etag: "",
+        last_modified: "",
+        vary: [],
+        born_ms: w.now_ms,
+        fresh_until_ms: w.now_ms,
+        stale_until_ms: w.now_ms,
+    }
+}
+
+priv fn worker_stats(mut out: std.bytes.Bytes, st: Store, hub: Hub) {
+    let hits: u64 = 0
+    let stale: u64 = 0
+    let misses: u64 = 0
+    let passes: u64 = 0
+    let errors: u64 = 0
+    for i in 0..hub.counts.len() {
+        hits += worker_count(hub.counts[i].value.hits)
+        stale += worker_count(hub.counts[i].value.stale)
+        misses += worker_count(hub.counts[i].value.misses)
+        passes += worker_count(hub.counts[i].value.passes)
+        errors += worker_count(hub.counts[i].value.errors)
+    }
+    let sum = st.totals()
+    out.push_str("{\"hits\":")
+    out.push_u64(hits)
+    out.push_str(",\"stale\":")
+    out.push_u64(stale)
+    out.push_str(",\"misses\":")
+    out.push_u64(misses)
+    out.push_str(",\"passes\":")
+    out.push_u64(passes)
+    out.push_str(",\"errors\":")
+    out.push_u64(errors)
+    out.push_str(",\"objects\":")
+    out.push_u64(sum.objects)
+    out.push_str(",\"bytes\":")
+    out.push_u64(sum.bytes)
+    out.push_str(",\"evicted\":")
+    out.push_u64(sum.evicted)
+    out.push_str("}")
+}

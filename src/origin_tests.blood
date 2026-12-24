@@ -1,0 +1,215 @@
+namespace clot
+
+/// Feeds `wire` as `first` bytes then `step` at a time, closes if it still wants more, and describes the
+/// reply: `[eof ]status reusable`, the fields and the body; or `bad`.
+priv fn origin_outcome(wire: str, first: u64, step: u64, head_request: bool, max_body: u64) -> str {
+    let bytes: [u8] = wire
+    let r = Reading.new(head_request, max_body)
+    let rx = std.bytes.Bytes.new()
+    let p: Progress = .More
+    let at: u64 = 0
+    let next = std.num.min(first, bytes.len())
+    while at < bytes.len() {
+        rx.push_bytes(bytes[at..next])
+        p = r.feed(mut rx)
+        at = next
+        next = std.num.min(at + step, bytes.len())
+    }
+    let how = ""
+    if p == .More {
+        how = "eof "
+        p = r.ended()
+    }
+    if p != .Done { return "bad" }
+    let reply = r.take()
+    let fields = reply.fields.to_str() ?? "not text"
+    let body = reply.body.to_str() ?? "not text"
+    "$how${reply.status} ${reply.reusable}\n$fields\n$body"
+}
+
+/// The outcome of `wire`, checked to be the same fed whole, byte by byte and split at every offset.
+priv fn origin_every(wire: str, head_request: bool, max_body: u64) -> str {
+    let whole = origin_outcome(wire, wire.len(), wire.len(), head_request, max_body)
+    assert origin_outcome(wire, 1, 1, head_request, max_body) == whole
+    for first in 1..wire.len() {
+        assert origin_outcome(wire, first, wire.len(), head_request, max_body) == whole
+    }
+    whole
+}
+
+priv fn origin_first_feed(wire: str) -> Progress {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(wire)
+    r.feed(mut rx)
+}
+
+test "origin reply: content-length, however it is split" {
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Type: a\r\nContent-Length: 5\r\n\r\nhello", false, 100)
+        == "200 true\nContent-Type: a\r\nContent-Length: 5\r\n\nhello"
+}
+
+test "origin reply: chunked with extensions and trailers" {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;a=1\r\nhel\r\n2 ; b=\"x;y\"\r\nlo\r\n0;last\r\nX-Sum: 9\r\n\r\n"
+    assert origin_every(wire, false, 100) == "200 true\nTransfer-Encoding: chunked\r\n\nhello"
+}
+
+test "origin reply: a body delimited by the close is not reusable" {
+    assert origin_every("HTTP/1.1 200 OK\r\nX: y\r\n\r\nhello", false, 100) == "eof 200 false\nX: y\r\n\nhello"
+}
+
+test "origin reply: interim responses are skipped" {
+    let wire = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    assert origin_every(wire, false, 100) == "200 true\nContent-Length: 2\r\n\nhi"
+}
+
+test "origin reply: conflicting framing is refused" {
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab", false, 100)
+        == "200 true\nContent-Length: 2\r\nContent-Length: 2\r\n\nab"
+}
+
+test "origin reply: HEAD, 204 and 304 have no body" {
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", true, 5) == "200 true\nContent-Length: 100\r\n\n"
+    assert origin_every("HTTP/1.1 204 No Content\r\n\r\n", false, 100) == "204 true\n\n"
+    assert origin_every("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", false, 100) == "204 true\nContent-Length: 0\r\n\n"
+    assert origin_every("HTTP/1.1 304 Not Modified\r\nContent-Length: 10\r\n\r\n", false, 5) == "304 true\nContent-Length: 10\r\n\n"
+}
+
+test "origin reply: a 204 that announces a body gives up its connection" {
+    assert origin_every("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", false, 100)
+        == "204 false\nTransfer-Encoding: chunked\r\n\n"
+    assert origin_every("HTTP/1.1 204 No Content\r\nContent-Length: 4\r\n\r\n", false, 2) == "204 false\nContent-Length: 4\r\n\n"
+}
+
+test "origin reply: bytes past ASCII in a header are passed on as sent" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Disposition: filename=\"caff")
+    rx.push_byte(0xE8)
+    rx.push_str(".pdf\"\r\nContent-Length: 1\r\n\r\nx")
+    assert r.feed(mut rx) == .Done
+    let reply = r.take()
+    let want = std.bytes.Bytes.new()
+    want.push_str("Content-Disposition: filename=\"caff")
+    want.push_byte(0xE8)
+    want.push_str(".pdf\"\r\nContent-Length: 1\r\n")
+    assert std.bytes.eq(reply.fields.view_of(), want.view_of())
+    assert reply.reusable
+}
+
+test "origin reply: the body limit holds in every framing" {
+    let sized = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"
+    let closed = "HTTP/1.1 200 OK\r\n\r\nhello"
+    assert origin_every(sized, false, 4) == "bad"
+    assert origin_every(chunked, false, 4) == "bad"
+    assert origin_every(closed, false, 4) == "bad"
+    assert origin_every(sized, false, 5) != "bad"
+    assert origin_every(chunked, false, 5) != "bad"
+    assert origin_every(closed, false, 5) != "bad"
+}
+
+test "origin reply: a cut-off reply is not done" {
+    assert origin_every("", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nConte", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n", false, 100) == "bad"
+}
+
+test "origin reply: bytes after the end spoil the connection" {
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP", false, 100) == "200 false\nContent-Length: 2\r\n\nhi"
+    assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nX", false, 100)
+        == "200 false\nTransfer-Encoding: chunked\r\n\n"
+    assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", true, 100) == "200 false\nContent-Length: 2\r\n\n"
+}
+
+test "origin reply: malformed heads are refused" {
+    assert origin_every("HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nX: a\0b\r\nContent-Length: 0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nX: a\rb\r\nContent-Length: 0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nX: a\nContent-Length: 0\r\n\r\n", false, 100) == "bad"
+    assert origin_every("HTTP/1.1 200 OK\r\nX Y: 1\r\nContent-Length: 0\r\n\r\n", false, 100) == "bad"
+    // Refused at once, not when the origin gives up and closes.
+    assert origin_first_feed("HTTP/1.1 200 OK\nContent-Length: 0\n\n") == .Bad
+}
+
+test "origin reply: a head past 64 KiB is refused" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nX: ")
+    rx.resize(70_000, 'a')
+    assert r.feed(mut rx) == .Bad
+}
+
+test "origin reply: HTTP/1.0 and Connection: close are not reusable" {
+    assert origin_every("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n", false, 100)
+        == "200 false\nConnection: keep-alive\r\nContent-Length: 0\r\n\n"
+    assert origin_every("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nconnection: x, Close\r\nContent-Length: 0\r\n\r\n", false, 100)
+        == "200 false\nConnection: keep-alive\r\nconnection: x, Close\r\nContent-Length: 0\r\n\n"
+}
+
+test "origin reply: untouched until the first byte" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    assert r.feed(mut rx) == .More
+    assert r.untouched()
+    rx.push_str("H")
+    assert r.feed(mut rx) == .More
+    assert !r.untouched()
+}
+
+priv fn origin_sent(request: str, body: [u8], cacheable: bool, accepted: str) -> str {
+    let rx: [u8] = request
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan) {
+        .Whole { head, end: _ } => {
+            let tx = std.bytes.Bytes.new()
+            write_request(mut tx, rx, head, body, cacheable, accepted)
+            tx.to_str() ?? "not text"
+        },
+        _ => "refused",
+    }
+}
+
+test "origin request: hop-by-hop headers never go upstream, personal ones only when not cacheable" {
+    let hop = "Connection: keep-alive, x-secret\r\nhost: example.com\r\nKeep-Alive: 5\r\nX-Secret: 1\r\nProxy-Authorization: p\r\nTE: trailers\r\nExpect: 100-continue\r\nUpgrade: h2c"
+    let kept = "Cookie: a=1\r\nAuthorization: Basic x\r\nRange: bytes=0-1\r\nIf-None-Match: \"e\"\r\nIf-Modified-Since: x\r\nIf-Match: *\r\nIf-Unmodified-Since: x\r\nIf-Range: x\r\nAccept-Encoding: br\r\nAccept: */*"
+    let request = "HEAD /a/b?x=1 HTTP/1.1\r\n$hop\r\n$kept\r\n\r\n"
+    assert origin_sent(request, b"", true, "gzip")
+        == "GET /a/b?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nAccept-Encoding: gzip\r\n\r\n"
+    assert origin_sent(request, b"", true, "")
+        == "GET /a/b?x=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n"
+    assert origin_sent(request, b"", false, "gzip") == "HEAD /a/b?x=1 HTTP/1.1\r\nHost: example.com\r\n$kept\r\n\r\n"
+}
+
+test "origin request: a cacheable fetch carries no unkeyed header that could steer the stored reply" {
+    let steering = "Forwarded: for=1\r\nProxy: http://e\r\nX-Host: e\r\nX-Real-IP: 127.0.0.1\r\nX-Method-Override: HEAD\r\nX-Original-URL: /o\r\nX-Rewrite-URL: /o\r\nX-HTTP-Method-Override: HEAD\r\nX-HTTP-Method: PUT\r\nX-Forwarded-Host: e\r\nx-forwarded-for: 127.0.0.1\r\nX_Forwarded_Host: e"
+    let request = "GET / HTTP/1.1\r\nHost: h\r\n$steering\r\nX-Forwarded-Proto: https\r\n\r\n"
+    assert origin_sent(request, b"", true, "") == "GET / HTTP/1.1\r\nHost: h\r\nX-Forwarded-Proto: https\r\n\r\n"
+    assert origin_sent(request, b"", false, "") == request
+}
+
+test "origin request: a cacheable fetch spells Host as the key does" {
+    let request = "GET /P HTTP/1.1\r\nHost: NEWS.Example:8080\r\n\r\n"
+    assert origin_sent(request, b"", true, "") == "GET /P HTTP/1.1\r\nHost: news.example:8080\r\n\r\n"
+    assert origin_sent(request, b"", false, "") == request
+}
+
+test "origin request: a body goes with one Content-Length" {
+    assert origin_sent("POST /u HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n", b"hello", false, "")
+        == "POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+    assert origin_sent("PUT /u HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n", b"hello", false, "")
+        == "PUT /u HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello"
+    assert origin_sent("POST /u HTTP/1.1\r\nHost: h\r\n\r\n", b"", false, "")
+        == "POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n"
+}
+
+test "origin request: an absolute target becomes a path and its Host" {
+    assert origin_sent("GET http://example.com?q HTTP/1.1\r\nHost: example.com\r\n\r\n", b"", true, "")
+        == "GET /?q HTTP/1.1\r\nHost: example.com\r\n\r\n"
+}

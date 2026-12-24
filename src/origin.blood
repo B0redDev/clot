@@ -1,0 +1,286 @@
+/// The origin side: the request Clot sends upstream and the reply it reads back.
+namespace clot
+
+priv const ORIGIN_HEAD_MAX: u64 = 65_536
+priv const ORIGIN_HOP: [str; 8] = ["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "expect", "host"]
+priv const ORIGIN_PERSONAL: [str; 9] = [
+    "cookie", "authorization", "range", "if-match", "if-none-match", "if-modified-since",
+    "if-unmodified-since", "if-range", "accept-encoding",
+]
+priv const ORIGIN_OVERRIDES: [str; 5] = ["forwarded", "proxy", "x-host", "x-real-ip", "x-method-override"]
+priv const ORIGIN_OVERRIDE_PREFIXES: [str; 3] = ["x-original-", "x-rewrite-", "x-http-method"]
+
+/// The request to send upstream. `cacheable`: always GET, no `Range`, no conditionals, no `Cookie`/`Authorization`,
+/// `Accept-Encoding` set to `accepted` (left out when empty). Otherwise the request as it came.
+pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, body: [u8], cacheable: bool, accepted: str) {
+    tx.push_str(if cacheable { "GET" } else { http.method_name(head.method) })
+    tx.push_byte(' ')
+    tx.push_bytes(http.path_bytes(rx, head))
+    let target = head.target.off.to_u64()
+    tx.push_bytes(rx[target + head.path_len.to_u64()..target + head.target.len.to_u64()])
+    // `http.header` answers Host from an absolute-form target; without either, an empty Host is the valid form.
+    let host = http.header(rx, head, "host") ?? std.bytes.Span { off: 0, len: 0 }
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    let authority: [u8] = rx[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()]
+    // Lowercased like the cache key: one client's spelling must not shape what every spelling reads.
+    if cacheable {
+        for b in authority { tx.push_byte(std.text.ascii_lower(b)) }
+    } else {
+        tx.push_bytes(authority)
+    }
+    tx.push_str("\r\n")
+
+    let start = head.headers.off.to_u64()
+    let lines: [u8] = rx[start..start + head.headers.len.to_u64()]
+    let framed = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let name: [u8] = lines[at..http.token_end(lines, at, end)]
+        if origin_same(name, "content-length") {
+            framed = true
+        } else if !origin_dropped(name, cacheable) && !origin_connection_lists(lines, name) {
+            tx.push_bytes(lines[at..end + 2])
+        }
+        at = end + 2
+    }
+
+    if cacheable {
+        if !accepted.is_empty() {
+            tx.push_str("Accept-Encoding: ")
+            tx.push_str(accepted)
+            tx.push_str("\r\n")
+        }
+        tx.push_str("\r\n")
+        return
+    }
+    if framed || head.chunked || body.len() > 0 || head.method is .Post | .Put | .Patch {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(body.len())
+        tx.push_str("\r\n")
+    }
+    tx.push_str("\r\n")
+    tx.push_bytes(body)
+}
+
+priv fn origin_dropped(name: [u8], cacheable: bool) -> bool {
+    if origin_starts(name, "proxy-") { return true }
+    for hop in ORIGIN_HOP { if origin_same(name, hop) { return true } }
+    if !cacheable { return false }
+    for personal in ORIGIN_PERSONAL { if origin_same(name, personal) { return true } }
+    origin_unkeyed(name)
+}
+
+/// Headers the cache key ignores but an origin may build its answer from. CGI reads `_` as `-`.
+priv fn origin_unkeyed(name: [u8]) -> bool {
+    for exact in ORIGIN_OVERRIDES { if origin_same(name, exact) { return true } }
+    for prefix in ORIGIN_OVERRIDE_PREFIXES { if origin_starts(name, prefix) { return true } }
+    if origin_starts(name, "x-forwarded-") { return !origin_same(name, "x-forwarded-proto") }
+    std.bytes.find_byte(name, 0, name.len(), '_') < name.len()
+}
+
+priv fn origin_starts(name: [u8], prefix: str) -> bool {
+    name.len() >= prefix.len() && origin_same(name[0..prefix.len()], prefix)
+}
+
+priv fn origin_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Whether any `Connection` line among the CRLF-ended header `lines` lists `token`.
+priv fn origin_connection_lists(lines: [u8], token: [u8]) -> bool {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = http.token_end(lines, at, end)
+        if origin_same(lines[at..colon], "connection") {
+            let from = colon + 1
+            while from < end {
+                let comma = std.bytes.find_byte(lines, from, end, ',')
+                if origin_same(std.bytes.trim_ascii(lines[from..comma]), token) { return true }
+                from = comma + 1
+            }
+        }
+        at = end + 2
+    }
+    false
+}
+
+@derive(Copy)
+priv enum OriginPhase {
+    Head
+    /// Body bytes still missing under `Content-Length`.
+    Sized(u64)
+    Chunked
+    UntilClose
+    Done
+    Bad
+}
+
+pub struct Reading {
+    priv head_request: bool
+    priv max_body: u64
+    priv phase: OriginPhase
+    /// Where the search for the end of the head resumes.
+    priv scan: u64
+    priv seen: bool
+    priv status: u16
+    priv fields: std.bytes.Bytes
+    priv body: std.bytes.Bytes
+    priv decoder: http.ChunkedDecoder
+    priv reusable: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress { More, Done, Bad }
+
+pub fn Reading.new(head_request: bool, max_body: u64) -> Reading {
+    Reading {
+        head_request,
+        max_body,
+        phase: .Head,
+        scan: 0,
+        seen: false,
+        status: 0,
+        fields: std.bytes.Bytes.new(),
+        body: std.bytes.Bytes.new(),
+        decoder: http.ChunkedDecoder.new(),
+        reusable: false,
+    }
+}
+
+/// Consumes what it can of `rx` (the caller's buffer).
+pub fn Reading.feed(mut r: Reading, mut rx: std.bytes.Bytes) -> Progress {
+    if !rx.is_empty() { r.seen = true }
+    if r.phase is .Head { origin_head(mut r, mut rx) }
+    let phase = r.phase
+    match phase {
+        .Sized(left) => {
+            let n = std.num.min(left, rx.len())
+            r.body.push_bytes(rx.view_of()[0..n])
+            rx.consume(n)
+            r.phase = if n == left { .Done } else { .Sized(left - n) }
+        },
+        .Chunked => {
+            let used: u64 = try { r.decoder.feed_bounded(rx.view_of(), mut r.body, r.max_body)? } catch {
+                http.BadReply { .. } => { r.phase = .Bad; 0 },
+                http.BodyTooLarge { .. } => { r.phase = .Bad; 0 },
+            }
+            rx.consume(used)
+            if r.decoder.is_done() { r.phase = .Done }
+        },
+        .UntilClose => {
+            if rx.len() > r.max_body - r.body.len() {
+                r.phase = .Bad
+            } else {
+                r.body.push_bytes(rx.view_of())
+                rx.clear()
+            }
+        },
+        .Head | .Done | .Bad => (),
+    }
+    if r.phase is .Bad { return .Bad }
+    if r.phase is .Done {
+        if !rx.is_empty() { r.reusable = false }
+        return .Done
+    }
+    .More
+}
+
+/// The origin closed the connection: `Done` only when the body is delimited by the close.
+pub fn Reading.ended(mut r: Reading) -> Progress {
+    if r.phase is .UntilClose { r.phase = .Done }
+    if r.phase is .Done { .Done } else { .Bad }
+}
+
+pub fn Reading.take(mut r: Reading) -> Reply {
+    Reply {
+        status: r.status,
+        fields: std.mem.replace(mut r.fields, std.bytes.Bytes.new()),
+        body: std.mem.replace(mut r.body, std.bytes.Bytes.new()),
+        reusable: r.reusable,
+    }
+}
+
+/// No byte of a response was seen: a request on a reused connection may be retried.
+pub fn Reading.untouched(r: Reading) -> bool { !r.seen }
+
+/// Reads the final response head once it is whole, skipping 1xx ones, and picks the framing.
+priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
+    loop {
+        let from = r.scan
+        let end = http.scan_head(rx.view_of()[0..std.num.min(rx.len(), ORIGIN_HEAD_MAX)], mut r.scan) ?? 0
+        if end == 0 {
+            if rx.len() >= ORIGIN_HEAD_MAX || origin_bare_lf(rx.view_of(), from) { r.phase = .Bad }
+            return
+        }
+        // The library refuses framing headers on a 204, which origins send anyway: parse it as a 200.
+        let no_content = end >= 12 && rx.byte(9) == '2' && rx.byte(10) == '0' && rx.byte(11) == '4'
+        if no_content { rx.set(11, '0') }
+        let head: http.ReplyHeadSpan = try { origin_parse(rx.view_of()[0..end], r.head_request)? } catch {
+            http.BadReply { .. } => { r.phase = .Bad; return },
+        }
+        if head.status == 101 {
+            r.phase = .Bad
+            return
+        }
+        if head.status < 200 {
+            rx.consume(end)
+            r.scan = 0
+            continue
+        }
+        r.status = if no_content { 204 } else { head.status }
+        r.fields.push_bytes(rx.view_of()[head.head_start..head.head_end])
+        // A 204 announcing a body may still send it, into whatever request reuses the connection.
+        let announced = match head.framing {
+            .Chunked => true,
+            .Sized { len } => len > 0,
+            .Empty => false,
+            .UntilClose => false,
+        }
+        r.reusable = head.minor == 1
+            && (if no_content { !announced } else { !(head.framing is .UntilClose) })
+            && !origin_connection_lists(r.fields.view_of(), "close")
+        r.phase = if no_content {
+            .Done
+        } else {
+            match head.framing {
+                .Empty => .Done,
+                .Chunked => .Chunked,
+                .UntilClose => .UntilClose,
+                .Sized { len } => if len > r.max_body {
+                    .Bad
+                } else {
+                    r.body.reserve(len)
+                    .Sized(len)
+                },
+            }
+        }
+        rx.consume(end)
+        return
+    }
+}
+
+/// The library wants UTF-8, but field values may hold any byte from 0x80 up: parse such a head with
+/// those bytes masked. Offsets do not move, and `?` stays invalid wherever framing is decided.
+priv fn origin_parse(head: [u8], head_only: bool) -> http.ReplyHeadSpan fails { http.BadReply } {
+    if std.bytes.is_ascii(head) { return http.parse_reply_head_span(head, head_only)? }
+    let masked = std.bytes.Bytes.with_capacity(head.len())
+    for b in head { masked.push_byte(if b < 128 { b } else { '?' }) }
+    http.parse_reply_head_span(masked.view_of(), head_only)?
+}
+
+/// An origin ending lines with a bare LF never completes a head: refuse it without waiting for the close.
+priv fn origin_bare_lf(rx: [u8], from: u64) -> bool {
+    let at = from
+    while at < rx.len() {
+        let lf = std.bytes.find_byte(rx, at, rx.len(), '\n')
+        if lf < rx.len() && (lf == 0 || rx[lf - 1] != '\r') { return true }
+        at = lf + 1
+    }
+    false
+}

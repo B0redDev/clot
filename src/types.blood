@@ -1,0 +1,87 @@
+/// Clot: a caching HTTP/1.1 reverse proxy. This file holds the types its parts share.
+namespace clot
+
+/// How Clot runs. Times are milliseconds, sizes are bytes.
+pub struct Settings {
+    pub listen: std.sys.SocketAddr
+    pub admin: std.sys.SocketAddr
+    pub origin: std.sys.SocketAddr
+    pub workers: u64
+    pub max_bytes: u64 = 1_073_741_824
+    pub max_object: u64 = 8_388_608
+    pub max_body: u64 = 67_108_864
+    pub default_ttl_ms: u64 = 120_000
+    pub grace_ms: u64 = 10_000
+    pub skip_ms: u64 = 120_000
+    pub connect_ms: u64 = 3_500
+    pub origin_ms: u64 = 60_000
+    pub idle_ms: u64 = 60_000
+    /// A cookie whose name starts with one of these never reaches the cache decision.
+    pub ignored_cookies: Vec<str>
+}
+
+/// One request header a response varies on, with the value it was made for.
+pub struct VaryOn {
+    pub name: str
+    pub value: str
+}
+
+/// A complete response, cached or about to be sent. Times are on the monotonic clock.
+pub struct Object {
+    pub status: u16
+    /// The status line and the end-to-end headers, each ended by CRLF, without `Age`,
+    /// `Connection`, `X-Cache` or the blank line.
+    pub head: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    pub etag: str
+    pub last_modified: str
+    pub vary: Vec<VaryOn>
+    pub born_ms: u64
+    pub fresh_until_ms: u64
+    pub stale_until_ms: u64
+}
+
+/// How long a response may be served: `age_ms` is how old it was on arrival.
+@derive(Copy, Eq, Show)
+pub struct Life {
+    pub ttl_ms: u64
+    pub grace_ms: u64
+    pub age_ms: u64
+}
+
+/// A response read whole from the origin. `fields` are its raw header lines, each ended by CRLF.
+pub struct Reply {
+    pub status: u16
+    pub fields: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    /// The connection it came on can carry another request.
+    pub reusable: bool
+}
+
+/// What to do with a request.
+@derive(Copy, Eq, Show)
+pub enum Route {
+    /// Answer from the cache, filling it on a miss.
+    Cached
+    /// Always ask the origin.
+    Direct
+    /// Answer with this status at once.
+    Refused(u16)
+}
+
+/// A client connection waiting for someone else's fetch. `gen` tells a reused slot apart.
+@derive(Copy, Eq, Show)
+pub struct Waiter {
+    pub worker: u32
+    pub slot: u32
+    pub gen: u32
+}
+
+/// What the `X-Cache` header says.
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Hit
+    Stale
+    Miss
+    Pass
+}
