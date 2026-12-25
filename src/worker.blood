@@ -17,6 +17,11 @@ priv const WORKER_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16_384, 
 /// For a head that `WORKER_LIMITS` allowed and `mark_secure` then made one line longer.
 priv const WORKER_MARKED_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16_410, max_headers: 65 }
 priv const WORKER_READ: u64 = 16_384
+/// Clients read before the first of them is answered: the same work side by side stays in the CPU's caches.
+priv const WORKER_BATCH: u64 = 32
+/// How many times a worker that just had work looks for more before it sleeps, a dozen microseconds in all: waking
+/// up can take longer, above all in a virtual machine.
+priv const WORKER_LOOKS: u64 = 64
 priv const WORKER_BULK_READ: u64 = 65_536
 /// What an origin slot keeps of a buffer between requests, and what a client does.
 priv const WORKER_KEEP_BYTES: u64 = 65_536
@@ -251,6 +256,13 @@ priv enum Errand {
     Pass
 }
 
+/// What a client between two requests was found to say, before its turn to be answered.
+priv struct Heard {
+    /// Lent to that client until its turn ends, so idle ones hold no buffer.
+    inbox: std.bytes.Bytes
+    got: Option<WorkerGot>
+}
+
 @derive(Copy)
 priv enum UpstreamPhase { Free, Connecting, Writing, Reading, Idle }
 
@@ -311,7 +323,9 @@ priv struct Worker {
     again: Vec<u64>
     key: std.bytes.Bytes
     head: std.bytes.Bytes
-    /// Lent to a client that starts a request, so idle ones hold no buffer.
+    /// By place in the batch.
+    heard: Vec<Heard>
+    /// Lent to a gate the same way.
     inbox: std.bytes.Bytes
     /// Where the search for an idle client goes on.
     sweep: u64
@@ -380,6 +394,8 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
     // One mailbox per worker; `s.workers` may be 0.
     let workers = hub.mail.len()
     let max_buffered = std.num.max(s.max_bytes / workers / 4, s.max_body)
+    let heard: Vec<Heard> = []
+    for _ in 0..WORKER_BATCH { heard.push(Heard { inbox: std.bytes.Bytes.with_capacity(WORKER_READ), got: .None }) }
     let w = Worker {
         id,
         s: s.clone(),
@@ -400,6 +416,7 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
         again: [],
         key: std.bytes.Bytes.with_capacity(256),
         head: std.bytes.Bytes.with_capacity(1024),
+        heard,
         inbox: std.bytes.Bytes.with_capacity(WORKER_READ),
         sweep: 0,
         buffered: 0,
@@ -436,6 +453,7 @@ priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
 
 /// `false` when polling failed.
 priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
+    let busy = false
     loop {
         if !w.stopping && hub.stop.load(std.sync.Ordering.SeqCst) != 0 {
             worker_drain(mut w)
@@ -449,14 +467,27 @@ priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.
             .None => .None,
         }
         let ok = try {
-            let _ = std.sys.Poll.wait(mut w.poll, mut w.ready, timeout)?
+            let got: u64 = 0
+            let looks = if busy { WORKER_LOOKS } else { 0 }
+            while got == 0 && looks > 0 {
+                got = std.sys.Poll.wait(mut w.poll, mut w.ready, .Some(0))?
+                looks -= 1
+            }
+            if got == 0 { got = std.sys.Poll.wait(mut w.poll, mut w.ready, timeout)? }
+            busy = got > 0
             true
         } catch { std.sys.IoError { .. } => false }
         if !ok { return false }
         worker_clock(mut w)
-        for i in 0..w.ready.len() {
-            let ev = w.ready[i]
-            worker_event(st, hub, mut w, ev)
+        let from: u64 = 0
+        while from < w.ready.len() {
+            let to = std.num.min(w.ready.len(), from + WORKER_BATCH)
+            for i in from..to { worker_hear(mut w, i - from, w.ready[i].token.raw) }
+            for i in from..to {
+                let ev = w.ready[i]
+                worker_event(st, hub, mut w, i - from, ev)
+            }
+            from = to
         }
         let due_ms = w.now_ms
         while w.timers.pop_due(due_ms) is .Some(t) { worker_due(st, hub, mut w, t) }
@@ -554,7 +585,20 @@ priv fn worker_client_timer(slot: u64) -> u64 { 3 + slot * 3 }
 priv fn worker_origin_timer(u: u64) -> u64 { 4 + u * 3 }
 priv fn worker_gate_timer(g: u64) -> u64 { 5 + g * 3 }
 
-priv fn worker_event(st: Store, hub: Hub, mut w: Worker, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+/// Reads ahead for a client that starts a request. `worker_client_event` does what follows from it, unless an
+/// event before it in the batch closes that client.
+priv fn worker_hear(mut w: Worker, k: u64, raw: u64) needs { std.sys.Net } {
+    w.heard[k].got = .None
+    let slot = raw & 0xffff_ffff
+    if raw >= WORKER_ORIGIN || slot >= w.clients.len() || raw != worker_token(WORKER_CLIENT, slot, w.clients[slot].gen) { return }
+    if !(w.clients[slot].phase is .Reading) || !w.clients[slot].rx.is_empty() { return }
+    // Swapped in, not copied: most requests are over before the loan ends.
+    std.mem.swap(mut w.heard[k].inbox, mut w.clients[slot].rx)
+    w.heard[k].got = .Some(worker_recv(w.clients[slot].fd, mut w.clients[slot].rx, WORKER_READ))
+}
+
+/// `k`: its place in the batch.
+priv fn worker_event(st: Store, hub: Hub, mut w: Worker, k: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
     let raw = ev.token.raw
     if raw == std.sys.WAKE_TOKEN.raw {
         let got: Vec<Note> = hub.mail[w.id].value.with { mut mail => std.mem.replace(mut mail, Vec.new()) }
@@ -583,7 +627,7 @@ priv fn worker_event(st: Store, hub: Hub, mut w: Worker, ev: std.sys.PollEvent) 
             worker_origin_event(st, hub, mut w, slot, ev)
         }
     } else if slot < w.clients.len() && raw == worker_token(WORKER_CLIENT, slot, w.clients[slot].gen) {
-        worker_client_event(st, hub, mut w, slot)
+        worker_client_event(st, hub, mut w, k, slot)
     }
 }
 
@@ -876,12 +920,12 @@ priv fn worker_rest(mut w: Worker, slot: u64) {
     if w.clients[slot].rx.is_empty() { worker_slim(mut w.clients[slot].rx) }
 }
 
-/// Ends the loan of `inbox`: what the client still needs moves to a buffer of its own, at the same offsets.
-priv fn worker_take_back(mut w: Worker, slot: u64) {
-    std.mem.swap(mut w.inbox, mut w.clients[slot].rx)
-    if !w.inbox.is_empty() {
-        w.clients[slot].rx.push_bytes(w.inbox.view_of())
-        w.inbox.clear()
+/// Ends the loan of an inbox: what the client still needs moves to a buffer of its own, at the same offsets.
+priv fn worker_take_back(mut w: Worker, k: u64, slot: u64) {
+    std.mem.swap(mut w.heard[k].inbox, mut w.clients[slot].rx)
+    if !w.heard[k].inbox.is_empty() {
+        w.clients[slot].rx.push_bytes(w.heard[k].inbox.view_of())
+        w.heard[k].inbox.clear()
     }
 }
 
@@ -1113,21 +1157,19 @@ priv fn worker_forget(mut c: Client) {
 
 // ---- clients: requests
 
-priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, k: u64, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     let fd = w.clients[slot].fd
     let phase = w.clients[slot].phase
     match phase {
         .Free => (),
         .Reading => {
-            // Swapped in, not copied: most requests are over before the loan ends.
-            let lent = w.clients[slot].rx.is_empty()
-            if lent { std.mem.swap(mut w.inbox, mut w.clients[slot].rx) }
-            match worker_recv(fd, mut w.clients[slot].rx, WORKER_READ) {
+            let heard = w.heard[k].got
+            match heard ?? worker_recv(fd, mut w.clients[slot].rx, WORKER_READ) {
                 .Data => worker_serve(st, hub, mut w, slot),
                 .Nothing => (),
                 .Closed | .Failed => worker_close_client(mut w, slot),
             }
-            if lent { worker_take_back(mut w, slot) } else { worker_rest(mut w, slot) }
+            if heard.is_some() { worker_take_back(mut w, k, slot) } else { worker_rest(mut w, slot) }
         },
         .Body { head, end } => match worker_recv(fd, mut w.clients[slot].rx, WORKER_BULK_READ) {
             .Data => {
@@ -1177,7 +1219,9 @@ priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.
             return
         }
         let scan = w.clients[slot].scan
-        let step = http.next_head(w.clients[slot].rx.view_of()[at..], mut scan, WORKER_LIMITS)
+        // A front marks its HTTP/2 requests itself.
+        let limits = if worker_stream_id(w.clients[slot]) != 0 { WORKER_MARKED_LIMITS } else { WORKER_LIMITS }
+        let step = http.next_head(w.clients[slot].rx.view_of()[at..], mut scan, limits)
         w.clients[slot].scan = scan
         match step {
             .Whole { head, end } => worker_request(st, hub, mut w, slot, head, end),
@@ -1207,14 +1251,15 @@ priv fn worker_request(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http
     match w.clients[slot].role {
         .Plain => worker_route(st, hub, mut w, slot, head, end),
         .Admin => worker_admin(st, hub, mut w, slot, head),
-        .Stream => match worker_secure(mut w.clients[slot], end) {
-            .Whole { head: marked, end: to } => {
-                // An HTTP/2 stream carries one request.
-                let keep_alive = marked.keep_alive && worker_stream_id(w.clients[slot]) == 0
-                worker_route(st, hub, mut w, slot, http.RequestHead { keep_alive, ..marked }, to)
-            },
-            .Refused { status, .. } => worker_refuse(mut w, slot, status),
-            .More => worker_refuse(mut w, slot, 400),
+        .Stream => if worker_stream_id(w.clients[slot]) != 0 {
+            // It carries one request.
+            worker_route(st, hub, mut w, slot, http.RequestHead { keep_alive: false, ..head }, end)
+        } else {
+            match worker_secure(mut w.clients[slot], end) {
+                .Whole { head: marked, end: to } => worker_route(st, hub, mut w, slot, marked, to),
+                .Refused { status, .. } => worker_refuse(mut w, slot, status),
+                .More => worker_refuse(mut w, slot, 400),
+            }
         },
     }
 }

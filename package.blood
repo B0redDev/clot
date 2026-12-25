@@ -9,6 +9,6 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
-    ffi: Ffi { symbols: ["setsockopt"] }
+    ffi: Ffi { symbols: ["mallopt", "setsockopt"] }
     toolchain: "0.0.23"
 }

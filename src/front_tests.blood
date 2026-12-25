@@ -269,7 +269,7 @@ test "HTTP/2 requests become exactly these HTTP/1.1 bytes" {
     let wire = front_test_hello()
     front_test_head(mut wire, 1, true, [
         ":method=GET", ":scheme=https", ":authority=example.test:8443", ":path=/a?b=c", "cookie=a=1", "accept=*/*",
-        "host=EXAMPLE.test:8443", "te=trailers", "cookie=b=2", "x-odd=\u{e9}",
+        "host=EXAMPLE.test:8443", "te=trailers", "x-forwarded-proto=http", "cookie=b=2", "x-odd=\u{e9}",
     ])
     // A length, then its body in two frames, padded.
     front_test_head(mut wire, 3, false, [":method=POST", ":scheme=https", ":path=/p", "host=example.test", "content-length=5", "expect=100-continue"])
@@ -285,11 +285,11 @@ test "HTTP/2 requests become exactly these HTTP/1.1 bytes" {
     front_test_frame(mut wire, 0, 1, 9, "")
     assert front_test_say(mut p, wire.view_of())
     assert front_test_events(mut p.f) == "open 1
-1> GET /a?b=c HTTP/1.1\r\nHost: example.test:8443\r\naccept: */*\r\nx-odd: \u{e9}\r\nCookie: a=1; b=2\r\n\r\nopen 3
-3> POST /p HTTP/1.1\r\nHost: example.test\r\ncontent-length: 5\r\n\r\nhelloopen 5
-5> PUT /q HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n0123456789abcdefg\r\n0\r\n\r\nopen 7
-7> POST /r HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\nopen 9
-9> POST /s HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+1> GET /a?b=c HTTP/1.1\r\nHost: example.test:8443\r\nX-Forwarded-Proto: https\r\naccept: */*\r\nx-odd: \u{e9}\r\nCookie: a=1; b=2\r\n\r\nopen 3
+3> POST /p HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: https\r\ncontent-length: 5\r\n\r\nhelloopen 5
+5> PUT /q HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: https\r\nTransfer-Encoding: chunked\r\n\r\n11\r\n0123456789abcdefg\r\n0\r\n\r\nopen 7
+7> POST /r HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: https\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nz\r\n0\r\n\r\nopen 9
+9> POST /s HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: https\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     front_test_close(move p)
 }
 
@@ -342,7 +342,7 @@ test "a malformed or smuggling HTTP/2 request is reset and never becomes a reque
     // A tunnel is answered, not passed on.
     assert front_test_try(mut p, id + 12, true, [":method=CONNECT", ":authority=a:443"], "") == "headers ${id + 12} "
     // The connection still serves.
-    assert front_test_try(mut p, id + 14, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/"], "") == "open ${id + 14}\n${id + 14}> GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert front_test_try(mut p, id + 14, true, [":method=GET", ":scheme=https", ":authority=a", ":path=/"], "") == "open ${id + 14}\n${id + 14}> GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\n\r\n"
     front_test_close(move p)
 }
 
@@ -354,7 +354,7 @@ test "a body that does not match its content-length takes the request back" {
     let id: u32 = 1
     for body in ["abcd", "abcdef\r\nGET /smuggled HTTP/1.1"] {
         let got = front_test_try(mut p, id, false, [":method=POST", ":scheme=https", ":authority=a", ":path=/", "content-length=5"], body)
-        assert got == "open $id\n$id> POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 5\r\n\r\ngone $id\nrst $id:1 "
+        assert got == "open $id\n$id> POST / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\ncontent-length: 5\r\n\r\ngone $id\nrst $id:1 "
         assert p.f.send(id, "HTTP/1.1 200 OK\r\n\r\n", "", true) is .None
         id += 2
     }
@@ -726,7 +726,7 @@ test "finish says GOAWAY then close_notify, and either from the peer is taken as
     let _ = q.client[0].seal(hello.view_of(), mut q.up)
     q.client[0].close_notify_in_place(mut q.up)
     assert q.f.feed(mut q.up) && q.f.read_closed()
-    assert front_test_events(mut q.f) == "open 1\n1> GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    assert front_test_events(mut q.f) == "open 1\n1> GET / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\n\r\n"
     assert q.f.send(1, "HTTP/1.1 200 OK\r\n\r\n", "ok", true) == .Some(21)
     q.f.finish()
     assert !q.f.feed(mut q.up)
@@ -810,7 +810,7 @@ test "bodies nobody takes stop at 1 MiB, and go on once taken" {
         assert p.f.feed(mut p.up)
     }
     assert rounds >= 6 && p.up.is_empty()
-    assert total == 100 * (64_000 + "POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 64000\r\n\r\n".len())
+    assert total == 100 * (64_000 + "POST / HTTP/1.1\r\nHost: a\r\nX-Forwarded-Proto: https\r\ncontent-length: 64000\r\n\r\n".len())
     front_test_close(move p)
 }
 

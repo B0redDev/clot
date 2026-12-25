@@ -11,9 +11,28 @@ priv const MAIN_WORKER_FDS: u64 = 4
 priv const MAIN_MAX_FETCHES: u64 = 1_024
 priv const MAIN_MIN_CLIENTS: u64 = 16
 
+/// Free memory each worker's heap keeps instead of giving it back, and how much it takes at a time.
+priv const MAIN_HEAP_KEEP: i32 = 4_194_304
+priv const MAIN_HEAP_STEP: i32 = 1_048_576
+/// Larger blocks have a mapping of their own, made and unmade each time.
+priv const MAIN_HEAP_BLOCK: i32 = 2_097_152
+
 priv struct BadFlag { text: str }
 
+priv shareable extern service MainHeap {
+    fn set(what: i32, value: i32) -> i32 = "mallopt";
+}
+
+/// By default glibc returns the buffer of a TLS answer to the kernel after each one, and faults it in for the next.
+priv fn main_heap() needs { MainHeap } {
+    // glibc: M_TRIM_THRESHOLD, M_TOP_PAD, M_MMAP_THRESHOLD. Setting one stops it from adapting the last by itself.
+    let _ = MainHeap.set(-1, MAIN_HEAP_KEEP)
+    let _ = MainHeap.set(-2, MAIN_HEAP_STEP)
+    let _ = MainHeap.set(-3, MAIN_HEAP_BLOCK)
+}
+
 pub fn main() -> u8 {
+    provide { MainHeap } { main_heap() }
     provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets } {
         let args = std.os.args()
         if args.contains("--help") || args.contains("-h") {

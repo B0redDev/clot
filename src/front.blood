@@ -463,11 +463,12 @@ priv fn front_request(mut f: Front, stream: u32, headers: Vec<http.H2Field>, end
     bytes.push_bytes(headers[path].value.view_of())
     bytes.push_str(" HTTP/1.1\r\n")
     if host is .Some(i) { front_line(mut bytes, "Host", headers[i].value.view_of()) }
+    bytes.push_str(POLICY_SECURE)
     let cookies = false
     for h in headers {
         if h.named("cookie") { cookies = true; continue }
-        // `front_frames` answered `expect`; `te` is about this hop only.
-        if h.name.byte(0) == ':' || h.named("host") || h.named("te") || h.named("expect") { continue }
+        // `front_frames` answered `expect`; `te` is about this hop only; the scheme is not the client's to say.
+        if h.name.byte(0) == ':' || h.named("host") || h.named("te") || h.named("expect") || h.named("x-forwarded-proto") { continue }
         front_line(mut bytes, h.name.view_of(), h.value.view_of())
     }
     if cookies {

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Clot (CLOT_BIN, default ./clot) against Varnish, nginx and Vinyl Cache on this machine, one at a time.
 
+Servers, origin and clients share one network namespace that has nothing but a loopback of its own. The machine's
+would not do: under WSL in mirrored mode, 127.0.0.1 goes through the virtual switch of Windows.
+
 Varnish and nginx run from varnish:latest and nginx:alpine, the rest from images made here:
   printf 'FROM alpine\\nRUN apk add --no-cache wrk\\nENTRYPOINT ["wrk"]\\n' | docker build -t clot-wrk -
   printf 'FROM alpine\\nRUN apk add --no-cache nghttp2\\nENTRYPOINT ["h2load"]\\n' | docker build -t clot-h2load -
@@ -9,19 +12,18 @@ Varnish and nginx run from varnish:latest and nginx:alpine, the rest from images
 """
 
 import argparse
-import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import signal
-import socket
-import ssl
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from itertools import count
 from pathlib import Path
@@ -36,9 +38,8 @@ NGINX_PORT, NGINX_TLS_PORT, VINYL_PORT = 18087, 18088, 18089
 # What favours (+) or hurts (-) a rival. Everything not listed is its default.
 #
 # All rivals
-#   + seccomp=unconfined: Docker's filter costs time on every system call, and Clot runs without one.
-#   - they run in a container with the host's network, Clot does not: the kernel still counts their
-#     memory and CPU per container. Clot gets the same CPUs through taskset.
+#   = everyone runs in a container with the same CPUs, without Docker's filter on system calls. Clot's holds
+#     only its binary and the libraries of this machine that it was linked to.
 #   = the clients offer one cipher suite and one group, so TLS costs everyone the same cryptography.
 # Varnish and Vinyl Cache
 #   + vsl_mask=none: no log records. Clot keeps no log and nginx's is off.
@@ -57,20 +58,20 @@ NGINX_PORT, NGINX_TLS_PORT, VINYL_PORT = 18087, 18088, 18089
 #   - no kernel TLS, which would let sendfile work over HTTPS: it needs a kernel module loaded by root.
 #   - the official Alpine image: musl instead of glibc.
 #   = a stale page has no time limit: `updating` does not know one. No page expires during a run.
-# Few CPUs for the server, so that wrk can saturate it.
-SERVER_THREADS, SERVER_CPUS, WRK_CPUS = 4, "0-3", range(4, 16)
+WRK_CPUS = range(4, 16)
 TTL, GRACE = "3600", "10"
 
-# name, path, body size, distinct keys, connections, new connection per request, protocol
+# name, path, body size, distinct keys, connections, new connection per request, protocol, server threads and CPUs:
+# few, so that the clients can saturate it. HTTP/2 costs them the most.
 SCENARIOS = [
-    ("200 B hit", "/200b", 200, 1, 256, False, "http"),
-    ("20 KB hit", "/20k", 20 * 1024, 1, 256, False, "http"),
-    ("200 KB hit", "/200k", 200 * 1024, 1, 256, False, "http"),
-    ("20 KB, 10k keys", "/20k", 20 * 1024, 10_000, 256, False, "http"),
-    ("20 KB, new connection", "/20k", 20 * 1024, 1, 256, True, "http"),
-    ("20 KB, latency at 16 connections", "/20k", 20 * 1024, 1, 16, False, "http"),
-    ("20 KB, HTTPS", "/20k", 20 * 1024, 1, 256, False, "https"),
-    ("20 KB, HTTP/2, 16 streams each", "/20k", 20 * 1024, 1, 64, False, "h2"),
+    ("200 B hit", "/200b", 200, 1, 240, False, "http", 4),
+    ("20 KB hit", "/20k", 20 * 1024, 1, 240, False, "http", 4),
+    ("200 KB hit", "/200k", 200 * 1024, 1, 240, False, "http", 4),
+    ("20 KB, 10k keys", "/20k", 20 * 1024, 10_000, 240, False, "http", 4),
+    ("20 KB, new connection", "/20k", 20 * 1024, 1, 240, True, "http", 4),
+    ("20 KB, latency at 16 connections", "/20k", 20 * 1024, 1, 16, False, "http", 4),
+    ("20 KB, HTTPS", "/20k", 20 * 1024, 1, 240, False, "https", 4),
+    ("20 KB, HTTP/2, 16 streams each", "/20k", 20 * 1024, 1, 64, False, "h2", 2),
 ]
 
 # The clients offer nothing else, so both servers do the same cryptography.
@@ -147,9 +148,14 @@ def docker(*args):
     return done.stdout.strip()
 
 
-def start_container(role, image, mounts, options=(), command=()):
+def network():
+    """The container that owns the network, as an option for the others."""
+    return f"--network=container:{PREFIX}-network"
+
+
+def start_container(role, image, mounts, options=(), command=(), threads=4):
     name = container_name(role)
-    docker("run", "-d", "--name", name, "--network", "host", "--cpuset-cpus", SERVER_CPUS,
+    docker("run", "-d", "--name", name, network(), "--cpuset-cpus", f"0-{threads - 1}",
            "--security-opt", "seccomp=unconfined",
            "--ulimit", "nofile=65536:65536", *[a for m in mounts for a in ("-v", m)], *options, image, *command)
     return name
@@ -160,52 +166,13 @@ def status_kb(pid, field):
                  if line.startswith(field + ":")), 0)
 
 
-class Clot:
-    name, tls = "clot", True
-
-    def start(self, tls, scripts):
-        self.port = CLOT_TLS_PORT if tls else CLOT_PORT
-        extra = ["--tls-listen", f"127.0.0.1:{CLOT_TLS_PORT}", "--cert", str(scripts / "cert.pem"),
-                 "--key", str(scripts / "key.pem")] if tls else []
-        self.log = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(
-            ["taskset", "-c", SERVER_CPUS, CLOT_BIN,
-             "--origin", f"127.0.0.1:{ORIGIN_PORT}", "--listen", f"127.0.0.1:{CLOT_PORT}",
-             "--admin", f"127.0.0.1:{CLOT_ADMIN_PORT}", "--workers", str(SERVER_THREADS), "--memory-mb", "1024",
-             "--ttl", TTL, "--grace", GRACE, *extra],
-            env={**os.environ, "BLOOD_THREADS": str(SERVER_THREADS)}, stdout=self.log, stderr=subprocess.STDOUT)
-        processes.append(self.proc)
-
-    def alive(self):
-        if self.proc.poll() is not None:
-            self.log.seek(0)
-            tail = self.log.read()[-500:].decode(errors="replace").strip()
-            raise RuntimeError(f"clot exited with {self.proc.returncode}: {tail}")
-
-    def peak_mb(self):
-        return status_kb(self.proc.pid, "VmHWM") / 1024
-
-    def cpu_seconds(self):
-        fields = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-
-    def stop(self):
-        self.proc.terminate()
-        try:
-            self.proc.wait(5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-        processes.remove(self.proc)
-
-
 class Contained:
     """A server in a container, measured through its cgroup."""
 
     tls = True
 
-    def run(self, image, mounts, options, command):
-        self.container = start_container(self.name, image, mounts, options, command)
+    def run(self, image, mounts, options, command, threads):
+        self.container = start_container(self.name, image, mounts, options, command, threads)
         pid = docker("inspect", "-f", "{{.State.Pid}}", self.container)
         group = Path(f"/proc/{pid}/cgroup").read_text().strip().split("::", 1)[1]
         self.cgroup = Path("/sys/fs/cgroup" + group)
@@ -230,6 +197,29 @@ class Contained:
         docker("rm", "-f", self.container)
 
 
+def libraries(binary):
+    """What `binary` was linked to, as mounts at the same paths."""
+    out = subprocess.run(["ldd", binary], check=True, capture_output=True, text=True).stdout
+    return [f"{os.path.realpath(path)}:{path}:ro" for path in re.findall(r"(/\S+) \(0x", out)]
+
+
+class Clot(Contained):
+    name = "clot"
+
+    def __init__(self, binary=CLOT_BIN, mounts=()):
+        self.binary, self.mounts = binary, mounts
+
+    def start(self, tls, scripts, threads):
+        self.port = CLOT_TLS_PORT if tls else CLOT_PORT
+        extra = ["--tls-listen", f"127.0.0.1:{CLOT_TLS_PORT}", "--cert", "/bench/cert.pem",
+                 "--key", "/bench/key.pem"] if tls else []
+        self.run("alpine", [f"{Path(self.binary).resolve()}:/clot:ro", f"{scripts}:/bench:ro", *libraries(self.binary), *self.mounts],
+                 ["-e", f"BLOOD_THREADS={threads}"],
+                 ["/clot", "--origin", f"127.0.0.1:{ORIGIN_PORT}", "--listen", f"127.0.0.1:{CLOT_PORT}",
+                  "--admin", f"127.0.0.1:{CLOT_ADMIN_PORT}", "--workers", str(threads), "--memory-mb", "1024",
+                  "--ttl", TTL, "--grace", GRACE, *extra], threads)
+
+
 def varnish_flags(vcl, listen):
     return ["-F", "-f", vcl, *listen, "-T", "none", "-s", "malloc,1G", "-t", TTL, "-p", f"default_grace={GRACE}",
             "-p", "thread_pools=2", "-p", "thread_pool_min=500", "-p", "thread_pool_max=2000", "-p", "vsl_mask=none"]
@@ -238,34 +228,37 @@ def varnish_flags(vcl, listen):
 class Varnish(Contained):
     name = "varnish"
 
-    def start(self, tls, scripts):
+    def start(self, tls, scripts, threads):
         self.port = VARNISH_TLS_PORT if tls else VARNISH_PORT
         listen = (["-A", "/bench/varnish-tls.conf", "-p", "feature=+http2"] if tls
                   else ["-a", f"127.0.0.1:{VARNISH_PORT}"])
         self.run("varnish:latest",
                  [f"{BENCH / 'varnish.vcl'}:/etc/varnish/default.vcl:ro", f"{scripts}:/bench:ro"],
                  ["--tmpfs", "/var/lib/varnish/varnishd:exec", "--entrypoint", "varnishd"],
-                 varnish_flags("/etc/varnish/default.vcl", listen))
+                 varnish_flags("/etc/varnish/default.vcl", listen), threads)
 
 
 class Vinyl(Contained):
     name, tls = "vinyl", False
 
-    def start(self, tls, scripts):
+    def start(self, tls, scripts, threads):
         self.port = VINYL_PORT
         self.run("clot-vinyl", [f"{BENCH / 'varnish.vcl'}:/default.vcl:ro"],
                  ["--user", "vcache", "--tmpfs", "/var/lib/vinyl-cache/vinyld:exec", "--entrypoint", "vinyld"],
-                 varnish_flags("/default.vcl", ["-a", f"127.0.0.1:{VINYL_PORT}"]))
+                 varnish_flags("/default.vcl", ["-a", f"127.0.0.1:{VINYL_PORT}"]), threads)
 
 
 class Nginx(Contained):
     name = "nginx"
 
-    def start(self, tls, scripts):
+    def start(self, tls, scripts, threads):
         self.port = NGINX_TLS_PORT if tls else NGINX_PORT
-        self.run("nginx:alpine",
-                 [f"{BENCH / 'nginx-cache.conf'}:/etc/nginx/nginx.conf:ro", f"{scripts}:/bench:ro"],
-                 ["--tmpfs", "/cache"], [])
+        # `auto` would count the CPUs of the machine
+        conf = scripts / f"nginx-cache-{threads}.conf"
+        conf.write_text((BENCH / "nginx-cache.conf").read_text().replace("worker_processes 4;", f"worker_processes {threads};"))
+        conf.chmod(0o644)
+        self.run("nginx:alpine", [f"{conf}:/etc/nginx/nginx.conf:ro", f"{scripts}:/bench:ro"], ["--tmpfs", "/cache"], [],
+                 threads)
 
 
 SERVERS = {s.name: s for s in (Clot, Varnish, Nginx, Vinyl)}
@@ -283,47 +276,37 @@ def wrk_cpu_ticks():
     return idle, total
 
 
-def wait_listening(port, alive):
-    deadline = time.monotonic() + 15
-    while True:
-        alive()
-        try:
-            socket.create_connection(("127.0.0.1", port), 1).close()
-            return
-        # WSL in mirrored mode drops connections to a port nobody listens on yet
-        except (ConnectionRefusedError, TimeoutError):
-            if time.monotonic() > deadline:
-                raise
-            time.sleep(0.05)
+def inside(scripts, *command, timeout=60):
+    """The output of a command in the servers' network."""
+    return docker("run", "--rm", "--name", container_name("tool"), network(), "-v", f"{scripts}:/bench:ro",
+                  "-e", "OPENSSL_CONF=/bench/openssl.cnf", "nginx:alpine", "timeout", str(timeout), *command)
 
 
-def fetch_all(server, targets, size, tls, scripts):
-    """Every target answers 200 with `size` bytes. Waits for a server that is still starting."""
-    wait_listening(server.port, server.alive)
-    if tls:
-        context = ssl.create_default_context(cafile=scripts / "cert.pem")
-        conn = http.client.HTTPSConnection("127.0.0.1", server.port, timeout=10, context=context)
-    else:
-        conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+def wait_listening(port, alive, scripts):
     try:
-        for target in targets:
-            conn.request("GET", target)
-            response = conn.getresponse()
-            length = len(response.read())
-            if (response.status, length) != (200, size):
-                raise RuntimeError(f"{target}: status {response.status}, {length} bytes instead of {size}")
-    finally:
-        conn.close()
+        inside(scripts, "sh", "-c", f"until nc -z 127.0.0.1 {port}; do sleep 0.05; done", timeout=15)
+    except RuntimeError:
+        alive()
+        raise
+
+
+def fetch_all(server, path, keys, size, tls, scripts):
+    """Every target answers 200 with `size` bytes. Waits for a server that is still starting."""
+    wait_listening(server.port, server.alive, scripts)
+    url = f"{'https://localhost' if tls else 'http://127.0.0.1'}:{server.port}{path}"
+    if keys > 1:
+        url += f"?k=[1-{keys}]"
+    said = inside(scripts, "curl", "-sS", "--cacert", "/bench/cert.pem", "-o", "/dev/null",
+                  "-w", "%{http_code} %{size_download}\\n", url).split("\n")
+    if said != [f"200 {size}"] * keys:
+        wrong = next((line for line in said if line != f"200 {size}"), "too few answers")
+        raise RuntimeError(f"{url}: status and bytes are {wrong} instead of 200 {size}")
 
 
 def negotiated(server, scripts):
     """What a client that offers the same as wrk, which does not tell, agrees on with the server."""
-    done = subprocess.run(["openssl", "s_client", "-brief", "-connect", f"127.0.0.1:{server.port}"],
-                          env={**os.environ, "OPENSSL_CONF": str(scripts / "openssl.cnf")},
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
-    said = dict(line.split(": ", 1) for line in (done.stdout + done.stderr).splitlines() if ": " in line)
-    return ", ".join(said.get(k, f"no {k}") for k in
-                     ("Protocol version", "Ciphersuite", "Peer Temp Key", "Signature type"))
+    said = inside(scripts, "sh", "-c", f"curl -sSv --http1.1 --cacert /bench/cert.pem -o /dev/null https://localhost:{server.port}/20k 2>&1")
+    return next((line.split("using ", 1)[1] for line in said.splitlines() if "SSL connection using" in line), "unknown")
 
 
 def h2load_result(out, scripts):
@@ -342,10 +325,12 @@ def h2load_result(out, scripts):
 
 
 def load(server, scenario, seconds, scripts, measure):
-    _, path, _, keys, connections, close, protocol = scenario
+    _, path, _, keys, connections, close, protocol, _ = scenario
     h2 = protocol == "h2"
-    threads = str(min(len(WRK_CPUS), connections))
-    command = ["docker", "run", "--rm", "--name", container_name("wrk"), "--network", "host",
+    # wrk gives every thread the same number of connections, and drops the rest
+    threads = str(min(len(WRK_CPUS), connections // 8))
+    command = ["docker", "run", "--rm", "--name", container_name("wrk"), network(),
+               "--security-opt", "seccomp=unconfined",
                "--cpuset-cpus", f"{WRK_CPUS[0]}-{WRK_CPUS[-1]}", "--ulimit", "nofile=65536:65536",
                "-v", f"{scripts}:/bench:ro"]
     if h2:
@@ -387,20 +372,20 @@ def load(server, scenario, seconds, scripts, measure):
     return {**json.loads(result), **usage}
 
 
-def run_once(server, scenario, seconds, scripts):
-    _, path, size, keys, _, _, protocol = scenario
+def run_once(server, scenario, seconds, scripts, before_stop=lambda: None):
+    _, path, size, keys, _, _, protocol, threads = scenario
     tls = protocol != "http"
-    targets = [path] if keys == 1 else [f"{path}?k={i}" for i in range(1, keys + 1)]
-    server.start(tls, scripts)
+    server.start(tls, scripts, threads)
     try:
-        fetch_all(server, targets, size, tls, scripts)
+        fetch_all(server, path, keys, size, tls, scripts)
         load(server, scenario, min(seconds, 2), scripts, measure=False)
         wrk = load(server, scenario, seconds, scripts, measure=True)
         server.alive()
         memory = server.peak_mb()
-        fetch_all(server, targets[-1:], size, tls, scripts)
+        fetch_all(server, path, 1, size, tls, scripts)
         if protocol == "https":
             wrk["tls"] = negotiated(server, scripts)
+        before_stop()
     finally:
         server.stop()
     problems = []
@@ -429,7 +414,7 @@ METRICS = [("rps", "req/s", ",.0f", max), ("p50_ms", "p50 ms", ".2f", min), ("p9
 
 def summarise(runs, scenarios, servers):
     rows = []
-    for scenario, *_, protocol in scenarios:
+    for scenario, *_, protocol, threads in scenarios:
         for server in servers:
             if protocol != "http" and not SERVERS[server].tls:
                 rows.append({"scenario": scenario, "server": server, "missing": "no TLS of its own"})
@@ -440,7 +425,7 @@ def summarise(runs, scenarios, servers):
             for key, *_ in METRICS:
                 values = [r[key] for r in good]
                 row[key] = values and {"median": statistics.median(values), "min": min(values), "max": max(values)}
-            row["client_bound"] = any(r["wrk_cpu"] > 0.90 for r in good)
+            row["idle"] = any(r["cpu_cores"] < 0.9 * threads for r in good)
             row["failed_runs"] = sum(bool(r["problems"]) for r in mine)
             row["tls"] = sorted({r["tls"] for r in good if r["tls"]})
             rows.append(row)
@@ -469,8 +454,8 @@ def markdown(rows):
                 median = f"**{median}**"
             cells.append(f"{median} ({v['min']:{spec}}–{v['max']:{spec}})")
         flags = [row["missing"]] if "missing" in row else []
-        if row.get("client_bound"):
-            flags.append("client-bound")
+        if row.get("idle"):
+            flags.append("server not busy")
         if row.get("failed_runs"):
             flags.append(f"{row['failed_runs']} failed runs")
         cells.append(", ".join(flags))
@@ -482,6 +467,58 @@ def markdown(rows):
 
 def interrupted(*_):
     raise KeyboardInterrupt
+
+
+@contextmanager
+def stage(scenarios):
+    """The network, the origin and the files that the scenarios need: where those are, and a check of the origin."""
+    signal.signal(signal.SIGTERM, interrupted)
+    scripts = Path(tempfile.mkdtemp(prefix="clotbench-"))
+    try:
+        scripts.chmod(0o755)
+        for name, size in {(s[1][1:], s[2]) for s in scenarios}:
+            (scripts / name).write_bytes(b"x" * size)
+        (scripts / "wrk.lua").write_text(WRK_SCRIPT)
+        (scripts / "openssl.cnf").write_text(CLIENT_TLS)
+        (scripts / "varnish-tls.conf").write_text(VARNISH_TLS)
+        cert, key = scripts / "cert.pem", scripts / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                        "-days", "30", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-addext", "basicConstraints=critical,CA:FALSE",
+                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+        (scripts / "both.pem").write_text(key.read_text() + cert.read_text())
+        for file in scripts.iterdir():
+            file.chmod(0o644)
+        (scripts / "out").mkdir()
+        containers.append(f"{PREFIX}-network")
+        docker("run", "-d", "--init", "--name", containers[-1], "--network", "none", "alpine", "sleep", "infinity")
+        origin = start_container("origin", "nginx:alpine",
+                                 [f"{BENCH / 'nginx.conf'}:/etc/nginx/nginx.conf:ro", f"{scripts}:/srv:ro"])
+
+        def origin_alive():
+            if docker("inspect", "-f", "{{.State.Running}}", origin) != "true":
+                sys.exit("the origin exited: " + docker("logs", "--tail", "20", origin))
+
+        wait_listening(ORIGIN_PORT, origin_alive, scripts)
+        yield scripts, origin_alive
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for proc in processes:
+            proc.kill()
+            proc.wait()
+        if containers:
+            subprocess.run(["docker", "rm", "-f", *containers], capture_output=True)
+        shutil.rmtree(scripts)
+
+
+def train(binary, counts, seconds):
+    """Runs an instrumented Clot through every scenario: it leaves its counts in that folder as it stops."""
+    with stage(SCENARIOS) as (scripts, _):
+        for scenario in SCENARIOS:
+            clot = Clot(binary, [f"{counts}:{counts}"])
+            print(f"training on {scenario[0]}", file=sys.stderr, flush=True)
+            run_once(clot, scenario, seconds, scripts, before_stop=lambda: docker("stop", clot.container))
 
 
 def main():
@@ -501,68 +538,28 @@ def main():
         parser.error("--rounds and --seconds must be at least 1")
     if "clot" in names and not os.access(CLOT_BIN, os.X_OK):
         parser.error(f"no Clot binary at {CLOT_BIN} (set CLOT_BIN)")
-    for port in (ORIGIN_PORT, VARNISH_PORT, CLOT_PORT, CLOT_ADMIN_PORT, VARNISH_TLS_PORT, CLOT_TLS_PORT,
-                 NGINX_PORT, NGINX_TLS_PORT, VINYL_PORT):
-        try:
-            socket.create_server(("127.0.0.1", port)).close()
-        except OSError as error:
-            parser.error(f"port {port} is not free: {error}")
 
-    signal.signal(signal.SIGTERM, interrupted)
-    scripts = Path(tempfile.mkdtemp(prefix="clotbench-"))
     runs = []
-    try:
-        scripts.chmod(0o755)
-        for name, size in {(s[1][1:], s[2]) for s in scenarios}:
-            (scripts / name).write_bytes(b"x" * size)
-        (scripts / "wrk.lua").write_text(WRK_SCRIPT)
-        (scripts / "openssl.cnf").write_text(CLIENT_TLS)
-        (scripts / "varnish-tls.conf").write_text(VARNISH_TLS)
-        cert, key = scripts / "cert.pem", scripts / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                        "-days", "30", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                        "-addext", "basicConstraints=critical,CA:FALSE",
-                        "-keyout", key, "-out", cert], check=True, capture_output=True)
-        (scripts / "both.pem").write_text(key.read_text() + cert.read_text())
-        for file in scripts.iterdir():
-            file.chmod(0o644)
-        (scripts / "out").mkdir()
-        origin = start_container("origin", "nginx:alpine",
-                                 [f"{BENCH / 'nginx.conf'}:/etc/nginx/nginx.conf:ro", f"{scripts}:/srv:ro"])
-
-        def origin_alive():
-            if docker("inspect", "-f", "{{.State.Running}}", origin) != "true":
-                sys.exit("the origin exited: " + docker("logs", "--tail", "20", origin))
-
-        wait_listening(ORIGIN_PORT, origin_alive)
+    with stage(scenarios) as (scripts, origin_alive):
         servers = [SERVERS[name]() for name in names]
         for round_ in range(args.rounds):
             # so that each server is first, second and so on equally often
             turn = round_ % len(servers)
             for scenario in scenarios:
                 for server in servers[turn:] + servers[:turn]:
-                    if scenario[-1] != "http" and not server.tls:
+                    if scenario[6] != "http" and not server.tls:
                         continue
                     run = {"round": round_ + 1, "scenario": scenario[0], "server": server.name}
                     try:
                         origin_alive()
                         run.update(run_once(server, scenario, args.seconds, scripts))
                         note = f"{run['rps']:,.0f} req/s"
-                    except (OSError, RuntimeError, http.client.HTTPException, subprocess.TimeoutExpired) as error:
+                    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                         run["problems"] = [str(error)]
                         note = "failed"
                     runs.append(run)
                     print(f"round {run['round']}/{args.rounds}  {run['scenario']}  {run['server']}: {note}"
                           + "".join(f"\n    {p}" for p in run["problems"]), file=sys.stderr, flush=True)
-    finally:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        for proc in processes:
-            proc.kill()
-            proc.wait()
-        if containers:
-            subprocess.run(["docker", "rm", "-f", *containers], capture_output=True)
-        shutil.rmtree(scripts)
 
     rows = summarise(runs, scenarios, names)
     print(markdown(rows))
