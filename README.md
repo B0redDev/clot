@@ -21,6 +21,7 @@ It does not do WebSockets (they get a `501`), TLS 1.2, HTTPS to your site, or a 
 You need [Blood](https://github.com/anomalyco/blood) and Clang 16 or later, on Linux.
 
 ```sh
+blood pkg fetch
 blood build clot.main -o clot
 ./clot --origin 127.0.0.1:8000
 ```
