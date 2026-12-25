@@ -1,0 +1,33 @@
+namespace clot
+
+priv fn site_test_addrs(list: Vec<str>) -> Vec<std.sys.SocketAddr> fails { std.Malformed } {
+    std.sys.SocketAddr.from_dns(list, 80)?
+}
+
+test "site: every address gets its turn, and only other ones make another era" {
+    let any = std.sys.SocketAddr.localhost(80)
+    let s = Settings { listen: any, admin: any, origin: any, origin_host: "web", workers: 1, ignored_cookies: [] }
+    let two = site_test_addrs(["10.0.0.1", "10.0.0.2"])?
+    let turned = site_test_addrs(["10.0.0.2", "10.0.0.1"])?
+    let other = site_test_addrs(["10.0.0.3"])?
+    let site = Site.open(s, move two)
+    defer site.close()
+    let (first, n) = site.pick(0)
+    let (second, _) = site.pick(3)
+    assert n == 2 && first.text() == "10.0.0.1:80" && second.text() == "10.0.0.2:80"
+    site.move_to(move turned)
+    assert site.era.load(std.sync.Ordering.Relaxed) == 0
+    site.move_to(move other)
+    assert site.era.load(std.sync.Ordering.Relaxed) == 1
+    let (now, _) = site.pick(7)
+    assert now.text() == "10.0.0.3:80"
+}
+
+test "site: a name gives its addresses, an unknown one none" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("web", ["::1", "127.0.0.1"])
+        let found = site_find("web", 8000)
+        assert found.len() == 2 && found[0].text() == "[::1]:8000" && found[1].text() == "127.0.0.1:8000"
+        assert site_find("nope", 8000).is_empty()
+    }
+}

@@ -84,7 +84,10 @@ pub struct Hub {
     /// Empty until the worker has opened its poller.
     wakers: Vec<Mutex<Vec<std.sys.Waker>>>
     counts: Vec<std.sync.CachePadded<Counters>>
-    stop: Atomic<u32>
+    pub stop: Atomic<u32>
+    /// Somebody is writing to stderr: see `Log.write`.
+    pub telling: Atomic<u32>
+    pub site: Site
     /// Readable once the process is told to stop, or -1.
     signal_fd: i32
     /// Connections per worker from clients and to the origin: together they fit in the descriptors there are.
@@ -94,7 +97,7 @@ pub struct Hub {
     tls: Mutex<Vec<tls.TlsServer>>
 }
 
-pub fn Hub.open(workers: u64, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>) -> Hub {
+pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>) -> Hub {
     let mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>> = Vec.new_linear()
     let wakers: Vec<Mutex<Vec<std.sys.Waker>>> = Vec.new_linear()
     let counts: Vec<std.sync.CachePadded<Counters>> = Vec.with_capacity(workers)
@@ -111,11 +114,12 @@ pub fn Hub.open(workers: u64, signal_fd: i32, max_clients: u64, max_fetches: u64
             errors: Atomic.new<u64>(0),
         }))
     }
-    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls) }
+    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls) }
 }
 
 pub fn Hub.close(move hub: Hub) {
-    let Hub { mail, wakers, tls, .. } = move hub
+    let Hub { mail, wakers, site, tls, .. } = move hub
+    site.close()
     let servers = Mutex.into_inner(move tls)
     servers.drain_with { move s => s.close() }
     mail.drain_with { move m =>
@@ -275,6 +279,9 @@ priv struct Upstream {
     watch: Watch
     /// The connection served another request before this one.
     reused: bool
+    /// `Site.era` when it was made, and how many addresses it has tried.
+    era: u64
+    tried: u64
     kind: Errand
     /// What its client is told: a `Fill` that became a `Pass` was still a miss.
     from: Source
@@ -319,6 +326,8 @@ priv struct Worker {
     ups: Vec<Upstream>
     free_ups: Vec<u64>
     idle: Vec<u64>
+    /// Whose turn it is among the addresses of the site: the last one that answered.
+    site_at: u64
     notes: Vec<Note>
     /// Clients answered outside `worker_serve`: they may have more requests buffered.
     again: Vec<u64>
@@ -355,7 +364,7 @@ priv struct Worker {
 }
 
 /// Runs until the hub says stop. Answers 1 when it cannot listen or poll, and then stops the others too.
-pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatcher, id: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
+pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatcher, id: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe } {
     let code: u8 = try {
         let w = worker_open(st, hub, s, id)?
         let ok = worker_loop(st, hub, signals, mut w)
@@ -416,6 +425,7 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
         ups: [],
         free_ups: [],
         idle: [],
+        site_at: 0,
         notes: [],
         again: [],
         key: std.bytes.Bytes.with_capacity(256),
@@ -458,7 +468,7 @@ priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
 }
 
 /// `false` when polling failed.
-priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
+priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe } {
     let busy = false
     loop {
         if !w.stopping && hub.stop.load(std.sync.Ordering.SeqCst) != 0 {
@@ -504,16 +514,12 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
         // Last, so that nobody who spoke in this turn is taken for idle.
         while w.knocks.try_pop() is .Some(door) { worker_accept(hub, mut w, door) }
         w.log.turn(w.now_ms)
-        if !w.log.lines.is_empty() {
-            // ponytail: blocks while nobody reads a full pipe; hand the lines to a thread of their own if that happens.
-            std.sys.Stdio.write_err_bytes_no_sigpipe(w.log.lines.view_of()) ?? ()
-            w.log.lines.clear()
-        }
+        w.log.write(hub.telling)
     }
 }
 
-/// SIGHUP renews the certificate; any other signal, or one that cannot be read, stops the process.
-priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+/// SIGHUP renews the certificate, if there is one; any other signal, or one that cannot be read, stops the process.
+priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll } {
     w.signalled = false
     loop {
         let got: Option<std.sys.Signal> = try { provide { std.sys.Signals.Live } { std.sys.Signals.try_recv(signals)? } } catch {
@@ -523,7 +529,7 @@ priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) 
             },
         }
         match got {
-            .Some(.Hup) => worker_renew(hub, w.s),
+            .Some(.Hup) => if w.s.tls_listen.is_some() { worker_renew(hub, w.s, mut w.log) },
             .Some(_) => {
                 worker_stop_all(hub)
                 return
@@ -534,13 +540,13 @@ priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) 
 }
 
 /// Reads the certificate and its key again, for the connections to come. If they are wrong the old ones stay.
-priv fn worker_renew(hub: Hub, s: Settings) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn worker_renew(hub: Hub, s: Settings, mut log: Log) needs { std.sys.Fs } {
     let servers: Vec<tls.TlsServer> = Vec.new_linear()
-    if main_identity(s, mut servers) {
-        hub.tls.with { mut old => std.mem.swap(mut old, mut servers) }
-        std.sys.Stdio.eprintln("clot: using the new ${s.cert}")
+    if main_identity(s, mut servers) is .Some(wrong) {
+        log.tell("$wrong. The old certificate stays in use")
     } else {
-        std.sys.Stdio.eprintln("clot: the old certificate stays in use")
+        hub.tls.with { mut old => std.mem.swap(mut old, mut servers) }
+        log.tell("using the new ${s.cert}")
     }
     servers.drain_with { move x => x.close() }
 }
@@ -697,8 +703,11 @@ priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.N
             if until > w.now_ms {
                 w.timers.set(worker_origin_timer(slot), .Some(until))
             } else {
-                let why = if w.ups[slot].phase is .Connecting { "the origin did not accept the connection in time" } else { "the origin was silent for too long" }
-                worker_fail(st, hub, mut w, slot, 504, why)
+                if w.ups[slot].phase is .Connecting {
+                    worker_unreached(st, hub, mut w, slot, 504, "the origin did not accept the connection in time")
+                } else {
+                    worker_fail(st, hub, mut w, slot, 504, "the origin was silent for too long")
+                }
             }
         },
         .Idle => worker_drop_idle(mut w, slot),
@@ -1715,7 +1724,8 @@ priv fn worker_fetch(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.R
         return
     }
     let max_object = w.s.max_object
-    let u = worker_take_origin(mut w, head)
+    let era = hub.site.era.load(std.sync.Ordering.Acquire)
+    let u = worker_take_origin(mut w, era, head)
     worker_prepare(mut w.ups[u], w.clients[slot], w.key.view_of(), head, end, kind, max_object)
     match kind {
         .Fill => worker_bump(hub.counts[w.id].value.misses),
@@ -1768,7 +1778,7 @@ priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: h
 
 /// An idle connection, else an empty slot. A request that must not be sent twice never gets a used
 /// connection, which can die under it with no way to tell whether the origin acted.
-priv fn worker_take_origin(mut w: Worker, head: http.RequestHead) -> u64 needs { std.sys.Net } {
+priv fn worker_take_origin(mut w: Worker, era: u64, head: http.RequestHead) -> u64 needs { std.sys.Net } {
     let once = head.method is .Post | .Put | .Patch | .Delete | .Query
     if !once {
         while w.idle.try_pop() is .Some(u) {
@@ -1776,7 +1786,7 @@ priv fn worker_take_origin(mut w: Worker, head: http.RequestHead) -> u64 needs {
             // still on their way at this moment cannot be told from it, here or in any HTTP/1.1 proxy.
             let fd = w.ups[u].fd
             let got = worker_recv(fd, mut w.ups[u].rx, 1)
-            if got is .Nothing {
+            if got is .Nothing && w.ups[u].era == era {
                 w.ups[u].reused = true
                 return u
             }
@@ -1793,6 +1803,8 @@ priv fn worker_take_origin(mut w: Worker, head: http.RequestHead) -> u64 needs {
             phase: .Free,
             watch: .Off,
             reused: false,
+            era: 0,
+            tried: 0,
             kind: .Pass,
             from: .Pass,
             client: .None,
@@ -1835,13 +1847,17 @@ priv fn worker_prepare(mut up: Upstream, c: Client, key: [u8], head: http.Reques
 /// Ready to send the prepared request from its first byte.
 priv fn worker_rewind(mut up: Upstream, max_object: u64) {
     up.sent = 0
+    up.tried = 0
     up.rx.clear()
     up.reading = Reading.new(up.head.method is .Head, if up.kind is .Pass { WORKER_WINDOW } else { max_object })
 }
 
 priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+    // Before the address: one that comes in between makes this connection old, never new.
+    w.ups[u].era = hub.site.era.load(std.sync.Ordering.Acquire)
+    let (addr, _) = hub.site.pick(w.site_at)
     let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
-        Result.Ok(std.sys.Net.connect_start(w.s.origin)?)
+        Result.Ok(std.sys.Net.connect_start(addr)?)
     } catch { err => Result.Err(err) }
     // Connected or not, the socket turns writable and `connect_finish` tells.
     let fd: i32 = match move started {
@@ -1850,7 +1866,7 @@ priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.
         Result.Err(_) => -1,
     }
     if fd < 0 {
-        worker_fail(st, hub, mut w, u, 502, "cannot connect to the origin")
+        worker_unreached(st, hub, mut w, u, 502, "cannot connect to the origin")
         return
     }
     let connect_ms = w.s.connect_ms
@@ -1858,6 +1874,19 @@ priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.
     w.ups[u].phase = .Connecting
     worker_origin_deadline(mut w, u, connect_ms)
     worker_watch_origin(st, hub, mut w, u, .Write)
+}
+
+/// Nobody at that address: nothing was sent, so the next one can have the request.
+priv fn worker_unreached(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
+    w.site_at = w.site_at.wrapping_add(1)
+    w.ups[u].tried += 1
+    let (_, addresses) = hub.site.pick(0)
+    if w.ups[u].tried >= addresses {
+        worker_fail(st, hub, mut w, u, status, why)
+        return
+    }
+    worker_hang_up(mut w, u)
+    worker_dial(st, hub, mut w, u)
 }
 
 priv fn worker_origin_event(st: Store, hub: Hub, mut w: Worker, u: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
@@ -1882,7 +1911,7 @@ priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std
     } catch { std.sys.IoError { .. } => false }
     let _ = std.os.into_raw(move f)
     if !ok {
-        worker_fail(st, hub, mut w, u, 502, "cannot connect to the origin")
+        worker_unreached(st, hub, mut w, u, 502, "cannot connect to the origin")
         return
     }
     let origin_ms = w.s.origin_ms

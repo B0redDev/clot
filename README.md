@@ -18,19 +18,36 @@ It does not do WebSockets (they get a `501`), TLS 1.2, HTTPS to your site, or a 
 
 ## Run it
 
-You need [Blood](https://github.com/anomalyco/blood) and Clang 16 or later, on Linux.
+With Docker, for a site on port 8000 of the same machine:
+
+```sh
+docker run --network host ghcr.io/b0reddev/clot --origin 127.0.0.1:8000
+```
+
+For a site in another container, put both on one Docker network and give its name:
+
+```sh
+docker run --network my-network -p 8080:8080 ghcr.io/b0reddev/clot --origin my-site:80
+```
+
+Without Docker, take the program from the [releases](https://github.com/B0redDev/clot/releases). It runs on Linux with glibc 2.34 or later, such as Debian 12 and Ubuntu 22.04, on x86-64 processors with AVX2 and on 64-bit Arm ones from Armv8.2 on. `clot.service`, next to it, runs it under systemd.
+
+```sh
+./clot --origin 127.0.0.1:8000
+```
+
+To build it you need [Blood](https://github.com/anomalyco/blood), Clang 16 or later, and Git:
 
 ```sh
 blood pkg fetch
 blood build clot.main -o clot
-./clot --origin 127.0.0.1:8000
 ```
 
 Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT`, `STALE`, `MISS` or `PASS`.
 
 | Flag | Default | |
 |---|---|---|
-| `--origin ADDR` | required | Your site, as `ip:port` |
+| `--origin HOST:PORT` | required | Your site. A name is looked up again every 10 seconds |
 | `--listen ADDR` | `0.0.0.0:8080` | Where visitors connect |
 | `--tls-listen ADDR` | | Where visitors connect with HTTPS. Needs `--cert` and `--key` |
 | `--cert FILE` | | Certificate in PEM: your site's first, then the intermediate ones |
@@ -43,7 +60,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--origin-timeout SECONDS` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
 
-Addresses are always `ip:port`: write `127.0.0.1:8000`, not `localhost:8000`.
+The other addresses are always `ip:port`: write `127.0.0.1:8080`, not `localhost:8080`.
 
 ```sh
 curl localhost:6082/stats
@@ -93,7 +110,7 @@ Each error is a line on stderr, without the query of the page, which could hold 
 clot: 502 GET example.com/news: cannot connect to the origin
 ```
 
-After ten in a second each thread only says how many more there were. `errors` in `/stats` counts them all. Don't start two Clots on the same port: visitors would reach one or the other at random.
+After ten in a second each thread only says how many more there were, and if nobody reads them Clot goes on without. `errors` in `/stats` counts them all. Don't start two Clots on the same port: visitors would reach one or the other at random.
 
 ## Speed
 
@@ -160,6 +177,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
 | `src/front.blood` | TLS and HTTP/2, without a socket |
+| `src/site.blood` | Where the site is, when it has a name |
 | `src/log.blood` | What went wrong, for stderr |
 | `src/worker.blood` | One event loop per thread |
 

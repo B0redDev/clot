@@ -4,6 +4,22 @@ namespace clot
 priv const LOG_PER_SECOND: u64 = 10
 /// Of a host or a path.
 priv const LOG_NAME: u64 = 200
+/// Lines that may wait for somebody to read stderr. Past this, errors are only counted.
+priv const LOG_WAITING: u64 = 65_536
+/// What a pipe that has room takes without waiting: `PIPE_BUF`.
+priv const LOG_PIECE: u64 = 4_096
+
+/// `struct pollfd`.
+@repr(C) @derive(Copy)
+pub struct LogPoll {
+    fd: i32
+    events: i16
+    revents: i16
+}
+
+pub shareable extern service LogPipe {
+    fn poll(mut fd: LogPoll, n: u64, timeout: i32) -> i32 = "poll";
+}
 
 pub struct Log {
     /// Not written yet.
@@ -19,11 +35,37 @@ pub fn Log.new() -> Log { Log { lines: std.bytes.Bytes.new(), second: 0, said: 0
 
 /// Ends a second that left errors out, if it is over. Call it now and then: nothing else tells how many they were.
 pub fn Log.turn(mut l: Log, now_ms: u64) {
-    if l.unsaid == 0 || now_ms / 1000 == l.second { return }
+    if l.unsaid == 0 || now_ms / 1000 == l.second || l.lines.len() >= LOG_WAITING { return }
     l.lines.push_str("clot: and ")
     l.lines.push_u64(l.unsaid)
     l.lines.push_str(if l.unsaid == 1 { " more error\n" } else { " more errors\n" })
     l.unsaid = 0
+}
+
+/// Writes what stderr takes at once and keeps the rest: nobody may be reading it, and a worker must never wait for
+/// that. `busy` is shared by all who write there, or two could take the same room.
+pub fn Log.write(mut l: Log, busy: Atomic<u32>) needs { std.sys.Stdio, LogPipe } {
+    if l.lines.is_empty() || busy.swap(1, std.sync.Ordering.AcqRel) != 0 { return }
+    while !l.lines.is_empty() && log_ready() {
+        let n = log_piece(l.lines.view_of())
+        std.sys.Stdio.write_err_bytes_no_sigpipe(l.lines.view_of()[0..n]) ?? ()
+        l.lines.consume(n)
+    }
+    busy.store(0, std.sync.Ordering.Release)
+}
+
+priv fn log_ready() -> bool needs { LogPipe } {
+    // POLLOUT.
+    let p = LogPoll { fd: 2, events: 4, revents: 0 }
+    LogPipe.poll(mut p, 1, 0) > 0
+}
+
+/// How much of `lines` to write at once: whole lines, which are all shorter than a piece.
+priv fn log_piece(lines: [u8]) -> u64 {
+    if lines.len() <= LOG_PIECE { return lines.len() }
+    let n = LOG_PIECE
+    while n > 1 && lines[n - 1] != '\n' { n -= 1 }
+    n
 }
 
 /// `rx` and `head` are the request that got `status`. Its query stays out: it may hold a secret.
@@ -43,7 +85,11 @@ pub fn Log.failed(mut l: Log, now_ms: u64, status: u16, rx: [u8], head: http.Req
 }
 
 pub fn Log.say(mut l: Log, now_ms: u64, what: str) {
-    if !log_room(mut l, now_ms) { return }
+    if log_room(mut l, now_ms) { l.tell(what) }
+}
+
+/// For what happens seldom: however many errors there are, it gets its line.
+pub fn Log.tell(mut l: Log, what: str) {
     l.lines.push_str("clot: ")
     l.lines.push_str(what)
     l.lines.push_byte('\n')
@@ -55,7 +101,7 @@ priv fn log_room(mut l: Log, now_ms: u64) -> bool {
         l.second = now_ms / 1000
         l.said = 0
     }
-    if l.said == LOG_PER_SECOND {
+    if l.said == LOG_PER_SECOND || l.lines.len() >= LOG_WAITING {
         l.unsaid += 1
         return false
     }

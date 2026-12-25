@@ -4,6 +4,7 @@
 Arguments, if any, choose the checks: those with one of them in their name.
 """
 
+import fcntl
 import json
 import os
 import random
@@ -184,10 +185,10 @@ def read(pieces, n):
 
 
 class Clot:
-    def __init__(self, origin_port, *extra, tls=False, **popen):
+    def __init__(self, origin_port, *extra, tls=False, origin="127.0.0.1", **popen):
         self.popen = popen
         self.port, self.admin = free_port(), free_port()
-        self.args = [BIN, "--origin", f"127.0.0.1:{origin_port}", "--listen", f"127.0.0.1:{self.port}",
+        self.args = [BIN, "--origin", f"{origin}:{origin_port}", "--listen", f"127.0.0.1:{self.port}",
                      "--admin", f"127.0.0.1:{self.admin}", *extra]
         self.ports = [self.port, self.admin]
         # where Client connects when it is not told, and whether to speak TLS there
@@ -198,9 +199,9 @@ class Clot:
             self.args += ["--tls-listen", f"127.0.0.1:{self.front[0]}", "--cert", cert, "--key", key]
         self.proc = None
 
-    def start(self):
+    def start(self, stderr=subprocess.STDOUT):
         self.log = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(self.args, stdout=self.log, stderr=subprocess.STDOUT, **self.popen)
+        self.proc = subprocess.Popen(self.args, stdout=self.log, stderr=stderr, **self.popen)
         deadline = time.monotonic() + 3
         for port in self.ports:
             while True:
@@ -866,6 +867,12 @@ def origin_silent():
     eq(count("/silent"), 1, "origin requests")
 
 
+def hup_without_a_certificate():
+    down.proc.send_signal(signal.SIGHUP)
+    time.sleep(0.2)
+    eq(get("/after-hup", port=down.port).status, 502, "after SIGHUP")
+
+
 def errors_are_logged():
     get("/logged?token=secret", port=down.port)
     line = f"clot: 502 GET {HOST}/logged: cannot connect to the origin\n"
@@ -1092,6 +1099,70 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
+def raises_its_own_limit():
+    server = Clot(origin.port, "--workers", "2",
+                  preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (200, 4096)))
+    waiting = []
+    try:
+        server.start()
+        for i in range(400):
+            waiting.append(Client(server.port))
+            waiting[-1].send(request(url(f"/patient{i}", delay=1500, h="Cache-Control: private")))
+        for i, c in enumerate(waiting):
+            eq(c.response().status, 200, f"request {i} of 400 at once, with a soft limit of 200")
+    finally:
+        for c in waiting:
+            c.sock.close()
+        server.stop()
+
+
+def nobody_reads_the_log():
+    """The pipe is full after a few lines, and Clot must not wait for it."""
+    out, into = os.pipe()
+    fcntl.fcntl(into, fcntl.F_SETPIPE_SZ, 4096)
+    server = Clot(free_port(), "--workers", "1")
+    server.start(stderr=into)
+    os.close(into)
+    try:
+        for i in range(12):
+            for j in range(15):
+                eq(get(f"/{'x' * 190}{i}-{j}", port=server.port).status, 502, "with nobody reading")
+            time.sleep(0.25)
+        os.set_blocking(out, False)
+        text = b""
+        deadline = time.monotonic() + 5
+        # what was kept comes once somebody reads, and then how many more there were
+        while b"more error" not in text:
+            assert time.monotonic() < deadline, f"nothing of what was left out in {text[-300:]}"
+            get("/again", port=server.port)
+            try:
+                text += os.read(out, 65536)
+            except BlockingIOError:
+                time.sleep(0.02)
+        for line in text.splitlines()[:-1]:
+            assert line.startswith(b"clot: ") and (line.endswith(b"origin") or b" more error" in line), f"a torn line: {line}"
+    finally:
+        os.close(out)
+        server.stop()
+
+
+def site_by_name():
+    """`localhost` may be ::1 first, where nobody listens."""
+    server = Clot(origin.port, "--workers", "2", origin="localhost")
+    try:
+        server.start()
+        for i in range(4):
+            eq(get(url(f"/named{i}", size=300), port=server.port).status, 200, f"request {i}")
+    finally:
+        server.stop()
+    for wrong in ("localhost", "localhost:", ":80", "localhost:0", "localhost:99999", "http://localhost:80", "a b:80"):
+        done = subprocess.run([BIN, "--origin", wrong], capture_output=True, text=True, timeout=5)
+        eq(done.returncode, 2, f"exit code for {wrong!r}")
+        assert done.stderr.startswith("clot: --origin wants"), done.stderr
+    done = subprocess.run([BIN, "--origin", "nowhere.invalid:80"], capture_output=True, text=True, timeout=20)
+    eq((done.returncode, done.stderr), (1, "clot: cannot find nowhere.invalid\n"), "a name that does not exist")
+
+
 def more_clients_than_descriptors():
     def limit():
         resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
@@ -1269,9 +1340,9 @@ def renewed_certificate():
         cached(early.response(), "HIT", "a connection from before")
         for broken in (b"nonsense", b""):
             Path(key).write_bytes(broken)
-            seen = clot.said().count("the old certificate stays in use")
+            seen = clot.said().count("The old certificate stays in use")
             clot.proc.send_signal(signal.SIGHUP)
-            eventually(lambda: clot.said().count("the old certificate stays in use") > seen, "word of the bad key")
+            eventually(lambda: clot.said().count("The old certificate stays in use") > seen, "word of the bad key")
             cached(get(target), "HIT", f"after a key that says {broken}")
         Path(key).write_bytes(new[1])
 
@@ -1601,6 +1672,7 @@ def main():
             ("If-None-Match gives 304", conditional_requests),
             ("origin down gives 502", origin_down),
             ("silent origin gives 504", origin_silent),
+            ("SIGHUP without a certificate changes nothing", hup_without_a_certificate),
             ("errors are logged, but not all of a flood", errors_are_logged),
             ("closed kept-alive connection is retried", kept_alive_connection_closed),
             ("purge and purge-all", purging),
@@ -1614,6 +1686,9 @@ def main():
             ("many slow readers of one page", many_readers_of_one_page),
             ("streams that never end", endless_streams),
             ("more clients than descriptors", more_clients_than_descriptors),
+            ("400 requests at once with a low soft limit", raises_its_own_limit),
+            ("a log that nobody reads", nobody_reads_the_log),
+            ("a site given by name", site_by_name),
             ("OPTIONS on a closed pooled connection is retried", options_on_a_closing_connection),
             *both,
             ("SIGTERM stops the server", sigterm),

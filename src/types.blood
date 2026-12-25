@@ -5,7 +5,9 @@ namespace clot
 pub struct Settings {
     pub listen: std.sys.SocketAddr
     pub admin: std.sys.SocketAddr
+    /// Only its port counts when `origin_host` has a name.
     pub origin: std.sys.SocketAddr
+    pub origin_host: str = ""
     pub tls_listen: Option<std.sys.SocketAddr> = .None
     /// PEM files, for `tls_listen` only.
     pub cert: str = ""

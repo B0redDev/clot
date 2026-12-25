@@ -38,3 +38,18 @@ test "log: ten lines a second, then only how many more" {
     l.say(9_000, "y")
     assert l.lines.to_str()? == "clot: and 1 more error\nclot: y\n"
 }
+
+test "log: what nobody reads is kept up to a limit, then counted" {
+    let l = Log.new()
+    let long: Vec<u8> = Vec.filled<u8>(400, 'x')
+    let what: str = std.bytes.to_str(long)?
+    for second in 0..60 { for _ in 0..10 { l.say(second * 1000, what) } }
+    let kept = l.lines.len()
+    assert kept >= LOG_WAITING && kept < LOG_WAITING + 1_000
+    // Whole lines only.
+    let n = log_piece(l.lines.view_of())
+    assert n <= LOG_PIECE && n > LOG_PIECE - 500 && l.lines.view_of()[n - 1] == '\n'
+    l.lines.clear()
+    l.turn(60_000)
+    assert l.lines.to_str()? == "clot: and ${600 - kept / 407} more errors\n"
+}

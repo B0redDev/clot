@@ -1,0 +1,28 @@
+# cp clot /usr/local/bin/ && cp clot.service /etc/systemd/system/
+# echo 'CLOT_ARGS=--origin 127.0.0.1:8000 --listen 0.0.0.0:80' > /etc/default/clot
+# systemctl enable --now clot
+
+[Unit]
+Description=Clot, a caching HTTP reverse proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/default/clot
+ExecStart=/usr/local/bin/clot $CLOT_ARGS
+# reads a renewed certificate
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+# The key must be readable by this user: add the group that owns it.
+DynamicUser=yes
+#SupplementaryGroups=ssl-cert
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target
