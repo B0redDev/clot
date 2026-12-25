@@ -42,7 +42,7 @@ priv fn store_test_ask(st: Store, key: str, variant: str, now_ms: u64, slot: u32
     let rx = store_test_request(variant, gzip)
     let scan: u64 = 0
     match http.next_head(rx, mut scan, http.ConnLimits { max_head: 32_768 }) {
-        .Whole { head, .. } => store_test_kind(st.find(key, rx, head, Waiter { worker: 0, slot, gen: 1 }, now_ms)),
+        .Whole { head, .. } => store_test_kind(st.find(key, Asked { route: .Cached, host: std.bytes.Span { off: 0, len: 0 }, gzip, scheme: .Absent }, rx, head, Waiter { worker: 0, slot, gen: 1 }, now_ms)),
         _ => "bad request",
     }
 }

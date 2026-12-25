@@ -75,6 +75,21 @@ pub enum Route {
     Refused(u16)
 }
 
+/// The `X-Forwarded-Proto` of a request. `Other`: more than one, or not a scheme.
+@derive(Copy, Eq, Show)
+pub enum Scheme { Absent, Http, Https, Other }
+
+/// What a request asks of the cache.
+@derive(Copy)
+pub struct Asked {
+    pub route: Route
+    /// Where in the request its host is; empty when it has none.
+    pub host: std.bytes.Span
+    /// It accepts gzip.
+    pub gzip: bool
+    pub scheme: Scheme
+}
+
 /// A client connection waiting for someone else's fetch. `gen` tells a reused slot apart.
 @derive(Copy, Eq, Show)
 pub struct Waiter {

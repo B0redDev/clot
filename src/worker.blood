@@ -90,8 +90,8 @@ pub struct Hub {
     /// Connections per worker from clients and to the origin: together they fit in the descriptors there are.
     max_clients: u64
     max_fetches: u64
-    /// One, or none without a TLS listener.
-    tls: Vec<tls.TlsServer>
+    /// One, or none without a TLS listener. `worker_renew` replaces it.
+    tls: Mutex<Vec<tls.TlsServer>>
 }
 
 pub fn Hub.open(workers: u64, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>) -> Hub {
@@ -111,12 +111,13 @@ pub fn Hub.open(workers: u64, signal_fd: i32, max_clients: u64, max_fetches: u64
             errors: Atomic.new<u64>(0),
         }))
     }
-    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), signal_fd, max_clients, max_fetches, tls }
+    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls) }
 }
 
 pub fn Hub.close(move hub: Hub) {
     let Hub { mail, wakers, tls, .. } = move hub
-    tls.drain_with { move s => s.close() }
+    let servers = Mutex.into_inner(move tls)
+    servers.drain_with { move s => s.close() }
     mail.drain_with { move m =>
         let _ = Mutex.into_inner(std.sync.CachePadded.into_inner(move m))
     }
@@ -342,6 +343,9 @@ priv struct Worker {
     max_fetches: u64
     /// Descriptors to close with a reset before this turn ends.
     cut: Vec<i32>
+    log: Log
+    /// The process got a signal in this turn.
+    signalled: bool
     /// Listeners with somebody at the door in this turn.
     knocks: Vec<Door>
     now_ms: u64
@@ -351,10 +355,10 @@ priv struct Worker {
 }
 
 /// Runs until the hub says stop. Answers 1 when it cannot listen or poll, and then stops the others too.
-pub fn run_worker(st: Store, hub: Hub, s: Settings, id: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
+pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatcher, id: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
     let code: u8 = try {
         let w = worker_open(st, hub, s, id)?
-        let ok = worker_loop(st, hub, mut w)
+        let ok = worker_loop(st, hub, signals, mut w)
         worker_close(st, hub, mut w)
         let Worker { held, gates, loose, .. } = move w
         held.drain_with { move h => worker_let_go(loose, move h) }
@@ -428,6 +432,8 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
         max_clients: hub.max_clients,
         max_fetches: hub.max_fetches,
         cut: [],
+        log: Log.new(),
+        signalled: false,
         knocks: [],
         now_ms: 0,
         wall_s: 0,
@@ -452,7 +458,7 @@ priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
 }
 
 /// `false` when polling failed.
-priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
+priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets } {
     let busy = false
     loop {
         if !w.stopping && hub.stop.load(std.sync.Ordering.SeqCst) != 0 {
@@ -489,6 +495,7 @@ priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.
             }
             from = to
         }
+        if w.signalled { worker_signals(hub, signals, mut w) }
         let due_ms = w.now_ms
         while w.timers.pop_due(due_ms) is .Some(t) { worker_due(st, hub, mut w, t) }
         worker_catch_up(st, hub, mut w)
@@ -496,7 +503,46 @@ priv fn worker_loop(st: Store, hub: Hub, mut w: Worker) -> bool needs { std.sys.
         worker_reset_cut(mut w)
         // Last, so that nobody who spoke in this turn is taken for idle.
         while w.knocks.try_pop() is .Some(door) { worker_accept(hub, mut w, door) }
+        w.log.turn(w.now_ms)
+        if !w.log.lines.is_empty() {
+            // ponytail: blocks while nobody reads a full pipe; hand the lines to a thread of their own if that happens.
+            std.sys.Stdio.write_err_bytes_no_sigpipe(w.log.lines.view_of()) ?? ()
+            w.log.lines.clear()
+        }
     }
+}
+
+/// SIGHUP renews the certificate; any other signal, or one that cannot be read, stops the process.
+priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    w.signalled = false
+    loop {
+        let got: Option<std.sys.Signal> = try { provide { std.sys.Signals.Live } { std.sys.Signals.try_recv(signals)? } } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Poll.deregister(mut w.poll, hub.signal_fd) ?? ()
+                .Some(.Term)
+            },
+        }
+        match got {
+            .Some(.Hup) => worker_renew(hub, w.s),
+            .Some(_) => {
+                worker_stop_all(hub)
+                return
+            },
+            .None => return,
+        }
+    }
+}
+
+/// Reads the certificate and its key again, for the connections to come. If they are wrong the old ones stay.
+priv fn worker_renew(hub: Hub, s: Settings) needs { std.sys.Fs, std.sys.Stdio } {
+    let servers: Vec<tls.TlsServer> = Vec.new_linear()
+    if main_identity(s, mut servers) {
+        hub.tls.with { mut old => std.mem.swap(mut old, mut servers) }
+        std.sys.Stdio.eprintln("clot: using the new ${s.cert}")
+    } else {
+        std.sys.Stdio.eprintln("clot: the old certificate stays in use")
+    }
+    servers.drain_with { move x => x.close() }
 }
 
 /// Runs what the events of this turn left to do. Queued, not nested, so pipelining cannot grow the stack.
@@ -548,7 +594,7 @@ priv fn worker_close(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, st
     // Answers now carry `Connection: close`, so nothing below can start another fetch.
     w.stopping = true
     for u in 0..w.ups.len() {
-        if w.ups[u].phase is .Connecting | .Writing | .Reading { worker_fail(st, hub, mut w, u, 502) }
+        if w.ups[u].phase is .Connecting | .Writing | .Reading { worker_fail(st, hub, mut w, u, 502, "Clot is stopping") }
     }
     worker_catch_up(st, hub, mut w)
     for slot in 0..w.clients.len() { worker_close_client(mut w, slot) }
@@ -610,9 +656,7 @@ priv fn worker_event(st: Store, hub: Hub, mut w: Worker, k: u64, ev: std.sys.Pol
         return
     }
     if raw == WORKER_SIGNAL {
-        // Left unread, so it must not be watched any more.
-        std.sys.Poll.deregister(mut w.poll, hub.signal_fd) ?? ()
-        worker_stop_all(hub)
+        w.signalled = true
         return
     }
     let slot = raw & 0xffff_ffff
@@ -653,7 +697,8 @@ priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.N
             if until > w.now_ms {
                 w.timers.set(worker_origin_timer(slot), .Some(until))
             } else {
-                worker_fail(st, hub, mut w, slot, 504)
+                let why = if w.ups[slot].phase is .Connecting { "the origin did not accept the connection in time" } else { "the origin was silent for too long" }
+                worker_fail(st, hub, mut w, slot, 504, why)
             }
         },
         .Idle => worker_drop_idle(mut w, slot),
@@ -689,7 +734,8 @@ priv fn worker_note(st: Store, hub: Hub, mut w: Worker, n: Note) needs { std.sys
         worker_fetch(st, hub, mut w, slot, head, end, .Pass)
     } else if n.status == 0 || n.status == WORKER_TURNED_AWAY {
         if n.status != 0 { w.clients[slot].turned_away = true }
-        worker_lookup(st, hub, mut w, slot, head, end)
+        let asked = asked_of(w.clients[slot].rx.view_of()[w.clients[slot].at..], head, w.s)
+        worker_lookup(st, hub, mut w, slot, head, end, asked)
         w.again.push(slot)
     } else {
         let o = Shared.new(error_object(n.status, w.now_ms))
@@ -777,7 +823,7 @@ priv fn worker_watch_origin(st: Store, hub: Hub, mut w: Worker, u: u64, want: Wa
     let fd = w.ups[u].fd
     let token = worker_token(WORKER_ORIGIN, u, w.ups[u].gen)
     let ok = worker_watch(mut w.poll, fd, token, mut w.ups[u].watch, want)
-    if !ok { worker_fail(st, hub, mut w, u, 502) }
+    if !ok { worker_fail(st, hub, mut w, u, 502, "the system cannot watch the connection to the origin") }
 }
 
 /// Watches an origin for what its fetch can do now. The last thing a caller does, too.
@@ -1274,15 +1320,16 @@ priv fn worker_secure(mut c: Client, end: u64) -> http.HeadStep {
 
 priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
     let at = w.clients[slot].at
-    match route_of(w.clients[slot].rx.view_of()[at..], head, w.s) {
-        .Cached => worker_lookup(st, hub, mut w, slot, head, end),
+    let asked = asked_of(w.clients[slot].rx.view_of()[at..], head, w.s)
+    match asked.route {
+        .Cached => worker_lookup(st, hub, mut w, slot, head, end, asked),
         .Refused(status) => worker_refuse(mut w, slot, status),
         .Direct => if !head.chunked && head.content_length == 0 {
             worker_fetch(st, hub, mut w, slot, head, end, .Pass)
         } else if head.content_length > w.s.max_body {
             worker_refuse(mut w, slot, 413)
         } else if w.uploading + head.content_length > w.max_buffered {
-            worker_bump(hub.counts[w.id].value.errors)
+            worker_no_room(hub, mut w, slot, head, "no memory left for its body")
             worker_refuse(mut w, slot, 503)
         } else {
             let whole_ms = w.s.origin_ms
@@ -1306,7 +1353,7 @@ priv fn worker_body(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.Re
     let step = worker_take_body(mut w.clients[slot], head, w.s.max_body)
     worker_weigh_body(mut w, slot)
     if w.uploading > w.max_buffered {
-        worker_bump(hub.counts[w.id].value.errors)
+        worker_no_room(hub, mut w, slot, head, "no memory left for its body")
         worker_refuse(mut w, slot, 503)
         return
     }
@@ -1345,9 +1392,9 @@ priv fn worker_take_body(mut c: Client, head: http.RequestHead, max: u64) -> Wor
 }
 
 /// Asks the store, and does what it says.
-priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, asked: Asked) needs { std.sys.Net, std.sys.Poll } {
     let keep = worker_keeps(w, head)
-    match worker_find(st, mut w, slot, head) {
+    match worker_find(st, mut w, slot, head, asked) {
         .Fresh(o) => {
             worker_bump(hub.counts[w.id].value.hits)
             let sent = worker_answer(mut w, slot, o, .Hit, .Some(head), keep)
@@ -1369,13 +1416,13 @@ priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.
 }
 
 /// Leaves the key in `w.key`.
-priv fn worker_find(st: Store, mut w: Worker, slot: u64, head: http.RequestHead) -> Found {
+priv fn worker_find(st: Store, mut w: Worker, slot: u64, head: http.RequestHead, asked: Asked) -> Found {
     let me = worker_waiter(w, slot)
     let now = w.now_ms
     w.key.clear()
     let rx = w.clients[slot].rx.view_of()[w.clients[slot].at..]
-    write_key(mut w.key, rx, head)
-    st.find(w.key.view_of(), rx, head, me, now)
+    write_key(mut w.key, rx, head, asked.host)
+    st.find(w.key.view_of(), asked, rx, head, me, now)
 }
 
 priv fn worker_waiter(w: Worker, slot: u64) -> Waiter {
@@ -1384,6 +1431,12 @@ priv fn worker_waiter(w: Worker, slot: u64) -> Waiter {
 
 /// HTTP/1.0 clients always get a close.
 priv fn worker_keeps(w: Worker, head: http.RequestHead) -> bool { head.keep_alive && head.minor >= 1 && !w.stopping }
+
+/// Counts and logs the 503 of a client's request.
+priv fn worker_no_room(hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, why: str) {
+    worker_bump(hub.counts[w.id].value.errors)
+    w.log.failed(w.now_ms, 503, w.clients[slot].rx.view_of()[w.clients[slot].at..], head, why)
+}
 
 priv fn worker_bump(a: Atomic<u64>) { let _ = a.fetch_add(1, std.sync.Ordering.Relaxed) }
 priv fn worker_count(a: Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
@@ -1698,7 +1751,7 @@ priv fn worker_origin_deadline(mut w: Worker, u: u64, ms: u64) {
 
 /// Too many fetches or bytes in flight: ends a lead with `give_up` before it takes an origin slot.
 priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll } {
-    worker_bump(hub.counts[w.id].value.errors)
+    worker_no_room(hub, mut w, slot, head, if w.buffered > w.max_buffered { "no memory left for the answer" } else { "too many requests to the origin at once" })
     if !(kind is .Pass) {
         let waiting = st.give_up(w.key.view_of(), w.now_ms)
         worker_post(hub, mut w, waiting, 503)
@@ -1797,7 +1850,7 @@ priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.
         Result.Err(_) => -1,
     }
     if fd < 0 {
-        worker_fail(st, hub, mut w, u, 502)
+        worker_fail(st, hub, mut w, u, 502, "cannot connect to the origin")
         return
     }
     let connect_ms = w.s.connect_ms
@@ -1829,7 +1882,7 @@ priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std
     } catch { std.sys.IoError { .. } => false }
     let _ = std.os.into_raw(move f)
     if !ok {
-        worker_fail(st, hub, mut w, u, 502)
+        worker_fail(st, hub, mut w, u, 502, "cannot connect to the origin")
         return
     }
     let origin_ms = w.s.origin_ms
@@ -1889,7 +1942,7 @@ priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.s
     loop {
         let step = worker_feed(mut w.ups[u])
         if step is .Bad {
-            worker_fail(st, hub, mut w, u, 502)
+            worker_fail(st, hub, mut w, u, 502, "the answer of the origin is not valid HTTP")
             return
         }
         if w.ups[u].reading.has_head() {
@@ -1918,6 +1971,7 @@ priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.s
         if w.buffered > w.max_buffered && !(w.ups[u].kind is .Pass) {
             // No room to gather it: its own client can still have it as it comes.
             worker_bump(hub.counts[w.id].value.errors)
+            w.log.failed(w.now_ms, 503, w.ups[u].request.view_of(), w.ups[u].head, "no memory left to keep the answer")
             worker_uncache(st, hub, mut w, u, 503, false)
             worker_weigh_reply(mut w, u)
         }
@@ -2055,7 +2109,8 @@ priv fn worker_begin(mut w: Worker, slot: u64, u: u64, head: http.RequestHead) {
 priv fn worker_broken(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
     let retry = w.ups[u].reused && w.ups[u].reading.untouched() && w.ups[u].head.method is .Get | .Head | .Options
     if !retry {
-        worker_fail(st, hub, mut w, u, 502)
+        let why = if w.ups[u].reading.untouched() { "the origin closed the connection without answering" } else { "the origin closed the connection in the middle of its answer" }
+        worker_fail(st, hub, mut w, u, 502, why)
         return
     }
     let max_object = w.s.max_object
@@ -2114,10 +2169,11 @@ priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.
 }
 
 /// Ends a fetch without a whole reply: the `give_up` of a lead not ended before.
-priv fn worker_fail(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_fail(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
     let kind = w.ups[u].kind
     let client = w.ups[u].client
     worker_bump(hub.counts[w.id].value.errors)
+    w.log.failed(w.now_ms, status, w.ups[u].request.view_of(), w.ups[u].head, why)
     if !(kind is .Pass) {
         let waiting = st.give_up(w.ups[u].key.view_of(), w.now_ms)
         worker_post(hub, mut w, waiting, status)
@@ -2248,7 +2304,8 @@ priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, s
         })
     }
     w.gates.all[g].fd = fd
-    w.gates.all[g].tls.push_linear(Front.new(hub.tls[0], seed, w.gates.sip))
+    let sip = w.gates.sip
+    w.gates.all[g].tls.push_linear(hub.tls.with { servers => Front.new(servers[0], seed, sip) })
     std.crypto.Wipe.wipe_in_place(mut seed)
     worker_gate_deadline(mut w, g, WORKER_HANDSHAKE_MS)
     worker_watch_gate(mut w, g, .Read)
@@ -2400,6 +2457,7 @@ priv fn worker_open_stream(hub: Hub, mut w: Worker, g: u64, id: u32) {
     w.gates.all[g].shaken = true
     if w.gates.streams >= WORKER_MAX_STREAMS {
         worker_bump(hub.counts[w.id].value.errors)
+        w.log.say(w.now_ms, "refused a request: too many HTTP/2 streams")
         worker_end_stream(mut w.gates, g, id, false)
         return
     }

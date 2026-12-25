@@ -65,7 +65,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
 
 Open <https://localhost:8443>. The browser warns you, because nobody signed this certificate. Without `CA:FALSE` Clot refuses it.
 
-- Clot reads the files only when it starts, and doesn't check their dates. Restart it after you renew the certificate; this empties the cache.
+- After you renew the certificate, tell Clot with `kill -HUP`: new connections get the new one, and the cache stays. If the files are wrong it says so and keeps the old one. It doesn't check their dates.
 - A client that sends an IP address as the TLS server name is refused, as the standard asks. Browsers and curl don't; `wrk` does, so give it a host name.
 - The plain HTTP port stays open. To hide it, use `--listen 127.0.0.1:8080`.
 - Your site gets `X-Forwarded-Proto: https` with every HTTPS request, and can redirect the others.
@@ -86,41 +86,52 @@ Open <https://localhost:8443>. The browser warns you, because nobody signed this
 | A page that stops with a network error | Your site stopped in the middle of an answer. Clot cuts the connection so that nobody takes a part for the whole |
 | `X-Cache: STALE` | The page has expired. Clot is renewing it, or your site is not answering |
 
-Clot writes no log: `errors` in `/stats` counts failed requests. Don't start two Clots on the same port: visitors would reach one or the other at random.
+Each error is a line on stderr, without the query of the page, which could hold a secret:
+
+```
+clot: 502 GET example.com/news: cannot connect to the origin
+```
+
+After ten in a second each thread only says how many more there were. `errors` in `/stats` counts them all. Don't start two Clots on the same port: visitors would reach one or the other at random.
 
 ## Speed
 
-Clot, nginx 1.31.11 with `proxy_cache`, Varnish 9.1.1 and [Vinyl Cache](https://vinyl-cache.org) 9.1.1 on a Ryzen 7 9800X3D under WSL2: four CPUs for the server, two for HTTP/2, twelve for the clients ([`wrk`](https://github.com/wg/wrk) and `h2load`), every page already in the cache. Medians of four rounds; Vinyl Cache has no TLS of its own.
+Clot, nginx 1.31.11 with `proxy_cache`, Varnish 9.1.1 and [Vinyl Cache](https://vinyl-cache.org) 9.1.1 on a Ryzen 7 9800X3D under WSL2: four CPUs for the server, two for HTTP/2, one for new HTTPS connections, twelve for the clients ([`wrk`](https://github.com/wg/wrk) and `h2load`), every page already in the cache. Medians of four rounds of five seconds; Vinyl Cache has no TLS of its own.
 
 Requests per second, more is better:
 
 | | Clot | nginx | Varnish | Vinyl Cache |
 |---|---:|---:|---:|---:|
-| 200 bytes | **237,494** | 56,053 | 81,994 | 83,358 |
-| 20 KB | **223,065** | 55,222 | 82,147 | 80,921 |
-| 200 KB | **91,721** | 39,906 | 53,081 | 52,767 |
-| 20 KB, 10,000 different pages | **201,854** | 53,683 | 79,893 | 79,931 |
-| 20 KB, a new connection each time | **115,883** | 41,522 | 50,952 | 51,965 |
-| 20 KB, only 16 connections | 96,407 | **99,805** | 60,869 | 61,794 |
-| 20 KB, HTTPS | **175,953** | 58,374 | 52,051 | – |
-| 20 KB, HTTP/2 over HTTPS | **153,867** | 73,057 | 14,529 | – |
+| 200 bytes | **238,894** | 53,952 | 77,778 | 78,576 |
+| 20 KB | **200,606** | 52,590 | 76,912 | 77,099 |
+| 200 KB | **85,983** | 38,339 | 49,843 | 50,314 |
+| 20 KB, 10,000 different pages | **189,419** | 52,492 | 75,993 | 76,878 |
+| 20 KB, a new connection each time | **107,028** | 39,134 | 47,462 | 48,113 |
+| 20 KB, only 16 connections | **94,376** | 82,268 | 61,087 | 60,849 |
+| 20 KB, HTTPS | **172,284** | 55,845 | 48,893 | – |
+| 20 KB, a new HTTPS connection each time | **2,880** | 2,037 | 2,006 | – |
+| 20 KB, HTTP/2 over HTTPS | **136,467** | 70,031 | 14,465 | – |
 
 The slowest 1% of the answers take at least this many milliseconds, less is better:
 
 | | Clot | nginx | Varnish | Vinyl Cache |
 |---|---:|---:|---:|---:|
-| 200 bytes | **2.4** | 8.5 | 11.9 | 12.1 |
-| 20 KB | **2.7** | 7.6 | 12.2 | 12.3 |
-| 200 KB | **5.7** | 13.9 | 16.5 | 18.9 |
-| 20 KB, 10,000 different pages | **2.8** | 7.8 | 12.4 | 13.1 |
-| 20 KB, a new connection each time | **6.3** | 19.7 | 11.1 | 10.3 |
-| 20 KB, only 16 connections | **0.3** | 0.4 | 0.4 | 0.4 |
-| 20 KB, HTTPS | **4.4** | 8.0 | 19.1 | – |
-| 20 KB, HTTP/2 over HTTPS | **11.4** | 18.6 | 178.1 | – |
+| 200 bytes | **4.3** | 12.4 | 22.1 | 19.1 |
+| 20 KB | **4.6** | 12.4 | 32.3 | 22.3 |
+| 200 KB | **7.0** | 16.0 | 27.9 | 28.9 |
+| 20 KB, 10,000 different pages | **6.2** | 11.0 | 38.6 | 29.2 |
+| 20 KB, a new connection each time | **8.4** | 21.6 | 14.2 | 14.1 |
+| 20 KB, only 16 connections | **0.4** | 0.9 | 0.6 | 0.6 |
+| 20 KB, HTTPS | **8.3** | 13.4 | 29.8 | – |
+| 20 KB, a new HTTPS connection each time | 76.6 | **32.8** | 86.3 | – |
+| 20 KB, HTTP/2 over HTTPS | **10.2** | 24.0 | 154.1 | – |
 
-With only 16 connections nginx answers a few more requests, with 3.9 cores against 2.2. For the 10,000 pages (200 MB) Clot takes 211 MB of memory, nginx 277, Varnish 405 and Vinyl Cache 398. Each of them runs in a container, all on one private loopback; `bench/run.py` lists everything that favours or hurts each of them.
+- With only 16 connections Clot and nginx are close, and nginx was ahead in other runs. It used 3.7 cores there, Clot 2.2.
+- nginx lets a client that comes back resume its TLS session, which Clot cannot do yet. That saves the clients work: with four CPUs for the server, nginx opened 4,300 HTTPS connections per second and Clot 2,900.
+- For the 10,000 pages (200 MB) Clot takes 213 MB of memory, nginx 276, Varnish 407 and Vinyl Cache 399.
+- Each of them runs in a container, all on one private loopback; `bench/run.py` lists everything that favours or hurts each of them.
 
-Clot can also be built for how it runs, which gave 3% to 8% more requests here in all but the 16-connection test:
+Clot can also be built for how it runs, which gave up to 8% more requests here:
 
 ```sh
 python3 bench/pgo.py    # builds ./clot, in a minute or two
@@ -130,7 +141,7 @@ The other three do far more than Clot, and a loopback benchmark is not your site
 
 ```sh
 python3 bench/run.py --help    # the images it needs, and how to build them
-python3 bench/run.py
+python3 bench/run.py --seconds 5
 ```
 
 ## Work on it
@@ -148,6 +159,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
 | `src/front.blood` | TLS and HTTP/2, without a socket |
+| `src/log.blood` | What went wrong, for stderr |
 | `src/worker.blood` | One event loop per thread |
 
 ## License

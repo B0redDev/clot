@@ -6,6 +6,7 @@ Arguments, if any, choose the checks: those with one of them in their name.
 
 import json
 import os
+import random
 import resource
 import signal
 import socket
@@ -31,8 +32,14 @@ Response = namedtuple("Response", "status headers body")
 
 
 def free_port():
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return s.getsockname()[1]
+    # below the ports that outgoing connections get: one of theirs could be taken again before Clot listens
+    while True:
+        port = random.randrange(20_000, 32_000)
+        try:
+            socket.create_server(("127.0.0.1", port)).close()
+            return port
+        except OSError:
+            continue
 
 
 def url(path, **params):
@@ -205,9 +212,12 @@ class Clot:
                     assert time.monotonic() < deadline, f"clot does not listen on {port}: {self.tail()}"
                     time.sleep(0.02)
 
+    def said(self):
+        # by position: Clot writes where this descriptor points
+        return os.pread(self.log.fileno(), 1 << 24, 0).decode(errors="replace")
+
     def tail(self):
-        self.log.seek(0)
-        return self.log.read()[-500:].decode(errors="replace").strip()
+        return self.said()[-500:].strip()
 
     def stop(self):
         if self.proc:
@@ -245,6 +255,13 @@ def count(path):
     with Client(origin.port) as c:
         c.send(request("/_count?path=" + quote(path)))
         return int(c.response().body)
+
+
+def eventually(true, what):
+    deadline = time.monotonic() + 3
+    while not true():
+        assert time.monotonic() < deadline, f"no {what}"
+        time.sleep(0.02)
 
 
 def admin(target, method="POST", headers=()):
@@ -849,6 +866,24 @@ def origin_silent():
     eq(count("/silent"), 1, "origin requests")
 
 
+def errors_are_logged():
+    get("/logged?token=secret", port=down.port)
+    line = f"clot: 502 GET {HOST}/logged: cannot connect to the origin\n"
+    eventually(lambda: line in down.said(), "a line for the error")
+    before = len(down.said())
+    for i in range(200):
+        get(f"/flood{i}", port=down.port)
+    time.sleep(1.1)
+    # both workers have a turn, which is when they tell
+    for _ in range(20):
+        get("/last", port=down.port)
+    eventually(lambda: "more error" in down.said()[before:], "how many errors were left out")
+    said = down.said()[before:]
+    # two workers, ten lines a second each
+    assert said.count("/flood") < 200, "every error of the flood got a line"
+    assert "secret" not in down.said(), "a query reached the log"
+
+
 def kept_alive_connection_closed():
     before = origin.drops
     for i in range(20):
@@ -1216,6 +1251,31 @@ def largest_uploads():
         server.stop()
 
 
+def renewed_certificate():
+    folder = Path(cert).parent
+    target = url("/renewed", h=FRESH)
+    with Client() as early:
+        early.send(request(target))
+        cached(early.response(), "MISS", "before")
+        old = Path(cert).read_bytes()
+        make_certificate(folder)
+        new = Path(cert).read_bytes(), Path(key).read_bytes()
+        assert new[0] != old, "openssl made the same certificate twice"
+        clot.proc.send_signal(signal.SIGHUP)
+        eventually(lambda: "clot: using the new" in clot.said(), "word of the new certificate")
+        # Client trusts nothing but what is in `cert` now
+        cached(get(target), "HIT", "a new connection, with the cache as it was")
+        early.send(request(target))
+        cached(early.response(), "HIT", "a connection from before")
+        for broken in (b"nonsense", b""):
+            Path(key).write_bytes(broken)
+            seen = clot.said().count("the old certificate stays in use")
+            clot.proc.send_signal(signal.SIGHUP)
+            eventually(lambda: clot.said().count("the old certificate stays in use") > seen, "word of the bad key")
+            cached(get(target), "HIT", f"after a key that says {broken}")
+        Path(key).write_bytes(new[1])
+
+
 def wrong_protocol_on_the_tls_port():
     hello = b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + noise(0, 506)
     for what, data in (
@@ -1541,6 +1601,7 @@ def main():
             ("If-None-Match gives 304", conditional_requests),
             ("origin down gives 502", origin_down),
             ("silent origin gives 504", origin_silent),
+            ("errors are logged, but not all of a flood", errors_are_logged),
             ("closed kept-alive connection is retried", kept_alive_connection_closed),
             ("purge and purge-all", purging),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],
@@ -1560,6 +1621,7 @@ def main():
         secure_checks = [
             ("TLS: miss, hit, keep-alive, POST", tls_requests),
             ("TLS: the client does not choose X-Forwarded-Proto", tls_forwarded_proto),
+            ("TLS: a certificate renewed on SIGHUP", renewed_certificate),
             ("TLS: other protocols on its port", wrong_protocol_on_the_tls_port),
             ("TLS: a cut body has no close_notify", tls_truncation),
             ("TLS: goodbye right after two requests", tls_half_close_after_two_requests),

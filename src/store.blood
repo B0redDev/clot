@@ -102,14 +102,12 @@ pub fn Store.close(move st: Store) {
     loose.release_atomic()
 }
 
-pub fn Store.find(st: Store, key: [u8], rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
-    // Parsed once, and outside the lock.
-    let accepted = accepted_encoding(rx, head)
+pub fn Store.find(st: Store, key: [u8], asked: Asked, rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
     let dead: Vec<Shared<Object>> = Vec.new_linear()
     let found = st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_entry(mut sh, key)
         store_expire(mut sh, i, now_ms, mut dead)
-        store_answer(mut sh, i, accepted, rx, head, waiter, now_ms)
+        store_answer(mut sh, i, asked, rx, head, waiter, now_ms)
     }
     store_release(st.loose, move dead)
     found
@@ -283,14 +281,14 @@ priv fn store_entry(mut sh: StoreShard, key: [u8]) -> u64 {
     i
 }
 
-priv fn store_answer(mut sh: StoreShard, i: u64, accepted: str, rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
+priv fn store_answer(mut sh: StoreShard, i: u64, asked: Asked, rx: [u8], head: http.RequestHead, waiter: Waiter, now_ms: u64) -> Found {
     let j = sh.slab[i].variants.len()
     // Newest first: a refresh may vary on more than the copy it did not replace.
     while j > 0 {
         j -= 1
         // `Some(fresh)` when the variant answers this request.
         let hit = sh.slab[i].variants[j].with { o =>
-            if vary_matches(o.vary, accepted, rx, head) { Option<bool>.Some(now_ms < o.fresh_until_ms) } else { Option<bool>.None }
+            if vary_matches(o.vary, asked, rx, head) { Option<bool>.Some(now_ms < o.fresh_until_ms) } else { Option<bool>.None }
         }
         if hit is .Some(fresh) {
             sh.slab[i].visited = true

@@ -54,6 +54,7 @@ NGINX_PORT, NGINX_TLS_PORT, VINYL_PORT = 18087, 18088, 18089
 #   + open_file_cache holds every file of the largest scenario open, and does not check it again
 #     during a run.
 #   + reuseport, one listener per worker: Clot has it too.
+#   + a client that connects again, as wrk does, resumes its TLS session. Blood's TLS cannot do that yet.
 #   + keepalive_requests is out of reach: the default closes a connection after 1,000 requests.
 #   - no kernel TLS, which would let sendfile work over HTTPS: it needs a kernel module loaded by root.
 #   - the official Alpine image: musl instead of glibc.
@@ -62,7 +63,7 @@ WRK_CPUS = range(4, 16)
 TTL, GRACE = "3600", "10"
 
 # name, path, body size, distinct keys, connections, new connection per request, protocol, server threads and CPUs:
-# few, so that the clients can saturate it. HTTP/2 costs them the most.
+# few, so that the clients can saturate it. HTTP/2 and handshakes cost them the most.
 SCENARIOS = [
     ("200 B hit", "/200b", 200, 1, 240, False, "http", 4),
     ("20 KB hit", "/20k", 20 * 1024, 1, 240, False, "http", 4),
@@ -71,6 +72,7 @@ SCENARIOS = [
     ("20 KB, new connection", "/20k", 20 * 1024, 1, 240, True, "http", 4),
     ("20 KB, latency at 16 connections", "/20k", 20 * 1024, 1, 16, False, "http", 4),
     ("20 KB, HTTPS", "/20k", 20 * 1024, 1, 240, False, "https", 4),
+    ("20 KB, new HTTPS connection", "/20k", 20 * 1024, 1, 240, True, "https", 1),
     ("20 KB, HTTP/2, 16 streams each", "/20k", 20 * 1024, 1, 64, False, "h2", 2),
 ]
 
@@ -378,7 +380,7 @@ def run_once(server, scenario, seconds, scripts, before_stop=lambda: None):
     server.start(tls, scripts, threads)
     try:
         fetch_all(server, path, keys, size, tls, scripts)
-        load(server, scenario, min(seconds, 2), scripts, measure=False)
+        load(server, scenario, min(seconds, 1), scripts, measure=False)
         wrk = load(server, scenario, seconds, scripts, measure=True)
         server.alive()
         memory = server.peak_mb()
@@ -523,8 +525,9 @@ def train(binary, counts, seconds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--seconds", type=int, default=10, help="length of each measured run")
+    parser.add_argument("--rounds", type=int, default=4)
+    parser.add_argument("--seconds", type=int, default=2,
+                        help="length of each measured run: 2 are enough for requests per second, the p99 needs 5")
     parser.add_argument("--only", metavar="NAME", default="", help="only the scenarios with NAME in their name")
     parser.add_argument("--servers", metavar="A,B", default=",".join(SERVERS), help="default: %(default)s")
     args = parser.parse_args()

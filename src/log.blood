@@ -1,0 +1,70 @@
+/// What went wrong, a line each for stderr: so many per second and no more.
+namespace clot
+
+priv const LOG_PER_SECOND: u64 = 10
+/// Of a host or a path.
+priv const LOG_NAME: u64 = 200
+
+pub struct Log {
+    /// Not written yet.
+    pub lines: std.bytes.Bytes
+    priv second: u64
+    /// Lines of that second.
+    priv said: u64
+    /// Errors that got none.
+    priv unsaid: u64
+}
+
+pub fn Log.new() -> Log { Log { lines: std.bytes.Bytes.new(), second: 0, said: 0, unsaid: 0 } }
+
+/// Ends a second that left errors out, if it is over. Call it now and then: nothing else tells how many they were.
+pub fn Log.turn(mut l: Log, now_ms: u64) {
+    if l.unsaid == 0 || now_ms / 1000 == l.second { return }
+    l.lines.push_str("clot: and ")
+    l.lines.push_u64(l.unsaid)
+    l.lines.push_str(if l.unsaid == 1 { " more error\n" } else { " more errors\n" })
+    l.unsaid = 0
+}
+
+/// `rx` and `head` are the request that got `status`. Its query stays out: it may hold a secret.
+pub fn Log.failed(mut l: Log, now_ms: u64, status: u16, rx: [u8], head: http.RequestHead, why: str) {
+    if !log_room(mut l, now_ms) { return }
+    let host = http.header(rx, head, "host") ?? std.bytes.Span { off: 0, len: 0 }
+    l.lines.push_str("clot: ")
+    l.lines.push_u64(status.to_u64())
+    l.lines.push_byte(' ')
+    l.lines.push_str(http.method_name(head.method))
+    l.lines.push_byte(' ')
+    log_name(mut l.lines, rx[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()])
+    log_name(mut l.lines, http.path_bytes(rx, head))
+    l.lines.push_str(": ")
+    l.lines.push_str(why)
+    l.lines.push_byte('\n')
+}
+
+pub fn Log.say(mut l: Log, now_ms: u64, what: str) {
+    if !log_room(mut l, now_ms) { return }
+    l.lines.push_str("clot: ")
+    l.lines.push_str(what)
+    l.lines.push_byte('\n')
+}
+
+priv fn log_room(mut l: Log, now_ms: u64) -> bool {
+    l.turn(now_ms)
+    if now_ms / 1000 != l.second {
+        l.second = now_ms / 1000
+        l.said = 0
+    }
+    if l.said == LOG_PER_SECOND {
+        l.unsaid += 1
+        return false
+    }
+    l.said += 1
+    true
+}
+
+/// A client wrote it, so whatever could play tricks on a terminal is a question mark.
+priv fn log_name(mut out: std.bytes.Bytes, name: [u8]) {
+    for b in name[0..std.num.min(name.len(), LOG_NAME)] { out.push_byte(if b > ' ' && b <= '~' { b } else { '?' }) }
+    if name.len() > LOG_NAME { out.push_str("...") }
+}

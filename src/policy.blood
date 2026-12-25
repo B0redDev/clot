@@ -26,40 +26,59 @@ priv struct PolicyControl {
     revalidate: bool = false,
 }
 
-pub fn route_of(rx: [u8], head: http.RequestHead, s: Settings) -> Route {
-    if head.method is .Connect | .Trace || head.upgrade { return .Refused(501) }
-    let host_len: u64 = try { http.header(rx, head, "host")?.len.to_u64() } catch {
-        std.NotFound {} => if head.minor >= 1 { return .Refused(400) } else { 0 },
+/// Everything the cache needs to know of a request, in one pass over its lines.
+pub fn asked_of(rx: [u8], head: http.RequestHead, s: Settings) -> Asked {
+    let asked = Asked { route: .Direct, host: head.authority, gzip: false, scheme: .Absent }
+    if head.method is .Connect | .Trace || head.upgrade {
+        asked.route = .Refused(501)
+        return asked
     }
     // An absolute-form target names its own authority, which the origin may not agree with.
-    let direct: bool = !(head.method is .Get | .Head) || head.chunked || head.content_length > 0
-        || host_len == 0 || head.authority.len != 0
+    let absolute = head.authority.len != 0
+    let named = absolute
+    let direct: bool = !(head.method is .Get | .Head) || head.chunked || head.content_length > 0 || absolute
     let listed: u64 = 0
-    let schemes: u64 = 0
+    let gzip_refused = false
     let at: u64 = head.headers.off.to_u64()
     let end: u64 = at + head.headers.len.to_u64()
     while policy_line(rx, at, end) is .Some(l) {
         at = l.next
-        if policy_is(rx, l, "connection") {
+        if policy_is(rx, l, "host") {
+            if !named { asked.host = std.bytes.Span { off: l.from.to_u32(), len: (l.to - l.from).to_u32() } }
+            named = true
+        } else if policy_is(rx, l, "connection") {
             listed += l.to - l.from
         } else if policy_is(rx, l, "authorization") {
             direct = true
         } else if policy_is(rx, l, "x-forwarded-proto") {
-            // Each value is its own variant, so made-up ones would push out the real ones.
-            schemes += 1
-            let value: [u8] = rx[l.from..l.to]
-            if schemes > 1 || !(std.bytes.eq(value, "http") || std.bytes.eq(value, "https")) { direct = true }
-        } else if policy_is(rx, l, "cookie") && policy_real_cookie(rx, l.from, l.to, s.ignored_cookies) {
-            direct = true
+            asked.scheme = if !(asked.scheme is .Absent) { .Other } else { policy_scheme(rx[l.from..l.to]) }
+        } else if policy_is(rx, l, "cookie") {
+            if policy_real_cookie(rx, l.from, l.to, s.ignored_cookies) { direct = true }
+        } else if policy_is(rx, l, "accept-encoding") && policy_gzip(rx, l) is .Some(taken) {
+            if taken { asked.gzip = true } else { gzip_refused = true }
         }
     }
-    if listed > POLICY_MAX_CONNECTION { return .Refused(431) }
-    if direct { .Direct } else { .Cached }
+    // One refusal outweighs any acceptance.
+    if gzip_refused { asked.gzip = false }
+    asked.route = if !named && head.minor >= 1 {
+        .Refused(400)
+    } else if listed > POLICY_MAX_CONNECTION {
+        .Refused(431)
+    } else if direct || asked.host.len == 0 || asked.scheme is .Other {
+        // Each scheme is its own variant, so made-up ones would push out the real ones.
+        .Direct
+    } else {
+        .Cached
+    }
+    asked
 }
 
-/// Appends the cache key: lowercased host, then a 0 byte, then the target as sent.
-pub fn write_key(mut key: std.bytes.Bytes, rx: [u8], head: http.RequestHead) {
-    let host: std.bytes.Span = http.header(rx, head, "host") ?? std.bytes.Span { off: 0, len: 0 }
+priv fn policy_scheme(value: [u8]) -> Scheme {
+    if std.bytes.eq(value, "https") { .Https } else if std.bytes.eq(value, "http") { .Http } else { .Other }
+}
+
+/// Appends the cache key: lowercased host, then a 0 byte, then the target as sent. `host` is `Asked.host`.
+pub fn write_key(mut key: std.bytes.Bytes, rx: [u8], head: http.RequestHead, host: std.bytes.Span) {
     let from: u64 = host.off.to_u64()
     for i in from..from + host.len.to_u64() { key.push_byte(std.text.ascii_lower(rx[i])) }
     key.push_byte(0)
@@ -228,11 +247,14 @@ pub fn error_object(status: u16, now_ms: u64) -> Object {
     }
 }
 
-/// `accepted` is `accepted_encoding(rx, head)`, parsed once by the caller and not once per variant.
-pub fn vary_matches(vary: Vec<VaryOn>, accepted: str, rx: [u8], head: http.RequestHead) -> bool {
+/// `asked` is what `asked_of` read in this request: the two names most objects vary on are answered from it.
+pub fn vary_matches(vary: Vec<VaryOn>, asked: Asked, rx: [u8], head: http.RequestHead) -> bool {
     for v in vary {
         if v.name == "accept-encoding" {
-            if accepted != v.value { return false }
+            if asked.gzip == v.value.is_empty() { return false }
+        } else if v.name == "x-forwarded-proto" && !(asked.scheme is .Other) {
+            // As `policy_vary_value` records them.
+            if v.value != (match asked.scheme { .Http => "http\n", .Https => "https\n", _ => "" }) { return false }
         } else if !policy_vary_same(rx, head, v.name, v.value) {
             return false
         }
@@ -375,23 +397,32 @@ pub fn accepted_encoding(rx: [u8], head: http.RequestHead) -> str {
     let end: u64 = at + head.headers.len.to_u64()
     while policy_line(rx, at, end) is .Some(l) {
         at = l.next
-        if !policy_is(rx, l, "accept-encoding") { continue }
-        let item: u64 = l.from
-        while item < l.to {
-            let comma: u64 = std.bytes.find_byte(rx, item, l.to, ',')
-            let semi: u64 = std.bytes.find_byte(rx, item, comma, ';')
-            let a: u64 = item
-            let b: u64 = semi
-            item = comma + 1
-            policy_trim(rx, mut a, mut b)
-            if std.bytes.eq_ignore_ascii_case(rx, a, b, "gzip") || std.bytes.eq_ignore_ascii_case(rx, a, b, "x-gzip") {
-                // One refusal outweighs any acceptance.
-                if semi < comma && !policy_weighted(rx, semi + 1, comma) { return "" }
-                gzip = true
-            }
+        if policy_is(rx, l, "accept-encoding") && policy_gzip(rx, l) is .Some(taken) {
+            if !taken { return "" }
+            gzip = true
         }
     }
     if gzip { "gzip" } else { "" }
+}
+
+/// Whether an `Accept-Encoding` line takes gzip: `Some(false)` when it refuses it anywhere, `None` when it does not
+/// name it.
+priv fn policy_gzip(rx: [u8], l: PolicyLine) -> Option<bool> {
+    let gzip: Option<bool> = .None
+    let item: u64 = l.from
+    while item < l.to {
+        let comma: u64 = std.bytes.find_byte(rx, item, l.to, ',')
+        let semi: u64 = std.bytes.find_byte(rx, item, comma, ';')
+        let a: u64 = item
+        let b: u64 = semi
+        item = comma + 1
+        policy_trim(rx, mut a, mut b)
+        if std.bytes.eq_ignore_ascii_case(rx, a, b, "gzip") || std.bytes.eq_ignore_ascii_case(rx, a, b, "x-gzip") {
+            if semi < comma && !policy_weighted(rx, semi + 1, comma) { return .Some(false) }
+            gzip = .Some(true)
+        }
+    }
+    gzip
 }
 
 /// Whether `rx[from..to]`, what follows the `;` of a coding, is a weight above zero.

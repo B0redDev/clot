@@ -50,9 +50,12 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
+priv fn main_run(s: Settings) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
-    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+    let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
+    // Without a certificate to renew, a closed terminal stops Clot as it stops others.
+    if s.tls_listen.is_some() { watched.push(.Hup) }
+    let watcher = std.sys.Signals.open(watched) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("clot: cannot watch signals")
             return 1
@@ -62,12 +65,12 @@ priv fn main_run(s: Settings) -> u8 needs { std.sys.Signals, std.sys.Fs, std.sys
         .Some(fd) => fd.raw_fd(),
         .None => -1,
     }
-    let code = main_serve(s, signal_fd)
+    let code = main_serve(s, watcher, signal_fd)
     watcher.close() ?? ()
     code
 }
 
-priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
+priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, WorkerSockets } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
@@ -92,7 +95,7 @@ priv fn main_serve(s: Settings, signal_fd: i32) -> u8 needs { std.sys.Fs, std.sy
         },
     }
     let hub = Hub.open(workers, signal_fd, share - max_fetches, max_fetches, move server)
-    let codes: Vec<u8> = std.tasks.run_workers(workers, { id => run_worker(st, hub, s, id) })
+    let codes: Vec<u8> = std.tasks.run_workers(workers, { id => run_worker(st, hub, s, signals, id) })
     hub.close()
     st.close()
     for code in codes {

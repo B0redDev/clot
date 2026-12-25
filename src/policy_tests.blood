@@ -15,7 +15,7 @@ priv fn policy_test_settings() -> Settings {
 }
 
 priv fn policy_test_route(rx: str) -> Route fails { std.NotFound } {
-    route_of(rx, policy_test_head(rx)?, policy_test_settings())
+    asked_of(rx, policy_test_head(rx)?, policy_test_settings()).route
 }
 
 /// A `GET` with `extra` header lines, each ended by CRLF.
@@ -55,7 +55,7 @@ priv fn policy_test_written(o: Object, from: Source, keep_alive: bool, form: For
 
 priv fn policy_test_matches(o: Object, rx: str) -> bool fails { std.NotFound } {
     let head = policy_test_head(rx)?
-    vary_matches(o.vary, accepted_encoding(rx, head), rx, head)
+    vary_matches(o.vary, asked_of(rx, head, policy_test_settings()), rx, head)
 }
 
 priv fn policy_test_unchanged(o: Object, rx: str) -> bool fails { std.NotFound } {
@@ -115,6 +115,25 @@ test "policy: only a plain X-Forwarded-Proto can pick a cached variant" {
     assert policy_test_route(policy_test_get("X-Forwarded-Proto: https\r\nX-Forwarded-Proto: https\r\n"))? == .Direct
 }
 
+test "policy: one pass reads what a search for each header finds" {
+    let sent: [str; 12] = [
+        "", "Accept-Encoding: gzip\r\n", "accept-encoding: br\r\nAccept-Encoding: x-gzip;q=0.1\r\n",
+        "Accept-Encoding: gzip\r\nAccept-Encoding: gzip;q=0\r\n", "Accept-Encoding: gzip;q=0\r\nAccept-Encoding: gzip\r\n",
+        "Accept-Encoding: gzip;q=0, gzip\r\n", "Accept-Encoding:\r\n", "Accept-Encoding: gzipped, br;q=1\r\n",
+        "X-Host: b\r\nHosts: c\r\n", "Accept: gzip\r\n", "Cookie: _ga=1\r\nAccept-Encoding: deflate, GZIP\r\n", "Accept-Encoding: *\r\n",
+    ]
+    for start in ["GET /p HTTP/1.1\r\nhOsT: \t A.b:1 \r\n", "GET http://c.test/p HTTP/1.1\r\nHost: a\r\n"] {
+        for lines in sent {
+            let rx: str = "$start$lines\r\n"
+            let head = policy_test_head(rx)?
+            let asked = asked_of(rx, head, policy_test_settings())
+            let host = http.header(rx, head, "host")?
+            assert asked.host.off == host.off && asked.host.len == host.len
+            assert asked.gzip == (accepted_encoding(rx, head) == "gzip")
+        }
+    }
+}
+
 test "policy: long Connection lists are refused" {
     let half: str = ""
     for _ in 0..128 { half.push("a") }
@@ -126,9 +145,9 @@ test "policy: long Connection lists are refused" {
 test "policy: without a Host there is no cache key" {
     let rx: str = "GET / HTTP/1.0\r\n\r\n"
     let head = policy_test_head(rx)?
-    assert route_of(rx, head, policy_test_settings()) == .Direct
+    assert asked_of(rx, head, policy_test_settings()).route == .Direct
     head.minor = 1
-    assert route_of(rx, head, policy_test_settings()) == .Refused(400)
+    assert asked_of(rx, head, policy_test_settings()).route == .Refused(400)
     assert policy_test_route("GET http://a/p HTTP/1.1\r\nHost: b\r\n\r\n")? == .Direct
 }
 
@@ -136,7 +155,8 @@ test "policy: the key lowercases the host and keeps the target as sent" {
     let rx: str = "GET /A?B=%2F HTTP/1.1\r\nHost: ExAmple.COM:81\r\n\r\n"
     let key = std.bytes.Bytes.new()
     key.push_str(">")
-    write_key(mut key, rx, policy_test_head(rx)?)
+    let head = policy_test_head(rx)?
+    write_key(mut key, rx, head, asked_of(rx, head, policy_test_settings()).host)
     assert key.to_str()? == ">example.com:81\u{0}/A?B=%2F"
 }
 
@@ -449,7 +469,7 @@ test "policy: Connection cannot keep the https mark from the origin" {
     for list in sent {
         let rx = policy_test_secured(policy_test_get("Connection: $list\r\nX-Forwarded-Proto: http\r\nX-A: 1\r\n"))?
         let head = policy_test_head(rx)?
-        assert route_of(rx, head, policy_test_settings()) == .Cached
+        assert asked_of(rx, head, policy_test_settings()).route == .Cached
         let tx = std.bytes.Bytes.new()
         write_request(mut tx, rx, head, "", false, "")
         let request: str = tx.to_str()?

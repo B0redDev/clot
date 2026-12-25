@@ -1,0 +1,40 @@
+namespace clot
+
+priv fn log_test_fail(mut l: Log, now_ms: u64, rx: str) fails { std.NotFound } {
+    l.failed(now_ms, 502, rx, policy_test_head(rx)?, "why")
+}
+
+test "log: a line names the request without its query" {
+    let l = Log.new()
+    log_test_fail(mut l, 1_000, "GET /a/b?token=secret HTTP/1.1\r\nHost: example.com:81\r\n\r\n")?
+    log_test_fail(mut l, 1_000, "POST http://b.test/c?d HTTP/1.1\r\nHost: a\r\n\r\n")?
+    log_test_fail(mut l, 1_000, "GET / HTTP/1.0\r\n\r\n")?
+    assert l.lines.to_str()? == "clot: 502 GET example.com:81/a/b: why\nclot: 502 POST b.test/c: why\nclot: 502 GET /: why\n"
+}
+
+test "log: a client writes neither control bytes nor long lines in it" {
+    let out = std.bytes.Bytes.new()
+    log_name(mut out, "a\u{1b}[2J\nb \u{e9}\u{7f}~")
+    assert out.to_str()? == "a?[2J?b????~"
+    let long: Vec<u8> = Vec.filled<u8>(LOG_NAME + 1, 'x')
+    out.clear()
+    log_name(mut out, long)
+    assert out.len() == LOG_NAME + 3
+}
+
+test "log: ten lines a second, then only how many more" {
+    let l = Log.new()
+    for _ in 0..13 { l.say(5_999, "x") }
+    l.turn(5_999)
+    assert l.lines.len() == 10 * "clot: x\n".len()
+    l.lines.clear()
+    l.turn(6_000)
+    l.turn(6_500)
+    assert l.lines.to_str()? == "clot: and 3 more errors\n"
+    l.lines.clear()
+    for _ in 0..11 { l.say(6_600, "x") }
+    l.lines.clear()
+    // Told before the next line, too, when no turn came between.
+    l.say(9_000, "y")
+    assert l.lines.to_str()? == "clot: and 1 more error\nclot: y\n"
+}
