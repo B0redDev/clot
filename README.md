@@ -90,18 +90,37 @@ Clot writes no log: `errors` in `/stats` counts failed requests. Don't start two
 
 ## Speed
 
-The first version of Clot, with plain HTTP only, against Varnish 9.1.1 on a Ryzen 7 9800X3D under WSL2: four CPUs for the server, twelve for [`wrk`](https://github.com/wg/wrk), everything already in the cache. Medians of five rounds.
+Clot, nginx 1.31.11 with `proxy_cache`, Varnish 9.1.1 and [Vinyl Cache](https://vinyl-cache.org) 9.1.1 on a Ryzen 7 9800X3D under WSL2: four CPUs for the server, twelve for the clients ([`wrk`](https://github.com/wg/wrk) and `h2load`), every page already in the cache. Medians of four rounds; Vinyl Cache has no TLS of its own.
 
-| | Clot, req/s | Varnish, req/s | Clot, p99 | Varnish, p99 |
+Requests per second, more is better:
+
+| | Clot | nginx | Varnish | Vinyl Cache |
 |---|---:|---:|---:|---:|
-| 200 bytes | 162,997 | 89,419 | 4.4 ms | 15.9 ms |
-| 20 KB | 90,072 | 62,527 | 8.6 ms | 27.8 ms |
-| 200 KB | 26,166 | 23,905 | 30.8 ms | 68.3 ms |
-| 20 KB, 10,000 different pages | 87,401 | 64,060 | 8.9 ms | 28.5 ms |
-| 20 KB, a new connection each time | 20,517 | 18,231 | 24.2 ms | 28.6 ms |
-| 20 KB, 16 connections | 15,620 | 16,613 | 1.5 ms | 1.3 ms |
+| 200 bytes | **158,464** | 54,225 | 88,073 | 89,102 |
+| 20 KB | **88,518** | 43,271 | 63,899 | 64,735 |
+| 200 KB | **25,959** | 23,101 | 23,141 | 23,408 |
+| 20 KB, 10,000 different pages | **87,759** | 41,884 | 63,675 | 64,288 |
+| 20 KB, a new connection each time | **20,311** | 17,684 | 18,324 | 18,367 |
+| 20 KB, only 16 connections | 15,665 | **17,941** | 16,493 | 16,402 |
+| 20 KB, HTTPS | **64,934** | 41,827 | 33,096 | – |
+| 20 KB, HTTP/2 over HTTPS | **112,039** | 75,215 | 26,208 | – |
 
-Varnish does far more than Clot, and a loopback benchmark is not your site. Measure your own:
+The slowest 1% of the answers take at least this many milliseconds, less is better:
+
+| | Clot | nginx | Varnish | Vinyl Cache |
+|---|---:|---:|---:|---:|
+| 200 bytes | **4.3** | 7.9 | 16.4 | 16.4 |
+| 20 KB | **8.7** | 9.0 | 26.3 | 26.6 |
+| 200 KB | **34.0** | 79.4 | 73.8 | 72.0 |
+| 20 KB, 10,000 different pages | **8.8** | 9.5 | 28.0 | 27.9 |
+| 20 KB, a new connection each time | 27.0 | 33.2 | 28.8 | **26.4** |
+| 20 KB, only 16 connections | 1.5 | **1.0** | 1.4 | 1.4 |
+| 20 KB, HTTPS | **11.8** | 13.4 | 49.4 | – |
+| 20 KB, HTTP/2 over HTTPS | **11.0** | 15.1 | 100.9 | – |
+
+Clot is last with only 16 connections, though it uses the least CPU there: half a core, against 0.8 to 1.5. For the 10,000 pages (200 MB) it takes 212 MB of memory, nginx 276, Varnish 409 and Vinyl Cache 402. The three rivals run in containers and Clot does not; `bench/run.py` lists everything that favours or hurts each of them.
+
+The other three do far more than Clot, and a loopback benchmark is not your site. Measure your own:
 
 ```sh
 python3 bench/run.py --help    # the images it needs, and how to build them
