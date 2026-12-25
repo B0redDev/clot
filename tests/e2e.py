@@ -659,6 +659,26 @@ def slower_than_it_expires():
     finally:
         for c in clients:
             c.sock.close()
+    # one slow reply says nothing about the next
+    time.sleep(1.1)
+    origin.release(path, 2)
+    cached(get(t), "MISS", "a second later")
+    cached(get(t), "HIT", "after it")
+
+
+def refresh_slower_than_the_timeout():
+    path = "/slow-refresh"
+    t = url(path, size=3000, noise=1, h="Cache-Control: max-age=1, stale-while-revalidate=60")
+    cached(get(t), "MISS", "first")
+    time.sleep(1.1)
+    # more than --origin-timeout in all, never silent for that long
+    origin.overrides[path] = {"gate": ["5"]}
+    cached(get(t), "STALE", "starts the refresh")
+    for _ in range(3):
+        time.sleep(0.8)
+        origin.release(path)
+    time.sleep(0.2)
+    cached(get(t), "STALE", "after the slow refresh")
 
 
 def credentials_bypass():
@@ -1350,14 +1370,15 @@ class H2:
     def frame(self, kind, flags=0, stream=0, payload=b""):
         self.client.send(struct.pack(">I", len(payload))[1:] + struct.pack(">BBI", kind, flags, stream) + payload)
 
-    def get(self, stream, target):
+    def get(self, stream, target, method="GET", headers=()):
+        """Asks for `target`; the body of any method but GET is still to be sent."""
         block = b""
-        for pair in ((":method", "GET"), (":scheme", "https"), (":authority", HOST), (":path", target)):
+        for pair in ((":method", method), (":scheme", "https"), (":authority", HOST), (":path", target), *headers):
             block += b"\0"  # a literal that is not indexed
             for text in pair:
                 assert len(text) < 127, f"{text} needs a longer length"
                 block += bytes([len(text)]) + text.encode()
-        self.frame(self.HEADERS, 0x5, stream, block)  # END_STREAM, END_HEADERS
+        self.frame(self.HEADERS, 0x5 if method == "GET" else 0x4, stream, block)  # END_HEADERS, with END_STREAM
 
     def data(self, stream, size):
         """Reads `size` bytes of the stream; more than 65,535 in all would need WINDOW_UPDATE."""
@@ -1378,6 +1399,19 @@ class H2:
 
     def reset(self, stream):
         self.frame(self.RST_STREAM, 0, stream, struct.pack(">I", 8))  # CANCEL
+
+
+def h2_expect_continue():
+    with H2() as c:
+        c.client.sock.settimeout(1)  # less than --origin-timeout, which would answer 408
+        c.get(1, "/expect", "POST", [("expect", "100-continue"), ("content-length", "5")])
+        kind = None
+        while kind != c.HEADERS:
+            head = c.client.take(9)
+            kind = head[3]
+            c.client.take(int.from_bytes(head[:3]))
+        c.frame(c.DATA, 1, 1, b"hello")
+        eq(c.data(1, 10), b"/expect 1\n", "body")
 
 
 def h2_reset_while_leading():
@@ -1497,6 +1531,7 @@ def main():
             ("failed refresh keeps the stale object", failed_refresh_keeps_stale),
             ("expiry after grace", expiry_after_grace),
             ("a page slower than it expires", slower_than_it_expires),
+            ("a refresh slower than the timeout", refresh_slower_than_the_timeout),
             ("a cut stream for an HTTP/1.0 client", http_1_0_truncation),
             ("Cookie and Authorization bypass", credentials_bypass),
             ("Set-Cookie and private are never shared", unshareable_never_shared),
@@ -1536,6 +1571,7 @@ def main():
             ("HTTP/2: 20 MB and 7 MB bodies", h2_large_bodies),
             ("HTTP/2: an origin that dies midway", h2_origin_dies_midway),
             ("HTTP/2: a stream reset while it leads", h2_reset_while_leading),
+            ("HTTP/2: an upload that waits for 100 Continue", h2_expect_continue),
             ("one page for HTTP/1.1, TLS and HTTP/2", one_page_for_every_protocol),
             ("TLS: SIGTERM stops the server", sigterm),
         ]

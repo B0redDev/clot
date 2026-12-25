@@ -358,7 +358,8 @@ def load(server, scenario, seconds, scripts, measure):
                     "-t", threads, "-c", str(connections), "-d", f"{seconds}s", "-s", "/bench/wrk.lua"]
     if close:
         command += ["-H", "Connection: close"]
-    command.append(f"{'http' if protocol == 'http' else 'https'}://127.0.0.1:{server.port}{path}")
+    # wrk sends the host as the TLS server name, where Clot refuses an IP address
+    command.append(f"{'http://127.0.0.1' if protocol == 'http' else 'https://localhost'}:{server.port}{path}")
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     processes.append(proc)
     usage = {}

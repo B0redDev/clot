@@ -799,6 +799,8 @@ priv fn worker_weigh_answer(mut w: Worker, slot: u64) -> bool needs { std.sys.Ne
 /// While half-sent answers keep too many objects that the cache has dropped, closes the one here that has not
 /// moved for longest. Any worker may hold what another one dropped, so each looks after every turn, and one
 /// that has none left wakes the others. `true`: it closed some.
+/// ponytail: blind to older clients of other workers, and to objects that many clients share, where closing one
+/// frees nothing. Pick by both if downloads get cut after a purge.
 priv fn worker_relieve(hub: Hub, mut w: Worker) -> bool needs { std.sys.Net } {
     let closed = false
     while w.loose.with({ sum => sum.load(std.sync.Ordering.Relaxed) }) > w.max_loose {
@@ -1858,7 +1860,11 @@ priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.s
         let endless = step is .More && w.ups[u].draft.len() > 0 && w.now_ms >= w.ups[u].began_ms + w.s.origin_ms
         // It expired on its way: stored now, it would serve its waiters one at a time.
         let late = w.ups[u].draft.len() > 0 && w.now_ms >= w.ups[u].draft[0].stale_until_ms
-        if (step is .Full || endless || late) && !(w.ups[u].kind is .Pass) { worker_uncache(st, hub, mut w, u, 0) }
+        if (step is .Full || endless || late) && !(w.ups[u].kind is .Pass) {
+            // A refresh that is only slow says nothing against the copy it was to replace.
+            let slow = w.ups[u].kind is .Refresh && !(step is .Full)
+            worker_uncache(st, hub, mut w, u, if slow { WORKER_TURNED_AWAY } else { 0 }, late)
+        }
         if step is .Done && !worker_behind(w, u) {
             worker_complete(st, hub, mut w, u)
             return
@@ -1867,7 +1873,7 @@ priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.s
         if w.buffered > w.max_buffered && !(w.ups[u].kind is .Pass) {
             // No room to gather it: its own client can still have it as it comes.
             worker_bump(hub.counts[w.id].value.errors)
-            worker_uncache(st, hub, mut w, u, 503)
+            worker_uncache(st, hub, mut w, u, 503, false)
             worker_weigh_reply(mut w, u)
         }
         if w.ups[u].draft.len() > 0 && !worker_stream(mut w, u) { return }
@@ -1909,15 +1915,15 @@ priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys
     let failed = status >= 500 || status == 408 || status == 429
     // The origin disliked this one request, not the page.
     let turned_away = !failed && !worker_about_page(status)
-    worker_uncache(st, hub, mut w, u, if failed { status } else if turned_away { WORKER_TURNED_AWAY } else { 0 })
+    worker_uncache(st, hub, mut w, u, if failed { status } else if turned_away { WORKER_TURNED_AWAY } else { 0 }, false)
 }
 
 /// The reply is not for the cache. Ends the lead: with `skip`, or with `give_up` when `news` says that
-/// the reply tells nothing about the page. The fetch goes on as a `Pass` for the client that asked.
-priv fn worker_uncache(st: Store, hub: Hub, mut w: Worker, u: u64, news: u16) needs { std.sys.Net, std.sys.Poll } {
+/// the reply tells nothing about the page; `brief` as in `skip`. The fetch goes on as a `Pass` for the client that asked.
+priv fn worker_uncache(st: Store, hub: Hub, mut w: Worker, u: u64, news: u16, brief: bool) needs { std.sys.Net, std.sys.Poll } {
     let now = w.now_ms
     let refresh = w.ups[u].kind is .Refresh
-    let waiting = if news != 0 { st.give_up(w.ups[u].key.view_of(), now) } else { st.skip(w.ups[u].key.view_of(), refresh, now) }
+    let waiting = if news != 0 { st.give_up(w.ups[u].key.view_of(), now) } else { st.skip(w.ups[u].key.view_of(), refresh, brief, now) }
     worker_post(hub, mut w, waiting, news)
     w.ups[u].kind = .Pass
     w.ups[u].reading.set_window(WORKER_WINDOW)

@@ -66,6 +66,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
 Open <https://localhost:8443>. The browser warns you, because nobody signed this certificate. Without `CA:FALSE` Clot refuses it.
 
 - Clot reads the files only when it starts, and doesn't check their dates. Restart it after you renew the certificate; this empties the cache.
+- A client that sends an IP address as the TLS server name is refused, as the standard asks. Browsers and curl don't; `wrk` does, so give it a host name.
 - The plain HTTP port stays open. To hide it, use `--listen 127.0.0.1:8080`.
 - Your site gets `X-Forwarded-Proto: https` with every HTTPS request, and can redirect the others.
 
@@ -112,6 +113,7 @@ python3 bench/run.py
 ```sh
 blood check && blood test
 blood build clot.main -o clot && python3 tests/e2e.py
+python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 ```
 
 | File | |

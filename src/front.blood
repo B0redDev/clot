@@ -429,7 +429,10 @@ priv fn front_frames(mut f: Front, plain: [u8], mut wire: std.bytes.Bytes) -> bo
             },
             .Ok(.None) => return true,
             .Ok(.Some(ev)) => match move ev {
-                .Headers { stream, headers, end_stream } => front_request(mut f, stream, headers, end_stream),
+                .Headers { stream, headers, end_stream } => {
+                    if f.conn[0].expects_continue(stream) { f.conn[0].send_continue(stream, mut wire) ?? () }
+                    front_request(mut f, stream, headers, end_stream)
+                },
                 .Data { stream, bytes, end_stream } => front_body(mut f, stream, move bytes, end_stream, mut wire),
                 .Trailers { stream, .. } => front_body(mut f, stream, [], true, mut wire),
                 .Reset { stream, .. } => front_gone(mut f, stream),
@@ -463,7 +466,7 @@ priv fn front_request(mut f: Front, stream: u32, headers: Vec<http.H2Field>, end
     let cookies = false
     for h in headers {
         if h.named("cookie") { cookies = true; continue }
-        // The library answered `expect` itself; `te` is about this hop only.
+        // `front_frames` answered `expect`; `te` is about this hop only.
         if h.name.byte(0) == ':' || h.named("host") || h.named("te") || h.named("expect") { continue }
         front_line(mut bytes, h.name.view_of(), h.value.view_of())
     }

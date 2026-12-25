@@ -133,9 +133,10 @@ pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> 
 }
 
 /// The reply must not be stored: marks the key, ends the fetch and returns who waited. Only the
-/// reply to a `refresh` speaks for what is stored; after a miss the other variants stay.
-pub fn Store.skip(st: Store, key: [u8], refresh: bool, now_ms: u64) -> Vec<Waiter> {
-    let skip_until = now_ms.saturating_add(st.skip_ms)
+/// reply to a `refresh` speaks for what is stored; after a miss the other variants stay. `brief`: only the
+/// time it took was wrong, so the next one gets its chance soon.
+pub fn Store.skip(st: Store, key: [u8], refresh: bool, brief: bool, now_ms: u64) -> Vec<Waiter> {
+    let skip_until = now_ms.saturating_add(if brief { STORE_RETRY_MS } else { st.skip_ms })
     let dead: Vec<Shared<Object>> = Vec.new_linear()
     let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_lookup(sh, key)

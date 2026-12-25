@@ -94,7 +94,7 @@ priv struct StoreTestTally {
 priv fn store_test_end(st: Store, key: str, n: u32, mut woken: Vec<u32>) {
     let now_ms = n.to_u64()
     let waiters = if n % 11 == 0 {
-        st.skip(key, true, now_ms)
+        st.skip(key, true, false, now_ms)
     } else if n % 3 == 0 {
         st.give_up(key, now_ms)
     } else {
@@ -190,7 +190,7 @@ test "fill, skip and give_up each return their waiters once" {
 
         assert store_test_ask(st, "a", "", 200, 6) == "lead"
         assert store_test_ask(st, "a", "", 200, 7) == "queued"
-        let skipped = st.skip("a", false, 200)
+        let skipped = st.skip("a", false, false, 200)
         assert skipped.len() == 1 && skipped[0].slot == 7
         st.close()
     }
@@ -267,7 +267,7 @@ test "an uncacheable key is skipped until the mark expires" {
     provide { std.sys.Host } {
         let st = store_test_open(100_000)?
         assert store_test_ask(st, "a", "", 0) == "lead"
-        let _ = st.skip("a", false, 0)
+        let _ = st.skip("a", false, false, 0)
         assert store_test_ask(st, "a", "", 99) == "skip"
         assert store_test_ask(st, "a", "", 100) == "lead"
         st.close()
@@ -280,7 +280,7 @@ test "an uncacheable refresh drops the stale object" {
         assert store_test_ask(st, "a", "", 0) == "lead"
         let _ = store_test_fill(st, "a", 200)
         assert store_test_ask(st, "a", "", 150) == "stale 200 lead"
-        let _ = st.skip("a", true, 150)
+        let _ = st.skip("a", true, false, 150)
         assert store_test_ask(st, "a", "", 150) == "skip"
         assert st.totals().objects == 0
         assert store_test_ask(st, "a", "", 250) == "lead"
@@ -294,7 +294,7 @@ test "an uncacheable miss leaves the other variants" {
         assert store_test_ask(st, "a", "1", 0) == "lead"
         let _ = store_test_fill(st, "a", 201, "1")
         assert store_test_ask(st, "a", "2", 0) == "lead"
-        let _ = st.skip("a", false, 50)
+        let _ = st.skip("a", false, false, 50)
         assert store_test_ask(st, "a", "1", 50) == "fresh 201"
         assert store_test_ask(st, "a", "2", 50) == "skip"
         assert st.totals().objects == 1
@@ -366,7 +366,7 @@ test "bytes are counted per object and return to zero after purge_all" {
         assert store_test_ask(st, "b", "2", 0) == "lead"
         let _ = store_test_fill(st, "b", 200, "2")
         assert store_test_ask(st, "c", "", 0) == "lead"
-        let _ = st.skip("c", false, 0)
+        let _ = st.skip("c", false, false, 0)
         st.purge_all()
         let t = st.totals()
         assert t.objects == 0 && t.bytes == 0
@@ -407,7 +407,7 @@ test "skip after a purge during the fetch leaves no mark" {
         assert store_test_ask(st, "a", "", 0) == "lead"
         assert store_test_ask(st, "a", "", 0, 1) == "queued"
         let _ = st.purge("a")
-        let waiters = st.skip("a", false, 0)
+        let waiters = st.skip("a", false, false, 0)
         assert waiters.len() == 1 && waiters[0].slot == 1
         assert st.totals().bytes == 0
         assert store_test_ask(st, "a", "", 0) == "lead"
