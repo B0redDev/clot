@@ -4,7 +4,7 @@ Clot is experimental and nobody has audited it, nor the TLS of [Blood](https://g
 
 ## Report a vulnerability
 
-Open an [issue](https://github.com/B0redDev/clot/issues) that says only that you found one and how to reach you, without any detail of it. You get an answer there, and a private place for the rest.
+[Report it privately](https://github.com/B0redDev/clot/security/advisories/new) on GitHub, not in an issue: only you and the maintainer see it.
 
 What counts most here: one visitor getting a page made for another, a page put into the cache by somebody who should not be able to, requests that Clot and the site behind it read differently, memory errors, and anything a client can send that stops Clot.
 
