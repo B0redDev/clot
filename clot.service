@@ -1,5 +1,5 @@
 # cp clot /usr/local/bin/ && cp clot.service /etc/systemd/system/
-# echo 'CLOT_ARGS=--origin 127.0.0.1:8000 --listen 0.0.0.0:80' > /etc/default/clot
+# printf 'origin 127.0.0.1:8000\nlisten 0.0.0.0:80\n' > /etc/clot.conf
 # systemctl enable --now clot
 
 [Unit]
@@ -10,9 +10,9 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-EnvironmentFile=/etc/default/clot
-ExecStart=/usr/local/bin/clot $CLOT_ARGS
-# reads a renewed certificate and changed rules
+ExecStart=/usr/local/bin/clot --config /etc/clot.conf
+# reads the file and the certificate again, unless there is a mistake: then the reload fails and says which
+ExecReload=/usr/local/bin/clot --config /etc/clot.conf --check
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=100ms

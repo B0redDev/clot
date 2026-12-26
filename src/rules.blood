@@ -1,4 +1,5 @@
-/// The rules file: which requests skip the cache, what they tell the origin and how long its answers last.
+/// The configuration file: settings, which are the flags without their dashes, and rules, which say what requests
+/// skip the cache, what they tell the origin and how long its answers last.
 ///
 /// Conditions read the request as the visitor sent it, whatever the rules before them did, so only two things
 /// depend on the order: the last `set` of a header and the last `ttl` win, and `pass` ends the reading.
@@ -7,7 +8,7 @@ namespace clot
 priv const RULES_NONE: u64 = std.u64.MAX
 priv const RULES_MOST: u64 = 1_024
 priv const RULES_ABOUT: str = "a condition is about path, host, method, header, cookie, query or status"
-priv const RULES_DO: str = "an action is pass, set, unset, drop-query, ttl or ttl-from"
+priv const RULES_DO: str = "this is no setting, and an action is pass, set, unset, drop-query, ttl or ttl-from"
 
 /// `line` counts from 1.
 pub struct BadRule {
@@ -63,7 +64,8 @@ pub fn Rules.idle(r: Rules) -> bool { r.asking.is_empty() }
 
 // ---- the file
 
-pub fn Rules.parse(text: str) -> Rules fails { BadRule } {
+/// Puts the settings into `s` and answers the rules.
+pub fn Rules.parse(text: str, mut s: Settings) -> Rules fails { BadRule } {
     let r = Rules.none()
     let seen: Vec<str> = []
     let line: u64 = 0
@@ -71,6 +73,11 @@ pub fn Rules.parse(text: str) -> Rules fails { BadRule } {
         line += 1
         let words = rules_words(raw, line)?
         if words.is_empty() { continue }
+        if main_knows(words[0]) {
+            if words.len() != 2 { fail BadRule { line, text: "${words[0]} wants one value" } }
+            main_set(mut s, words[0], words[1]) catch { BadFlag { text: wrong } => fail BadRule { line, text: wrong } }
+            continue
+        }
         let rule = rules_rule(words, line)?
         if rule.act is .Ttl | .TtlFrom {
             r.answering.push(move rule)

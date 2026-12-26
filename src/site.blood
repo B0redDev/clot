@@ -5,23 +5,27 @@ priv const SITE_AGAIN_MS: u64 = 10_000
 /// How long the finder may miss that Clot is stopping.
 priv const SITE_NAP_MS: i64 = 200
 
-pub struct Site {
+priv struct SitePlace {
     /// Empty when it was given as an address.
-    pub host: str
-    priv port: u16
-    /// Never empty.
-    priv addrs: Mutex<Vec<std.sys.SocketAddr>>
-    /// Changes with them: a connection of another era may lead to somebody else by now.
+    host: str
+    port: u16
+    /// Never empty. Those of the place before, until `host` is found.
+    addrs: Vec<std.sys.SocketAddr>
+}
+
+pub struct Site {
+    priv place: Mutex<SitePlace>
+    /// Changes with the addresses: a connection of another era may lead to somebody else by now.
     pub era: Atomic<u64>
 }
 
 pub fn Site.open(s: Settings, move addrs: Vec<std.sys.SocketAddr>) -> Site {
-    Site { host: s.origin_host.clone(), port: s.origin.port(), addrs: Mutex.new(move addrs), era: Atomic.new<u64>(0) }
+    Site { place: Mutex.new(SitePlace { host: s.origin_host.clone(), port: s.origin.port(), addrs }), era: Atomic.new<u64>(0) }
 }
 
 pub fn Site.close(move site: Site) {
-    let Site { addrs, .. } = move site
-    let _ = Mutex.into_inner(move addrs)
+    let Site { place, .. } = move site
+    let _ = Mutex.into_inner(move place)
 }
 
 /// The addresses of `host`, in the order to try them. None when it cannot be found.
@@ -32,18 +36,29 @@ pub fn site_find(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sy
 
 /// The address whose turn is `at`, and how many there are.
 pub fn Site.pick(site: Site, at: u64) -> (std.sys.SocketAddr, u64) {
-    site.addrs.with { all => (all[at % all.len()], all.len()) }
+    site.place.with { p => (p.addrs[at % p.addrs.len()], p.addrs.len()) }
 }
 
-/// Resolvers answer in any order, so only other addresses make another era.
-pub fn Site.move_to(site: Site, move fresh: Vec<std.sys.SocketAddr>) {
-    let moved = site.addrs.with { mut all =>
-        let a = all.clone()
+/// Sends the requests to come where `s` says. For a name that is once `watch` has found it.
+pub fn Site.point(site: Site, s: Settings) {
+    site.place.with { mut p =>
+        p.host = s.origin_host.clone()
+        p.port = s.origin.port()
+    }
+    if s.origin_host.is_empty() { site.move_to(s.origin_host, s.origin.port(), [s.origin]) }
+}
+
+/// The addresses of `host`, unless the site is another by now. Resolvers answer in any order, so only other
+/// addresses make another era.
+pub fn Site.move_to(site: Site, host: str, port: u16, move fresh: Vec<std.sys.SocketAddr>) {
+    let moved = site.place.with { mut p =>
+        if p.host != host || p.port != port { return false }
+        let a = p.addrs.clone()
         let b = fresh.clone()
         a.sort()
         b.sort()
         if a == b { return false }
-        std.mem.swap(mut all, mut fresh)
+        std.mem.swap(mut p.addrs, mut fresh)
         true
     }
     if moved { let _ = site.era.fetch_add(1, std.sync.Ordering.AcqRel) }
@@ -53,22 +68,28 @@ pub fn Site.move_to(site: Site, move fresh: Vec<std.sys.SocketAddr>) {
 pub fn Site.watch(site: Site, stop: Atomic<u32>, told: Atomic<u32>) needs { std.sys.Dns, std.sys.Clock, std.sys.Stdio, LogPipe } {
     let log = Log.new()
     let lost = false
+    let (known, known_port) = site.place.with { p => (p.host.clone(), p.port) }
     let next = SITE_AGAIN_MS
     let start = std.sys.Clock.now() / 1_000_000
     while stop.load(std.sync.Ordering.SeqCst) == 0 {
         std.sys.Clock.sleep(std.time.millis(SITE_NAP_MS))
         let now = std.sys.Clock.now() / 1_000_000 - start
-        if now >= next {
+        let (host, port) = site.place.with { p => (p.host.clone(), p.port) }
+        let other = host != known || port != known_port
+        if other { lost = false }
+        if !host.is_empty() && (other || now >= next) {
             next = now + SITE_AGAIN_MS
-            let fresh = site_find(site.host, site.port)
+            let fresh = site_find(host, port)
             if fresh.is_empty() {
-                if !lost { log.tell("cannot find ${site.host} any more: its last address stays in use") }
+                if !lost { log.tell("cannot find $host: the last address of the site stays in use") }
                 lost = true
             } else {
                 lost = false
-                site.move_to(move fresh)
+                site.move_to(host, port, move fresh)
             }
         }
+        known = move host
+        known_port = port
         log.write(told)
     }
 }

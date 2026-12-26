@@ -15,12 +15,24 @@ test "site: every address gets its turn, and only other ones make another era" {
     let (first, n) = site.pick(0)
     let (second, _) = site.pick(3)
     assert n == 2 && first.text() == "10.0.0.1:80" && second.text() == "10.0.0.2:80"
-    site.move_to(move turned)
+    site.move_to("web", 80, move turned)
     assert site.era.load(std.sync.Ordering.Relaxed) == 0
-    site.move_to(move other)
+    site.move_to("web", 80, move other)
     assert site.era.load(std.sync.Ordering.Relaxed) == 1
     let (now, _) = site.pick(7)
     assert now.text() == "10.0.0.3:80"
+    // Another name has no address yet, and what comes late for the old one is not for it.
+    s.origin_host = "new"
+    site.point(s)
+    let late = site_test_addrs(["10.0.0.4"])?
+    site.move_to("web", 80, move late)
+    let (still, _) = site.pick(0)
+    assert still.text() == "10.0.0.3:80" && site.era.load(std.sync.Ordering.Relaxed) == 1
+    s.origin_host = ""
+    s.origin = std.sys.SocketAddr.localhost(81)
+    site.point(s)
+    let (plain, _) = site.pick(0)
+    assert plain.text() == "127.0.0.1:81" && site.era.load(std.sync.Ordering.Relaxed) == 2
 }
 
 test "site: a name gives its addresses, an unknown one none" {

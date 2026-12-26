@@ -186,6 +186,17 @@ pub fn Store.purge_all(st: Store) {
     }
 }
 
+pub fn Store.resize(st: Store, max_bytes: u64) {
+    for n in 0..STORE_SHARDS {
+        let dead: Vec<Shared<Object>> = Vec.new_linear()
+        st.shards[n].value.with { mut sh =>
+            sh.max_bytes = max_bytes / STORE_SHARDS
+            store_make_room(mut sh, 0, mut dead)
+        }
+        store_release(st.loose, move dead)
+    }
+}
+
 pub fn Store.totals(st: Store) -> Totals {
     let sum = Totals { objects: 0, bytes: 0, evicted: 0 }
     for n in 0..STORE_SHARDS {

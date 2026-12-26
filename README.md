@@ -9,7 +9,7 @@
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
 - **Stale while it refreshes.** An expired page is still served at once while one request renews it, and it stays if the origin fails.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
-- **Rules of your own.** A small file says which pages skip the cache, which cookies don't matter, who gets another copy and how long pages last.
+- **One file for everything, changed while it runs.** Where your site is, how much memory to use, which pages skip the cache, which cookies don't matter, how long pages last. The cache stays.
 - **Standard rules.** `Cache-Control`, `Expires`, `Age`, `Vary`, `ETag`, `Last-Modified`, `stale-while-revalidate`, and byte ranges, so videos can seek.
 - **Streaming.** A response reaches the visitor while it still arrives from your site, whatever its size. Those up to 8 MB can be cached.
 - **HTTPS.** TLS 1.3 with HTTP/2 and HTTP/1.1. Clot talks plain HTTP/1.1 to your site.
@@ -56,11 +56,12 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--admin ADDR` | `127.0.0.1:6082` | Statistics and purges. It has no password: keep it private |
 | `--workers N` | one per CPU | Threads |
 | `--memory-mb N` | `1024` | Size of the cache |
-| `--ttl SECONDS` | `120` | For pages that don't say how long they last |
-| `--grace SECONDS` | `10` | How long an expired page may still be served |
-| `--origin-timeout SECONDS` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
+| `--ttl TIME` | `120` | For pages that don't say how long they last: seconds, or `15m`, `2h`, `7d` |
+| `--grace TIME` | `10` | How long an expired page may still be served |
+| `--origin-timeout TIME` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
-| `--rules FILE` | | See [Rules](#rules) |
+| `--config FILE` | | All of these in a file, and [rules](#rules). A flag counts more than the file |
+| `--check` | | Only says whether there is a mistake in the flags, the file or the certificate |
 
 The other addresses are always `ip:port`: write `127.0.0.1:8080`, not `localhost:8080`.
 
@@ -78,9 +79,31 @@ A site that already sends `PURGE` requests can send them to `--admin`. These go 
 curl -X PURGE -H 'Host: example.com' localhost:6082/news
 ```
 
+### The configuration file
+
+Each flag is a line without its dashes, except that `--ttl` is called `default-ttl` there. After them come the [rules](#rules).
+
+```
+origin 127.0.0.1:8000
+listen 0.0.0.0:80
+memory-mb 4096
+default-ttl 10m
+```
+
+```sh
+clot --config clot.conf --check    # is it right?
+clot --config clot.conf
+kill -HUP $(pidof clot)            # read it again, with the certificate
+```
+
+- A reload changes everything but `listen`, `tls-listen`, `admin` and `workers`, which need a restart.
+- With a mistake in it nothing changes, and Clot says on which line it is. With `clot.service`, `systemctl reload clot` fails and tells you.
+- The cache stays, unless other headers are `set` than before. A smaller `memory-mb` removes what no longer fits.
+- After a new `origin` the old site's pages stay until they expire: use `purge-all` if they are wrong.
+
 ### Rules
 
-With `--rules FILE` you say what is special about your site, one rule a line:
+In the same file you say what is special about your site, one rule a line:
 
 ```
 # phones get other pages than computers
@@ -115,7 +138,6 @@ After `if` come conditions joined by `and`, each with `not` before it if you wan
 - **Visitors can't send a header that a rule sets**: Clot takes theirs away, so your site can trust it.
 - `ttl` never keeps an answer with `private`, `no-store`, `no-cache` or `Set-Cookie`.
 - **`unset Cookie` makes everybody see the same page.** Put a `pass` before it for every page that knows its visitor.
-- After you change the file, tell Clot with `kill -HUP`. If a line is wrong it says which, and keeps the old rules. The cache stays, unless other headers are set than before.
 
 ### HTTPS
 
@@ -130,7 +152,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
 
 Open <https://localhost:8443>. The browser warns you, because nobody signed this certificate. Without `CA:FALSE` Clot refuses it.
 
-- After you renew the certificate, tell Clot with `kill -HUP`: new connections get the new one, and the cache stays. If the files are wrong it says so and keeps the old one. It doesn't check their dates.
+- After you renew the certificate, tell Clot with `kill -HUP`: new connections get the new one, and the cache stays. If the files are wrong it says so and changes nothing. It doesn't check their dates.
 - A client that sends an IP address as the TLS server name is refused, as the standard asks. Browsers and curl don't; `wrk` does, so give it a host name.
 - The plain HTTP port stays open. To hide it, use `--listen 127.0.0.1:8080`.
 - Your site gets `X-Forwarded-Proto: https` with every HTTPS request, and can redirect the others.
@@ -222,7 +244,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 |---|---|
 | `src/policy.blood` | What may be cached, for how long and for whom |
 | `src/store.blood` | The cache: 64 shards, SIEVE eviction, who waits for which fetch |
-| `src/rules.blood` | The rules file, and what it does to a request |
+| `src/rules.blood` | The configuration file, and what its rules do to a request |
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
 | `src/front.blood` | TLS and HTTP/2, without a socket |

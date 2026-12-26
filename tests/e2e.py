@@ -937,12 +937,12 @@ def purging():
 
 
 class Ruled:
-    """A Clot of its own with these rules; `clot` is that one until the end of the block."""
+    """A Clot of its own with this configuration; `clot` is that one until the end of the block."""
 
     def __init__(self, rules, *flags, tls=False):
-        self.file = tempfile.NamedTemporaryFile("w", suffix=".rules")
+        self.file = tempfile.NamedTemporaryFile("w", suffix=".conf")
         self.write(rules)
-        self.server = Clot(origin.port, "--workers", "4", "--rules", self.file.name, *flags, tls=tls)
+        self.server = Clot(origin.port, "--workers", "4", "--config", self.file.name, *flags, tls=tls)
 
     def write(self, rules):
         self.file.seek(0)
@@ -1107,9 +1107,9 @@ def rules_reload():
         t = url("/reload", h="N: {n}")
         cached(get(t), "MISS", "before")
         cached(get(t), "HIT", "before, again")
-        ruled.reload("ttl 60\nttl-from nowhere\n", "using the new")
+        ruled.reload("ttl 60\nttl-from nowhere\n", "clot: reloaded\n")
         cached(get(t), "HIT", "after a reload that sets no header")
-        ruled.reload("ttl 60\nif nonsense then pass\n", "The old rules stay in use")
+        ruled.reload("ttl 60\nif nonsense then pass\n", "Nothing was changed")
         assert ":2: " in clot.said(), clot.tail()
         cached(get(t), "HIT", "after rules that are wrong")
         # a page asked for under the old rules, which comes back under the new ones
@@ -1134,13 +1134,65 @@ def rules_reload():
 
 
 def rules_refused():
-    for rules, wrong in (("path /a pass", ":1: an action"), ("\n# fine\nif path /a pass", ":3: an if needs"),
+    for rules, wrong in (("path /a pass", ":1: this is no setting, and an action"), ("\n# fine\nif path /a pass", ":3: an if needs"),
                          ("set Cookie a=1", "cannot be set"), ("if header X a then ttl 5", "every visitor"),
-                         ('set X-A "a', "quote"), ("ttl soon", "ttl wants")):
+                         ('set X-A "a', "quote"), ("ttl soon", "ttl wants"), ("workers many", ":1: workers wants"),
+                         ("origin", "wants one value"), ("tls-listen 127.0.0.1:1", "go together")):
         ruled = Ruled(rules)
-        run = subprocess.run(ruled.server.args, capture_output=True, text=True, timeout=5)
-        eq(run.returncode, 2, f"exit code for {rules!r}")
-        assert wrong in run.stderr, f"{rules!r}: {run.stderr}"
+        for check in ([], ["--check"]):
+            run = subprocess.run(ruled.server.args + check, capture_output=True, text=True, timeout=5)
+            eq(run.returncode, 2, f"exit code for {rules!r}")
+            assert wrong in run.stderr, f"{rules!r}: {run.stderr}"
+    ruled = Ruled(RULES)
+    fine = subprocess.run(ruled.server.args + ["--check"], capture_output=True, text=True, timeout=5)
+    eq((fine.returncode, fine.stdout, fine.stderr), (0, "clot: no mistakes found\n", ""), "a file without mistakes")
+
+
+def config_alone():
+    """No flag but the file, and each thing that a reload can change."""
+    def text(port, **more):
+        lines = {"origin": f"127.0.0.1:{port}", "listen": f"127.0.0.1:{ports[0]}", "admin": f"127.0.0.1:{ports[1]}",
+                 "workers": 2, "memory-mb": 64, "default-ttl": "1h", **{k.replace("_", "-"): v for k, v in more.items()}}
+        return "".join(f"{k} {v}\n" for k, v in lines.items())
+
+    ports = free_port(), free_port()
+    other = Origin()
+    other.start()
+    with Ruled("") as ruled:
+        clot.stop()
+        ruled.write(text(origin.port))
+        clot.args = [BIN, "--config", ruled.file.name]
+        clot.port, clot.admin = clot.ports = ports
+        clot.front = ports[0], False
+        clot.start()
+        cached(get("/alone"), "MISS", "first")
+        cached(get("/alone"), "HIT", "a page kept for the default time")
+        for i in range(30):
+            get(url(f"/fat{i}", size=500_000))
+        before = json.loads(admin("/stats", "GET").body)
+        assert before["bytes"] > 10_000_000, before
+        ruled.reload(text(other.port, memory_mb=2, default_ttl=0), "clot: reloaded\n")
+        after = json.loads(admin("/stats", "GET").body)
+        assert after["bytes"] <= 2 << 20, f"a smaller cache still holds {after}"
+        get("/moved-origin")
+        eq((origin.hits["/moved-origin"], other.hits["/moved-origin"]), (0, 1), "requests to the old and the new site")
+        cached(get("/untimed"), "MISS", "a page without a time")
+        cached(get("/untimed"), "PASS", "the same page with a default time of 0")
+        ruled.reload(text(origin.port).replace("127.0.0.1:%d\nlisten" % origin.port, "localhost:%d\nlisten" % origin.port),
+                     "clot: reloaded\n")
+        eventually(lambda: get(f"/named{random.random()}").status == 200 and any(p.startswith("/named") for p in origin.hits),
+                   "requests to a site that now has a name")
+        ruled.reload(text(origin.port).replace("127.0.0.1:%d\nlisten" % origin.port, "nowhere.invalid:80\nlisten"),
+                     "cannot find nowhere.invalid")
+        eq(get("/still-there").status, 200, "a page while the new name cannot be found")
+        ruled.reload(text(origin.port, workers=1), "workers need a restart")
+        eq(get("/after-all").status, 200, "a page after all the reloads")
+
+
+def flags_win():
+    with Ruled("workers 1\ndefault-ttl 0\norigin 127.0.0.1:1\n", "--ttl", "1m"):
+        cached(get("/flags"), "MISS", "first")
+        cached(get("/flags"), "HIT", "a page kept as the flag says")
 
 
 def client_address():
@@ -1555,16 +1607,16 @@ def renewed_certificate():
         new = Path(cert).read_bytes(), Path(key).read_bytes()
         assert new[0] != old, "openssl made the same certificate twice"
         clot.proc.send_signal(signal.SIGHUP)
-        eventually(lambda: "clot: using the new" in clot.said(), "word of the new certificate")
+        eventually(lambda: "clot: reloaded" in clot.said(), "word of the new certificate")
         # Client trusts nothing but what is in `cert` now
         cached(get(target), "HIT", "a new connection, with the cache as it was")
         early.send(request(target))
         cached(early.response(), "HIT", "a connection from before")
         for broken in (b"nonsense", b""):
             Path(key).write_bytes(broken)
-            seen = clot.said().count("The old certificate stays in use")
+            seen = clot.said().count("Nothing was changed")
             clot.proc.send_signal(signal.SIGHUP)
-            eventually(lambda: clot.said().count("The old certificate stays in use") > seen, "word of the bad key")
+            eventually(lambda: clot.said().count("Nothing was changed") > seen, "word of the bad key")
             cached(get(target), "HIT", f"after a key that says {broken}")
         Path(key).write_bytes(new[1])
 
@@ -1904,6 +1956,8 @@ def main():
             ("rules: one key, and PURGE", rules_keys),
             ("rules: read again on SIGHUP", rules_reload),
             ("rules: a wrong file is refused", rules_refused),
+            ("config: a file alone, and what a reload changes", config_alone),
+            ("config: a flag counts more than the file", flags_win),
             ("the site learns the client's address", client_address),
             ("a request with many headers", many_headers),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],

@@ -78,6 +78,12 @@ pub struct Counters {
     pub errors: Atomic<u64>
 }
 
+/// What a reload replaces.
+pub struct Live {
+    pub s: Settings
+    pub rules: Rules
+}
+
 /// What the workers share besides the store.
 pub struct Hub {
     mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>>
@@ -93,14 +99,14 @@ pub struct Hub {
     /// Connections per worker from clients and to the origin: together they fit in the descriptors there are.
     max_clients: u64
     max_fetches: u64
-    /// One, or none without a TLS listener. `worker_renew` replaces it.
+    /// One, or none without a TLS listener. `worker_reload` replaces it.
     tls: Mutex<Vec<tls.TlsServer>>
-    /// `worker_reread` replaces them, and changes their era before it drops the pages made under the old ones.
-    rules: Mutex<Rules>
-    rules_era: Atomic<u64>
+    /// `worker_reload` replaces it, and changes its era before it drops the pages made under the old one.
+    live: Mutex<Live>
+    live_era: Atomic<u64>
 }
 
-pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>, move rules: Rules) -> Hub {
+pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>, move live: Live) -> Hub {
     let mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>> = Vec.new_linear()
     let wakers: Vec<Mutex<Vec<std.sys.Waker>>> = Vec.new_linear()
     let counts: Vec<std.sync.CachePadded<Counters>> = Vec.with_capacity(workers)
@@ -117,13 +123,13 @@ pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64,
             errors: Atomic.new<u64>(0),
         }))
     }
-    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls), rules: Mutex.new(move rules), rules_era: Atomic.new<u64>(1) }
+    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls), live: Mutex.new(move live), live_era: Atomic.new<u64>(1) }
 }
 
 pub fn Hub.close(move hub: Hub) {
-    let Hub { mail, wakers, site, tls, rules, .. } = move hub
+    let Hub { mail, wakers, site, tls, live, .. } = move hub
     site.close()
-    let _ = Mutex.into_inner(move rules)
+    let _ = Mutex.into_inner(move live)
     let servers = Mutex.into_inner(move tls)
     servers.drain_with { move s => s.close() }
     mail.drain_with { move m =>
@@ -186,7 +192,7 @@ priv struct Client {
     linger: bool
     /// Its current request already waited once for a reply that was not for it.
     turned_away: bool
-    /// `Hub.rules_era` of the rules its current request went through.
+    /// `Hub.live_era` of the rules its current request went through.
     ruled: u64
     /// Part of a request head is here, and its deadline runs.
     partial: bool
@@ -322,10 +328,10 @@ priv struct Upstream {
 
 priv struct Worker {
     id: u64
+    /// A copy of `Hub.live`, and of which era.
     s: Settings
-    /// A copy of `Hub.rules`, and of which era.
     rules: Rules
-    rules_era: u64
+    live_era: u64
     poll: std.sys.Poller
     ready: Vec<std.sys.PollEvent>
     timers: http.TimerWheel
@@ -420,14 +426,14 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
     waker.release()
     // One mailbox per worker; `s.workers` may be 0.
     let workers = hub.mail.len()
-    let max_buffered = std.num.max(s.max_bytes / workers / 4, s.max_body)
+    let max_buffered = worker_share(s, workers)
     let heard: Vec<Heard> = []
     for _ in 0..WORKER_BATCH { heard.push(Heard { inbox: std.bytes.Bytes.with_capacity(WORKER_READ), got: .None }) }
     let w = Worker {
         id,
         s: s.clone(),
         rules: Rules.none(),
-        rules_era: 0,
+        live_era: 0,
         poll,
         ready: Vec.with_capacity(512),
         timers: http.TimerWheel.new(),
@@ -470,6 +476,9 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
     w
 }
 
+/// `Worker.max_buffered`.
+priv fn worker_share(s: Settings, workers: u64) -> u64 { std.num.max(s.max_bytes / workers / 4, s.max_body) }
+
 priv fn worker_listen(addr: std.sys.SocketAddr, reuse_port: bool) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
     let l = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_port, backlog: 4096 })?
     std.sys.Net.set_nonblocking(l, true) ?? ()
@@ -510,7 +519,7 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
             true
         } catch { std.sys.IoError { .. } => false }
         if !ok { return false }
-        if hub.rules_era.load(std.sync.Ordering.Acquire) != w.rules_era { worker_take_rules(hub, mut w) }
+        if hub.live_era.load(std.sync.Ordering.Acquire) != w.live_era { worker_take_live(hub, mut w) }
         worker_clock(mut w)
         let from: u64 = 0
         while from < w.ready.len() {
@@ -535,8 +544,8 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
     }
 }
 
-/// SIGHUP reads the certificate and the rules again, if there are any; any other signal, or one that cannot be read,
-/// stops the process.
+/// SIGHUP reads the certificate and the configuration again, if there are any; any other signal, or one that cannot be
+/// read, stops the process.
 priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll } {
     w.signalled = false
     loop {
@@ -547,9 +556,9 @@ priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut 
             },
         }
         match got {
-            .Some(.Hup) => {
-                if w.s.tls_listen.is_some() { worker_renew(hub, w.s, mut w.log) }
-                if !w.s.rules.is_empty() { worker_reread(st, hub, w.s, mut w.log) }
+            .Some(.Hup) => if w.s.tls_listen.is_some() || !w.s.config.is_empty() {
+                let said = worker_reload(st, hub, w.s)
+                w.log.tell(said)
             },
             .Some(_) => {
                 worker_stop_all(hub)
@@ -560,40 +569,54 @@ priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut 
     }
 }
 
-/// Reads the certificate and its key again, for the connections to come. If they are wrong the old ones stay.
-priv fn worker_renew(hub: Hub, s: Settings, mut log: Log) needs { std.sys.Fs } {
+/// Reads it all again, and says how it went. If anything is wrong everything stays as it is.
+priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys.Fs } {
+    let read: Result<(Settings, Rules), BadFlag> = try main_settings(old.args)
+    let (s, rules) = match move read {
+        .Ok(x) => move x,
+        .Err(e) => return "${e.text}. Nothing was changed",
+    }
+    let late = s.listen != old.listen || s.tls_listen != old.tls_listen || s.admin != old.admin || s.workers != old.workers
+    s.listen = old.listen
+    s.admin = old.admin
+    s.workers = old.workers
+    if s.tls_listen.is_none() && old.tls_listen.is_some() {
+        s.cert = old.cert.clone()
+        s.key = old.key.clone()
+    }
+    s.tls_listen = old.tls_listen
     let servers: Vec<tls.TlsServer> = Vec.new_linear()
-    if main_identity(s, mut servers) is .Some(wrong) {
-        log.tell("$wrong. The old certificate stays in use")
-    } else {
-        hub.tls.with { mut old => std.mem.swap(mut old, mut servers) }
-        log.tell("using the new ${s.cert}")
+    if s.tls_listen.is_some() && main_identity(s, mut servers) is .Some(wrong) {
+        servers.drain_with { move x => x.close() }
+        return "$wrong. Nothing was changed"
     }
+    hub.tls.with { mut now => std.mem.swap(mut now, mut servers) }
     servers.drain_with { move x => x.close() }
-}
-
-/// Reads the rules again. If they are wrong the old ones stay.
-priv fn worker_reread(st: Store, hub: Hub, s: Settings, mut log: Log) needs { std.sys.Fs } {
-    let rules = Rules.none()
-    if main_rules(s.rules, mut rules) is .Some(wrong) {
-        log.tell("$wrong. The old rules stay in use")
-        return
-    }
-    let same = hub.rules.with { mut old =>
-        std.mem.swap(mut old, mut rules)
-        let _ = hub.rules_era.fetch_add(1, std.sync.Ordering.AcqRel)
-        old.names == rules.names
+    hub.site.point(s)
+    st.resize(s.max_bytes)
+    let live = Live { s, rules }
+    let same = hub.live.with { mut now =>
+        std.mem.swap(mut now, mut live)
+        let _ = hub.live_era.fetch_add(1, std.sync.Ordering.AcqRel)
+        now.rules.names == live.rules.names
     }
     // A page kept under the old rules does not say which value of a new header it was made for. Those still on
     // their way are not kept: `Store.purge_all` sees to the ones asked for before it, `worker_judge` to the others.
     if !same { st.purge_all() }
-    log.tell(if same { "using the new ${s.rules}" } else { "using the new ${s.rules}, with an empty cache because other headers are set" })
+    let said = "reloaded"
+    if !same { said.push(", with an empty cache because other headers are set") }
+    if late { said.push(". The new listen, tls-listen, admin or workers need a restart") }
+    said
 }
 
-priv fn worker_take_rules(hub: Hub, mut w: Worker) {
-    let (rules, era) = hub.rules.with { r => (r.clone(), hub.rules_era.load(std.sync.Ordering.Acquire)) }
+priv fn worker_take_live(hub: Hub, mut w: Worker) {
+    let (s, rules, era) = hub.live.with { l => (l.s.clone(), l.rules.clone(), hub.live_era.load(std.sync.Ordering.Acquire)) }
+    w.s = move s
     w.rules = move rules
-    w.rules_era = era
+    w.live_era = era
+    let workers = hub.mail.len()
+    w.max_buffered = worker_share(w.s, workers)
+    w.max_loose = (w.max_buffered * workers).to_i64()
 }
 
 /// Runs what the events of this turn left to do. Queued, not nested, so pipelining cannot grow the stack.
@@ -1393,7 +1416,7 @@ priv fn worker_secure(mut c: Client, end: u64) -> http.HeadStep {
 
 /// Puts a request through the rules, before anything else looks at it.
 priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
-    w.clients[slot].ruled = w.rules_era
+    w.clients[slot].ruled = w.live_era
     if w.rules.idle() {
         worker_go(st, hub, mut w, slot, head, end, false)
         return
@@ -2125,7 +2148,7 @@ priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys
     let now = w.now_ms
     let pass = w.ups[u].kind is .Pass
     // The rules it went through may have set a header that these know nothing about.
-    let outdated = w.ups[u].ruled != hub.rules_era.load(std.sync.Ordering.Acquire)
+    let outdated = w.ups[u].ruled != hub.live_era.load(std.sync.Ordering.Acquire)
     let status = w.ups[u].reading.status()
     let length: Option<u64> = match w.ups[u].reading.framing() {
         .Sized(n) => .Some(n),

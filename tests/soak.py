@@ -95,7 +95,7 @@ def rereader(path):
     while not over():
         turn += 1
         # every other time a header more or less is set, which empties the cache
-        path.write_text(RULES + f"set X-Turn{turn // 2 % 2} on\n")
+        path.write_text(RULES + f"set X-Turn{turn // 2 % 2} on\ngrace {turn % 3}\n")
         clot.proc.send_signal(signal.SIGHUP)
         time.sleep(0.3)
 
@@ -177,7 +177,7 @@ with tempfile.TemporaryDirectory() as folder:
     origin.start()
     rules = Path(folder, "rules")
     rules.write_text(RULES)
-    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--rules", str(rules), tls=True)
+    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--config", str(rules), tls=True)
     try:
         clot.start()
         before, peak = descriptors(), 0

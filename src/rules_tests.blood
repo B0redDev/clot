@@ -2,7 +2,7 @@ namespace clot
 
 /// The request `rx` after the rules, and whether it passes.
 priv fn rules_test_apply(rules: str, rx: str, before: str = "", after: str = "") -> (str, bool) fails { BadRule, std.NotFound, std.Malformed } {
-    let r = Rules.parse(rules)?
+    let r = Rules.parse(rules, mut policy_test_settings())?
     let b = policy_test_bytes("$before$rx$after")
     let (end, pass) = r.apply(mut b, before.len(), rx.len(), policy_test_head(rx)?, mut std.bytes.Bytes.new())
     let all = b.to_str()?
@@ -13,14 +13,14 @@ priv fn rules_test_apply(rules: str, rx: str, before: str = "", after: str = "")
 
 priv fn rules_test_wrong(rules: str) -> str {
     try {
-        let _ = Rules.parse(rules)?
+        let _ = Rules.parse(rules, mut policy_test_settings())?
         "fine"
     } catch { BadRule { line, text } => "$line: $text" }
 }
 
 priv fn rules_test_ttl(rules: str, target: str, status: u16, fields: str) -> Option<u64> fails { BadRule, std.NotFound } {
     let rx: str = "GET $target HTTP/1.1\r\nHost: a.example\r\n\r\n"
-    Rules.parse(rules)?.ttl_of(rx, policy_test_head(rx)?, status, fields)
+    Rules.parse(rules, mut policy_test_settings())?.ttl_of(rx, policy_test_head(rx)?, status, fields)
 }
 
 test "rules: a star stands for anything, and the rest must be all there" {
@@ -108,7 +108,7 @@ test "rules: a time does not make a private answer public" {
 }
 
 test "rules: each value of a header they set has its own copy, and other caches are told why" {
-    let r = Rules.parse("if header User-Agent *phone* and cookie beta then set X-Device phone\nset X-Site a")?
+    let r = Rules.parse("if header User-Agent *phone* and cookie beta then set X-Device phone\nset X-Site a", mut policy_test_settings())?
     assert r.vary == "Vary: user-agent, cookie\r\n" && r.names == ["x-device", "x-site"]
     let phone: str = "GET /p HTTP/1.1\r\nHost: a\r\nx-device: phone\r\n\r\n"
     let life = Life { ttl_ms: 1_000, grace_ms: 0, age_ms: 0 }
@@ -122,11 +122,21 @@ test "rules: comments, quotes and empty lines" {
     assert out == "GET / HTTP/1.1\r\nHost: a\r\nx-a: b # c\r\n\r\n"
 }
 
+test "rules: settings stand among them" {
+    let s = policy_test_settings()
+    let r = Rules.parse("origin site.example:81 # here\nlisten 0.0.0.0:80\nmemory-mb 10\nttl 5\ndefault-ttl 1h\ngrace 90\nignore-cookie _x", mut s)?
+    assert s.origin_host == "site.example" && s.origin.port() == 81 && s.listen.text() == "0.0.0.0:80"
+    assert s.max_bytes == 10_485_760 && s.default_ttl_ms == 3_600_000 && s.grace_ms == 90_000
+    assert s.ignored_cookies == ["_ga", "_utm", "_x"] && r.idle()
+}
+
 test "rules: a wrong line is told by its number" {
     assert rules_test_wrong("pass\nif path /a pass") == "2: an if needs a then"
     assert rules_test_wrong("if path then pass").starts_with("1: path needs")
     assert rules_test_wrong("if then pass").starts_with("1: a condition")
-    assert rules_test_wrong("if path /a then").starts_with("1: an action")
+    assert rules_test_wrong("if path /a then").starts_with("1: this is no setting, and an action")
+    assert rules_test_wrong("workers 2 3") == "1: workers wants one value" && rules_test_wrong("grace soon").starts_with("1: grace wants")
+    assert rules_test_wrong("if path / then grace 5").ends_with("not grace")
     assert rules_test_wrong("if color red then pass").ends_with("not color")
     assert rules_test_wrong("set X-A \"b").ends_with("left open")
     assert rules_test_wrong("set X-A b c").starts_with("1: set wants")

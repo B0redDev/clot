@@ -1,7 +1,12 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]... [--rules FILE]"
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]..."
+/// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
+priv const MAIN_SETTINGS: [str; 12] = [
+    "origin", "listen", "tls-listen", "cert", "key", "admin", "workers", "memory-mb", "default-ttl", "grace",
+    "origin-timeout", "ignore-cookie",
+]
 /// As `package.blood` has it.
 priv const MAIN_VERSION: str = "0.1.0"
 /// `run_workers` runs at most this many side by side.
@@ -67,9 +72,9 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out("clot $MAIN_VERSION\n") ?? ()
             return 0
         }
-        let parsed: Result<Settings, BadFlag> = try main_settings(args)
-        match parsed {
-            .Ok(s) => main_run(s),
+        let parsed: Result<(Settings, Rules), BadFlag> = try main_settings(args)
+        match move parsed {
+            .Ok((s, rules)) => if args.contains("--check") { main_check(s) } else { main_run(s, move rules) },
             .Err(e) => {
                 std.sys.Stdio.eprintln("clot: ${e.text}")
                 2
@@ -78,11 +83,22 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn main_run(s: Settings) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+/// Everything is right that can be told without starting.
+priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let server: Vec<tls.TlsServer> = Vec.new_linear()
+    if s.tls_listen.is_some() && main_identity(s, mut server) is .Some(wrong) {
+        std.sys.Stdio.eprintln("clot: $wrong")
+        return main_give_up(move server, 2)
+    }
+    std.sys.Stdio.write_out("clot: no mistakes found\n") ?? ()
+    main_give_up(move server, 0)
+}
+
+priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
-    if s.tls_listen.is_some() || !s.rules.is_empty() || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
+    if s.tls_listen.is_some() || !s.config.is_empty() || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
     let watcher = std.sys.Signals.open(watched) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("clot: cannot watch signals")
@@ -93,12 +109,12 @@ priv fn main_run(s: Settings) -> u8 needs { std.sys.Process, std.sys.Signals, st
         .Some(fd) => fd.raw_fd(),
         .None => -1,
     }
-    let code = main_serve(s, watcher, signal_fd)
+    let code = main_serve(s, move rules, watcher, signal_fd)
     watcher.close() ?? ()
     code
 }
 
-priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
@@ -113,11 +129,6 @@ priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) 
         let least = MAIN_SPARE_FDS + workers * (MAIN_WORKER_FDS + 2 * MAIN_MIN_CLIENTS)
         std.sys.Stdio.eprintln("clot: $workers workers need at least $least open files and the limit is $descriptors: raise it (ulimit -n) or lower --workers")
         return 1
-    }
-    let rules = Rules.none()
-    if !s.rules.is_empty() && main_rules(s.rules, mut rules) is .Some(wrong) {
-        std.sys.Stdio.eprintln("clot: $wrong")
-        return 2
     }
     let addrs: Vec<std.sys.SocketAddr> = [s.origin]
     let named = !s.origin_host.is_empty()
@@ -139,9 +150,11 @@ priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) 
             return main_give_up(move server, 1)
         },
     }
-    let hub = Hub.open(workers, Site.open(s, move addrs), signal_fd, share - max_fetches, max_fetches, move server, move rules)
-    // One more than the pool has threads runs all the same, in the time that the others wait.
-    let codes: Vec<u8> = std.tasks.run_workers(if named { workers + 1 } else { workers }, { id =>
+    let hub = Hub.open(workers, Site.open(s, move addrs), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules })
+    // The file can name the site later. One more than the pool has threads runs all the same, in the time that the
+    // others wait.
+    let finder = named || !s.config.is_empty()
+    let codes: Vec<u8> = std.tasks.run_workers(if finder { workers + 1 } else { workers }, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
         hub.site.watch(hub.stop, hub.telling)
         0
@@ -163,14 +176,14 @@ priv fn main_give_up(move server: Vec<tls.TlsServer>, code: u8) -> u8 {
     code
 }
 
-/// Reads the rules file into `rules`, or answers what is wrong with it.
-priv fn main_rules(path: str, mut rules: Rules) -> Option<str> needs { std.sys.Fs } {
+/// Reads the file `s.config` into `s`, and answers its rules.
+priv fn main_config(mut s: Settings) -> Rules needs { std.sys.Fs } fails { BadFlag } {
+    let path = s.config.clone()
     let text: str = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .Some("cannot read $path"),
-        std.Malformed { .. } => return .Some("$path is not a text file"),
+        std.sys.IoError { .. } => fail BadFlag { text: "cannot read $path" },
+        std.Malformed { .. } => fail BadFlag { text: "$path is not a text file" },
     }
-    rules = Rules.parse(text) catch { BadRule { line, text: wrong } => return .Some("$path:$line: $wrong") }
-    .None
+    Rules.parse(text, mut s) catch { BadRule { line, text: wrong } => fail BadFlag { text: "$path:$line: $wrong" } }
 }
 
 /// Adds the certificate and its key to `server`, or answers what is wrong with them.
@@ -198,69 +211,85 @@ priv fn main_identity(s: Settings, mut server: Vec<tls.TlsServer>) -> Option<str
     }
 }
 
-/// `workers` stays 0 when not given: one per thread.
-priv fn main_settings(args: Vec<str>) -> Settings fails { BadFlag } {
+/// The flags, and the file they name: where both say something, the flag counts. `workers` stays 0 when not given:
+/// one per thread.
+priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs } fails { BadFlag } {
     let s = Settings {
         listen: std.sys.SocketAddr.unspecified(8080),
         admin: std.sys.SocketAddr.localhost(6082),
         origin: std.sys.SocketAddr.localhost(0),
         workers: 0,
         ignored_cookies: [],
+        args: args.clone(),
     }
+    let pairs: Vec<u64> = []
     let i: u64 = 0
     while i < args.len() {
+        if args[i] == "--check" {
+            i += 1
+            continue
+        }
         if i + 1 == args.len() { fail BadFlag { text: "${args[i]} is unknown or needs a value; $MAIN_USAGE" } }
-        main_flag(mut s, args[i], args[i + 1])?
+        if args[i] == "--config" { s.config = args[i + 1].clone() } else { pairs.push(i) }
         i += 2
+    }
+    let rules = if s.config.is_empty() { Rules.none() } else { main_config(mut s)? }
+    for at in pairs {
+        let flag: str = args[at].clone()
+        let name: str = if flag == "--ttl" { "default-ttl" } else { flag[std.num.min(2, flag.len())..].clone() }
+        if !flag.starts_with("--") || !main_knows(name) { fail BadFlag { text: "unknown flag $flag; $MAIN_USAGE" } }
+        main_set(mut s, name, args[at + 1]) catch { BadFlag { text } => fail BadFlag { text: "--$text" } }
     }
     if s.origin.port() == 0 { fail BadFlag { text: "--origin is required; $MAIN_USAGE" } }
     // Two listeners on one address would each get some of the connections.
     let tls_too = if s.tls_listen is .Some(a) { a == s.listen || a == s.admin } else { false }
-    if tls_too || s.listen == s.admin { fail BadFlag { text: "--listen, --tls-listen and --admin need different addresses" } }
+    if tls_too || s.listen == s.admin { fail BadFlag { text: "listen, tls-listen and admin need different addresses" } }
     let secure = s.tls_listen.is_some()
-    if secure == s.cert.is_empty() || secure == s.key.is_empty() {
-        fail BadFlag { text: "--tls-listen, --cert and --key go together; $MAIN_USAGE" }
-    }
-    s
+    if secure == s.cert.is_empty() || secure == s.key.is_empty() { fail BadFlag { text: "tls-listen, cert and key go together" } }
+    (s, rules)
 }
 
-priv fn main_flag(mut s: Settings, flag: str, value: str) fails { BadFlag } {
-    if flag == "--origin" {
+priv fn main_knows(name: str) -> bool {
+    for one in MAIN_SETTINGS {
+        if one == name { return true }
+    }
+    false
+}
+
+/// `name` is one of `MAIN_SETTINGS`. What is wrong starts with it.
+priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
+    if name == "origin" {
         main_origin(mut s, value)?
-    } else if flag == "--listen" {
-        s.listen = main_addr(flag, value)?
-    } else if flag == "--tls-listen" {
-        s.tls_listen = .Some(main_addr(flag, value)?)
-    } else if flag == "--cert" {
+    } else if name == "listen" {
+        s.listen = main_addr(name, value)?
+    } else if name == "tls-listen" {
+        s.tls_listen = .Some(main_addr(name, value)?)
+    } else if name == "cert" {
         s.cert = value.clone()
-    } else if flag == "--key" {
+    } else if name == "key" {
         s.key = value.clone()
-    } else if flag == "--admin" {
-        s.admin = main_addr(flag, value)?
-    } else if flag == "--workers" {
-        s.workers = main_number(flag, value, 1, MAIN_MAX_WORKERS)?
-    } else if flag == "--memory-mb" {
-        s.max_bytes = main_number(flag, value, 1, 16_777_216)? * 1_048_576
-    } else if flag == "--ttl" {
-        s.default_ttl_ms = main_number(flag, value, 0, 315_360_000)? * 1000
-    } else if flag == "--grace" {
-        s.grace_ms = main_number(flag, value, 0, 315_360_000)? * 1000
-    } else if flag == "--origin-timeout" {
-        s.origin_ms = main_number(flag, value, 1, 86_400)? * 1000
-    } else if flag == "--ignore-cookie" {
-        // An empty prefix would match every cookie, sessions included.
-        if value.is_empty() { fail BadFlag { text: "--ignore-cookie needs a name prefix" } }
-        s.ignored_cookies.push(value.clone())
-    } else if flag == "--rules" {
-        s.rules = value.clone()
+    } else if name == "admin" {
+        s.admin = main_addr(name, value)?
+    } else if name == "workers" {
+        s.workers = main_number(name, value, 1, MAIN_MAX_WORKERS)?
+    } else if name == "memory-mb" {
+        s.max_bytes = main_number(name, value, 1, 16_777_216)? * 1_048_576
+    } else if name == "default-ttl" {
+        s.default_ttl_ms = main_time(name, value, 0, 315_360_000)? * 1000
+    } else if name == "grace" {
+        s.grace_ms = main_time(name, value, 0, 315_360_000)? * 1000
+    } else if name == "origin-timeout" {
+        s.origin_ms = main_time(name, value, 1, 86_400)? * 1000
     } else {
-        fail BadFlag { text: "unknown flag $flag; $MAIN_USAGE" }
+        // An empty prefix would match every cookie, sessions included.
+        if value.is_empty() { fail BadFlag { text: "ignore-cookie needs a name prefix" } }
+        s.ignored_cookies.push(value.clone())
     }
 }
 
 /// An address, or a name and a port.
 priv fn main_origin(mut s: Settings, value: str) fails { BadFlag } {
-    let wrong: str = "--origin wants your site as 127.0.0.1:8000 or example.com:80, not $value"
+    let wrong: str = "origin wants your site as 127.0.0.1:8000 or example.com:80, not $value"
     let colon = std.bytes.find_byte(value, 0, value.len(), ':')
     let host: str = value[0..colon].clone()
     let named = !host.is_empty()
@@ -273,7 +302,7 @@ priv fn main_origin(mut s: Settings, value: str) fails { BadFlag } {
         s.origin = addr
         s.origin_host = ""
     } else if named {
-        s.origin = std.sys.SocketAddr.localhost(main_number("--origin", value[std.num.min(colon + 1, value.len())..], 0, 65_535)?.to_u16())
+        s.origin = std.sys.SocketAddr.localhost(main_number("origin", value[std.num.min(colon + 1, value.len())..], 0, 65_535)?.to_u16())
         s.origin_host = host
     } else {
         fail BadFlag { text: wrong }
@@ -285,6 +314,13 @@ priv fn main_addr(flag: str, value: str) -> std.sys.SocketAddr fails { BadFlag }
     std.sys.SocketAddr.parse(value) catch {
         std.Malformed { .. } => fail BadFlag { text: "$flag wants an address like 127.0.0.1:8080, not $value" },
     }
+}
+
+/// Seconds, or a number with its unit.
+priv fn main_time(flag: str, value: str, min: u64, max: u64) -> u64 fails { BadFlag } {
+    let n = rules_seconds(value) ?? std.u64.MAX
+    if n < min || n > max { fail BadFlag { text: "$flag wants a time from $min to $max seconds, like 90, 15m or 2h, not $value" } }
+    n
 }
 
 /// `max` is below `std.u64.MAX`, which stands for an unreadable number.
