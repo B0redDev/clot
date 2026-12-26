@@ -10,7 +10,7 @@ priv const MAIN_SETTINGS: [str; 16] = [
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
-priv const MAIN_VERSION: str = "0.1.0"
+priv const MAIN_VERSION: str = "0.2.0"
 /// `run_workers` runs at most this many side by side.
 priv const MAIN_MAX_WORKERS: u64 = 64
 /// Descriptors that carry no connection: for the process, and per worker (listeners, poll, waker).

@@ -33,7 +33,7 @@ For a site in another container, put both on one Docker network and give its nam
 docker run --network my-network -p 8080:8080 ghcr.io/b0reddev/clot --origin my-site:80
 ```
 
-Without Docker, take the program from the [releases](https://github.com/B0redDev/clot/releases). From the next version on, `gh attestation verify clot-*.tar.gz --repo B0redDev/clot` proves that GitHub built it from this code. It runs on Linux with glibc 2.34 or later, such as Debian 12 and Ubuntu 22.04, on x86-64 processors with AVX2 and on 64-bit Arm ones from Armv8.2 on. `clot.service`, next to it, runs it under systemd.
+Without Docker, take the program from the [releases](https://github.com/B0redDev/clot/releases). From 0.2.0 on, `gh attestation verify clot-*.tar.gz --repo B0redDev/clot` proves that GitHub built it from this code. It runs on Linux with glibc 2.34 or later, such as Debian 12 and Ubuntu 22.04, on x86-64 processors with AVX2 and on 64-bit Arm ones from Armv8.2 on. `clot.service`, next to it, runs it under systemd.
 
 ```sh
 ./clot --origin 127.0.0.1:8000
