@@ -2,12 +2,14 @@
 
 **A caching HTTP reverse proxy, written in [Blood](https://github.com/anomalyco/blood).** It sits in front of your site, keeps pages in memory and *clots* identical requests: when a thousand visitors ask for the same page at once, your site is asked once.
 
-> **Experimental.** Clot is a prototype and Blood is pre-alpha. A runtime trap stops the whole server and empties the cache, and nobody has audited Blood's TLS. Don't put it in front of a site you care about.
+> **Experimental.** Clot is young and Blood is pre-alpha. A runtime trap stops the whole server and empties the cache, and nobody has audited Blood's TLS. Don't put it alone in front of a site you care about.
 
 ## What it does
 
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
-- **Stale while it refreshes.** An expired page is still served at once while one request renews it, and it stays if the origin fails.
+- **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page.
+- **Several origins.** Requests are shared out among those that answer their checks.
+- **Metrics and an access log.** For Prometheus and as JSON, without addresses, queries or cookies.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
 - **One file for everything, changed while it runs.** Where your site is, how much memory to use, which pages skip the cache, which cookies don't matter, how long pages last. The cache stays.
 - **Standard rules.** `Cache-Control`, `Expires`, `Age`, `Vary`, `ETag`, `Last-Modified`, `stale-while-revalidate`, and byte ranges, so videos can seek.
@@ -31,7 +33,7 @@ For a site in another container, put both on one Docker network and give its nam
 docker run --network my-network -p 8080:8080 ghcr.io/b0reddev/clot --origin my-site:80
 ```
 
-Without Docker, take the program from the [releases](https://github.com/B0redDev/clot/releases). It runs on Linux with glibc 2.34 or later, such as Debian 12 and Ubuntu 22.04, on x86-64 processors with AVX2 and on 64-bit Arm ones from Armv8.2 on. `clot.service`, next to it, runs it under systemd.
+Without Docker, take the program from the [releases](https://github.com/B0redDev/clot/releases). From the next version on, `gh attestation verify clot-*.tar.gz --repo B0redDev/clot` proves that GitHub built it from this code. It runs on Linux with glibc 2.34 or later, such as Debian 12 and Ubuntu 22.04, on x86-64 processors with AVX2 and on 64-bit Arm ones from Armv8.2 on. `clot.service`, next to it, runs it under systemd.
 
 ```sh
 ./clot --origin 127.0.0.1:8000
@@ -48,18 +50,22 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 
 | Flag | Default | |
 |---|---|---|
-| `--origin HOST:PORT` | required | Your site. A name is looked up again every 10 seconds |
+| `--origin HOST:PORT` | required | Your site. A name is looked up again every 10 seconds. Repeat it for more |
+| `--health PATH` | | A page to check the origins with every 5 seconds, `/health` or `example.com/health` |
 | `--listen ADDR` | `0.0.0.0:8080` | Where visitors connect |
 | `--tls-listen ADDR` | | Where visitors connect with HTTPS. Needs `--cert` and `--key` |
 | `--cert FILE` | | Certificate in PEM: your site's first, then the intermediate ones |
 | `--key FILE` | | Its private key in PEM, without a password |
-| `--admin ADDR` | `127.0.0.1:6082` | Statistics and purges. It has no password: keep it private |
+| `--admin ADDR` | `127.0.0.1:6082` | Statistics and purges. Without a token keep it private |
+| `--admin-token-file FILE` | | What requests to `--admin` must show: `Authorization: Bearer TOKEN`, 16 characters or more |
 | `--workers N` | one per CPU | Threads |
 | `--memory-mb N` | `1024` | Size of the cache |
 | `--ttl TIME` | `120` | For pages that don't say how long they last: seconds, or `15m`, `2h`, `7d` |
-| `--grace TIME` | `10` | How long an expired page may still be served |
+| `--grace TIME` | `10` | How long an expired page may still be served while it is renewed |
+| `--keep TIME` | `1h` | How long an expired page may be served when your site fails |
 | `--origin-timeout TIME` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
+| `--access-log FILE` | | A line for each answer; `-` is the standard output |
 | `--config FILE` | | All of these in a file, and [rules](#rules). A flag counts more than the file |
 | `--check` | | Only says whether there is a mistake in the flags, the file or the certificate |
 
@@ -79,6 +85,31 @@ A site that already sends `PURGE` requests can send them to `--admin`. These go 
 curl -X PURGE -H 'Host: example.com' localhost:6082/news
 ```
 
+### See what it does
+
+`/metrics` on the `--admin` port is for [Prometheus](https://prometheus.io): requests by `hit`, `stale`, `miss` and `pass`, answers by status, how long they and your site took, memory, origins that are down.
+
+```sh
+curl localhost:6082/metrics
+clot_requests_total{cache="hit"} 48210
+clot_origin_seconds_bucket{le="0.25"} 512
+...
+```
+
+`--access-log` writes a line of JSON for each answer:
+
+```
+{"time":"2026-12-26T14:03:11Z","status":200,"cache":"HIT","ms":0,"bytes":29315,"method":"GET","host":"example.com","path":"/news"}
+```
+
+- It has no address, query or cookie. A path can still name somebody, such as `/users/mario`. `"cut":true` means that the client left before the end.
+- Lines come within a second, and those of two threads can swap places. If the disk can't keep up some are lost and `clot_access_lost_total` counts them: visitors never wait for the log.
+- To rotate it, move the file away and send `kill -HUP`.
+
+### More than one origin
+
+With several `origin` lines, or a name with several addresses, requests are shared out. Clot checks each address every 5 seconds: with `--health` it asks for that page and wants anything but a 5xx, without it a connection is enough. After two failures in a row the address gets no requests until it answers again. If none answers, all of them are tried.
+
 ### The configuration file
 
 Each flag is a line without its dashes, except that `--ttl` is called `default-ttl` there. After them come the [rules](#rules).
@@ -97,7 +128,7 @@ kill -HUP $(pidof clot)            # read it again, with the certificate
 ```
 
 - A reload changes everything but `listen`, `tls-listen`, `admin` and `workers`, which need a restart.
-- With a mistake in it nothing changes, and Clot says on which line it is. With `clot.service`, `systemctl reload clot` fails and tells you.
+- With a mistake in it nothing changes, and Clot says on which line it is. With `clot.service`, `systemctl reload clot` fails and `journalctl -u clot` tells you.
 - The cache stays, unless other headers are `set` than before. A smaller `memory-mb` removes what no longer fits.
 - After a new `origin` the old site's pages stay until they expire: use `purge-all` if they are wrong.
 
@@ -162,7 +193,16 @@ Open <https://localhost:8443>. The browser warns you, because nobody signed this
 - **A page that says nothing about caching is kept for 120 seconds and shown to everybody.** Clot knows that a page is personal from a cookie or `Authorization` in the request, or from `Set-Cookie` in the response. If your site knows its users in another way, such as their IP address, send `Cache-Control: private` or start Clot with `--ttl 0`.
 - **Any cookie you didn't list turns the cache off for that visitor.** If you use analytics, add its cookies, for example `--ignore-cookie _ga`. Never list a session cookie.
 - **Your site sees Clot's IP address.** The visitor's is the last one in `X-Forwarded-For`, or the one before if another proxy stands in front of Clot. Pages for the cache don't carry it: they are for everybody.
-- **If Clot stops, so does your site.** `clot.service` starts it again at once, with an empty cache. For a site that must not stop, put two of them behind a load balancer that checks them.
+- **If Clot stops, so does your site.** `clot.service` starts it again after 0.1 seconds, with an empty cache. For a site that must not stop, put a load balancer in front that asks again and falls back to the site itself. For HAProxy:
+
+  ```
+  option redispatch
+  retries 3
+  retry-on conn-failure empty-response
+  http-request disable-l7-retry unless { method GET HEAD }
+  server clot 127.0.0.1:8080 check inter 1s fastinter 200ms fall 2 observe layer4 error-limit 2 on-error mark-down
+  server site 127.0.0.1:8000 check backup
+  ```
 
 ### When something goes wrong
 
@@ -170,9 +210,10 @@ Open <https://localhost:8443>. The browser warns you, because nobody signed this
 |---|---|
 | `502` | Your site refused the connection, or closed it before answering |
 | `504` | Your site didn't accept the connection in 3.5 seconds, or stayed silent for `--origin-timeout` |
+| `401` on `--admin` | The request doesn't show the token |
 | `503` | Too many requests to your site at once, or no memory left for them |
 | A page that stops with a network error | Your site stopped in the middle of an answer. Clot cuts the connection so that nobody takes a part for the whole |
-| `X-Cache: STALE` | The page has expired. Clot is renewing it, or your site is not answering |
+| `X-Cache: STALE` | The page has expired. Clot is renewing it, or your site fails |
 
 Each error is a line on stderr, without the query of the page, which could hold a secret:
 
@@ -236,6 +277,7 @@ python3 bench/run.py --seconds 5
 
 ```sh
 blood check && blood test
+blood test src/fuzz_tests.blood -k fuzz --fuzz 60s    # look for inputs that break it
 blood build clot.main -o clot && python3 tests/e2e.py
 python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 ```
@@ -248,7 +290,10 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
 | `src/front.blood` | TLS and HTTP/2, without a socket |
-| `src/site.blood` | Where the site is, when it has a name |
+| `src/site.blood` | Where the site is, and which origins are well |
+| `src/chores.blood` | What takes time: names, checks and the access log |
+| `src/access.blood` | The lines of the access log |
+| `src/stats.blood` | The counters, and `/metrics` |
 | `src/log.blood` | What went wrong, for stderr |
 | `src/worker.blood` | One event loop per thread |
 

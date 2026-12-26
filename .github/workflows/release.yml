@@ -64,6 +64,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     env:
       TOKEN: ${{ github.token }}
     steps:
@@ -74,10 +76,21 @@ jobs:
         with:
           merge-multiple: true
       - name: One image for both architectures
+        id: image
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image=$IMAGE:${GITHUB_REF_NAME#v}
           docker buildx imagetools create -t "$image" -t "$IMAGE:latest" "$image-x86_64" "$image-arm64"
+          echo "digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
+      # signed proof that this workflow made them from this commit: `gh attestation verify`
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: "*.tar.gz"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

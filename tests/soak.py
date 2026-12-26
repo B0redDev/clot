@@ -4,6 +4,7 @@
 python3 tests/soak.py [SECONDS] [WORKERS]
 """
 
+import json
 import random
 import signal
 import sys
@@ -177,7 +178,8 @@ with tempfile.TemporaryDirectory() as folder:
     origin.start()
     rules = Path(folder, "rules")
     rules.write_text(RULES)
-    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--config", str(rules), tls=True)
+    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--config", str(rules),
+                          "--access-log", f"{folder}/access.log", tls=True)
     try:
         clot.start()
         before, peak = descriptors(), 0
@@ -203,6 +205,9 @@ with tempfile.TemporaryDirectory() as folder:
         print("slowest, in seconds:", {name: round(s, 2) for name, s in slowest.items()})
         print(f"peak memory {peak} MB; descriptors {before} before, {after} after; CPU at rest {idle:.1%}")
         print(admin("/stats", "GET").body.decode().strip())
+        lines = [json.loads(line) for line in Path(folder, "access.log").read_text().splitlines()]
+        print(f"access log: {len(lines)} lines, {sum('cut' in line for line in lines)} of them cut")
+        assert len(lines) >= sum(done.values()), "answers are missing from the access log"
         assert not wrong, dict(wrong)
         assert len(done) == 4, "a protocol or the rules got no reply"
         assert idle < 0.05, "busy at rest"

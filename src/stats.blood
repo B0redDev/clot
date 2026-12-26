@@ -1,0 +1,170 @@
+/// What Clot counts, and how it tells it: JSON for people, the Prometheus text format for machines.
+namespace clot
+
+/// Upper limits of the buckets of a `Timing`, in milliseconds. One more bucket is for what took longer.
+priv const STATS_LIMITS: [u64; 12] = [1, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000]
+priv const STATS_SECONDS: [str; 12] = ["0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10"]
+priv const STATS_SOURCES: [str; 4] = ["hit", "stale", "miss", "pass"]
+
+/// How long things took.
+@derive(Copy)
+pub struct Timing {
+    priv buckets: [u64; 13]
+    priv sum_ms: u64
+}
+
+/// What one worker counted since it started, and how many connections it has now. It is the worker's own, which
+/// gives the others a copy at the end of each turn.
+@derive(Copy)
+pub struct Tally {
+    pub hits: u64
+    pub stale: u64
+    pub misses: u64
+    pub passes: u64
+    pub errors: u64
+    /// Answers by the first digit of their status. Place 0 is for clients that left before their answer was whole.
+    pub answers: [u64; 6]
+    pub bytes: u64
+    /// Whole answers by `Source`, from the end of the request's head to their last byte.
+    pub times: [Timing; 4]
+    /// From asking the site to the head of its answer.
+    pub origin: Timing
+    pub clients: u64
+    pub fetches: u64
+}
+
+pub fn Timing.new() -> Timing { Timing { buckets: [0; 13], sum_ms: 0 } }
+
+pub fn Timing.add(mut t: Timing, ms: u64) {
+    let i: u64 = 0
+    while i < 12 && ms > STATS_LIMITS[i] { i += 1 }
+    t.buckets[i] += 1
+    t.sum_ms += ms
+}
+
+priv fn stats_join(mut t: Timing, more: Timing) {
+    for i in 0u64..13 { t.buckets[i] += more.buckets[i] }
+    t.sum_ms += more.sum_ms
+}
+
+pub fn Tally.new() -> Tally {
+    Tally {
+        hits: 0, stale: 0, misses: 0, passes: 0, errors: 0, answers: [0; 6], bytes: 0,
+        times: [Timing.new(); 4], origin: Timing.new(), clients: 0, fetches: 0,
+    }
+}
+
+pub fn Tally.join(mut t: Tally, more: Tally) {
+    t.hits += more.hits
+    t.stale += more.stale
+    t.misses += more.misses
+    t.passes += more.passes
+    t.errors += more.errors
+    for i in 0u64..6 { t.answers[i] += more.answers[i] }
+    t.bytes += more.bytes
+    for i in 0u64..4 { stats_join(mut t.times[i], more.times[i]) }
+    stats_join(mut t.origin, more.origin)
+    t.clients += more.clients
+    t.fetches += more.fetches
+}
+
+/// `whole`: the client got all of it.
+pub fn Tally.answered(mut t: Tally, status: u16, from: Source, bytes: u64, ms: u64, whole: bool) {
+    t.bytes += bytes
+    if !whole {
+        t.answers[0] += 1
+        return
+    }
+    t.answers[std.num.min((status / 100).to_u64(), 5)] += 1
+    let i: u64 = match from { .Hit => 0, .Stale => 1, .Miss => 2, .Pass => 3 }
+    t.times[i].add(ms)
+}
+
+/// What does not come from a `Tally`.
+pub struct Around {
+    pub cache: Totals
+    pub max_bytes: u64
+    /// Lines of the access log that nobody wrote.
+    pub lost: u64
+    pub origins: u64
+    pub origins_down: u64
+    pub started_s: u64
+    pub reloads: u64
+}
+
+pub fn stats_json(mut out: std.bytes.Bytes, t: Tally, a: Around) {
+    let first = true
+    for (name, n) in [
+        ("hits", t.hits), ("stale", t.stale), ("misses", t.misses), ("passes", t.passes), ("errors", t.errors),
+        ("objects", a.cache.objects), ("bytes", a.cache.bytes), ("evicted", a.cache.evicted),
+    ] {
+        out.push_str(if first { "{\"" } else { ",\"" })
+        first = false
+        out.push_str(name)
+        out.push_str("\":")
+        out.push_u64(n)
+    }
+    out.push_byte('}')
+}
+
+pub fn stats_metrics(mut out: std.bytes.Bytes, t: Tally, a: Around) {
+    stats_head(mut out, "clot_requests_total", "counter", "Requests by what the cache said")
+    for (label, n) in [("hit", t.hits), ("stale", t.stale), ("miss", t.misses), ("pass", t.passes)] {
+        stats_line(mut out, "clot_requests_total", "cache", label, n)
+    }
+    stats_head(mut out, "clot_answers_total", "counter", "Answers by status; cut: the client left before the end")
+    for (i, label) in [(0u64, "cut"), (1u64, "1xx"), (2u64, "2xx"), (3u64, "3xx"), (4u64, "4xx"), (5u64, "5xx")] {
+        stats_line(mut out, "clot_answers_total", "code", label, t.answers[i])
+    }
+    stats_head(mut out, "clot_request_seconds", "histogram", "From a request to the last byte of its answer")
+    for i in 0u64..4 { stats_timing(mut out, "clot_request_seconds", "cache=\"${STATS_SOURCES[i]}\"", t.times[i]) }
+    stats_head(mut out, "clot_origin_seconds", "histogram", "From asking the site to the head of its answer")
+    stats_timing(mut out, "clot_origin_seconds", "", t.origin)
+    for (name, kind, help, n) in [
+        ("clot_errors_total", "counter", "What went wrong with the site or for lack of room", t.errors),
+        ("clot_sent_bytes_total", "counter", "Bytes sent to clients", t.bytes),
+        ("clot_clients", "gauge", "Requests and connections of clients that are open", t.clients),
+        ("clot_fetches", "gauge", "Requests to the site under way", t.fetches),
+        ("clot_cache_objects", "gauge", "Pages in the cache, each copy of its own", a.cache.objects),
+        ("clot_cache_bytes", "gauge", "Memory they take", a.cache.bytes),
+        ("clot_cache_limit_bytes", "gauge", "Memory they may take", a.max_bytes),
+        ("clot_cache_evicted_total", "counter", "Pages thrown out to make room", a.cache.evicted),
+        ("clot_origins", "gauge", "Addresses of the site", a.origins),
+        ("clot_origins_down", "gauge", "Those that do not answer their checks", a.origins_down),
+        ("clot_access_lost_total", "counter", "Lines missing from the access log", a.lost),
+        ("clot_reloads_total", "counter", "Configurations taken since the start", a.reloads),
+        ("clot_start_time_seconds", "gauge", "When Clot started, in unix time", a.started_s),
+    ] {
+        stats_head(mut out, name, kind, help)
+        stats_line(mut out, name, "", "", n)
+    }
+    stats_head(mut out, "clot_info", "gauge", "The version")
+    stats_line(mut out, "clot_info", "version", MAIN_VERSION, 1)
+}
+
+priv fn stats_head(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+priv fn stats_line(mut out: std.bytes.Bytes, name: str, label: str, value: str, n: u64) {
+    out.push_str(name)
+    if !label.is_empty() { out.push_str("{$label=\"$value\"}") }
+    out.push_byte(' ')
+    out.push_u64(n)
+    out.push_byte('\n')
+}
+
+/// Each bucket counts what the smaller ones do, too. `labels` go before `le`.
+priv fn stats_timing(mut out: std.bytes.Bytes, name: str, labels: str, t: Timing) {
+    let before: str = if labels.is_empty() { "" } else { "$labels," }
+    let alone: str = if labels.is_empty() { "" } else { "{$labels}" }
+    let sum: u64 = 0
+    for i in 0u64..13 {
+        sum += t.buckets[i]
+        let le: str = if i < 12 { STATS_SECONDS[i].clone() } else { "+Inf" }
+        out.push_str("${name}_bucket{${before}le=\"$le\"} $sum\n")
+    }
+    let ms = t.sum_ms % 1000
+    let zeros: str = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
+    out.push_str("${name}_sum$alone ${t.sum_ms / 1000}.$zeros$ms\n${name}_count$alone $sum\n")
+}

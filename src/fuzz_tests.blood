@@ -1,0 +1,154 @@
+/// What must hold for every input. `blood test` tries a few, `blood test --fuzz 60s src/fuzz_tests.blood` looks for more.
+namespace clot
+
+priv const FUZZ_NAMES: [str; 22] = [
+    "Host", "Cookie", "cookie", "Connection", "User-Agent", "X-Set", "x_set", "X-Other", "Accept-Encoding", "Range", "If-Range",
+    "If-None-Match", "If-Modified-Since", "Vary", "Cache-Control", "Set-Cookie", "ETag", "Age", "Expires", "Content-Type",
+    "X-Forwarded-For", "X-Forwarded-Proto",
+]
+priv const FUZZ_VALUES: [str; 34] = [
+    "a", "", " ", "\t", ",", ";", "=", "\"", "\\", "*", "/", "-", "gzip", ";q=0", "W/\"e\"", "bytes=", "0-1", "-5", "max-age=", "99999999999999999999",
+    "5", "private", "no-store", "stale-if-error=3", "X-Set", "x-set, close", "keep-alive", "member=1", "Sun, 06 Nov 1994 08:49:37 GMT", "https",
+    "accept-encoding", "x-other", "\u{e9}", "phone",
+]
+priv const FUZZ_WORDS: [str; 40] = [
+    "if", "then", "and", "not", "path", "host", "method", "header", "cookie", "query", "status", "pass", "set", "unset", "drop-query", "ttl",
+    "ttl-from", "X-Set", "X-Other", "Host", "Cookie", "User-Agent", "GET", "/a*", "*", "**", "*a*b*", "member*", "p=1", "5", "2h", "\"a b\"", "\"", "#",
+    "404", "grace", "origin", "a.example:80", "x*", "\u{e9}",
+]
+
+priv fn fuzz_text(mut t: std.Tape, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..t.pick(most) { out.push(FUZZ_VALUES[t.pick(34)]) }
+    out
+}
+
+/// Header lines, each ended by CRLF.
+priv fn fuzz_fields(mut t: std.Tape, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..t.pick(most) {
+        out.push(FUZZ_NAMES[t.pick(22)])
+        out.push(if t.bool() { ": " } else { ":" })
+        out.push(fuzz_text(mut t, 6))
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn fuzz_request(mut t: std.Tape) -> str {
+    let target: str = ["/", "/a", "/ab?p=1&&q", "/a?", "/x?&p=1&", "http://h.example/a?p=1", "http://h.example?p=1", "/a%2f*"][t.pick(8)].clone()
+    let method: str = ["GET", "HEAD", "POST", "OPTIONS"][t.pick(4)].clone()
+    "$method $target HTTP/1.1\r\nHost: a.example\r\n${fuzz_fields(mut t, 9)}\r\n"
+}
+
+/// Sets aside what Clot refuses before anything here sees it.
+priv fn fuzz_head(mut t: std.Tape, rx: str) -> http.RequestHead fails { std.NotFound } {
+    let scan: u64 = 0
+    let step = http.next_head(rx, mut scan, WORKER_MARKED_LIMITS)
+    t.assume(step is .Whole { .. })
+    let .Whole { head, end } = step else { fail std.NotFound {} }
+    t.assume(end == rx.len())
+    head
+}
+
+/// How many headers of the request are `name`, with `_` for `-` too.
+priv fn fuzz_count(rx: [u8], head: http.RequestHead, name: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = head.headers.off.to_u64()
+    let end: u64 = at + head.headers.len.to_u64()
+    while policy_line(rx, at, end) is .Some(l) {
+        at = l.next
+        if rules_same(name, rx[l.name_from..l.name_to]) { n += 1 }
+    }
+    n
+}
+
+test "fuzz: no configuration stops Clot, and what is wrong has a line" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let text: str = ""
+    for _ in 0..t.pick(40) {
+        text.push(FUZZ_WORDS[t.pick(40)])
+        text.push(if t.pick(5) == 0 { "\n" } else { " " })
+    }
+    try {
+        let r = Rules.parse(text, mut policy_test_settings())?
+        assert r.names.len() <= 40
+    } catch { BadRule { line, text: wrong } => { assert line >= 1 && line <= text.lines().len() && !wrong.is_empty() } }
+}
+
+test "fuzz: a request that went through the rules is still one, and says only what they set" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let r = Rules.parse(
+        "if cookie member* then set X-Set yes\nif header User-Agent *phone* and not path /a then set X-Other phone\nif query p then drop-query p=1 q\nif header Range * then unset cookie\nif path /x* then pass\nunset If-Range",
+        mut policy_test_settings())?
+    let rx = fuzz_request(mut t)
+    let head = fuzz_head(mut t, rx)?
+    let after = "GET /next HTTP/1.1\r\n\r\n"
+    let b = policy_test_bytes("$rx$after")
+    let (end, _) = r.apply(mut b, 0, rx.len(), head, mut std.bytes.Bytes.new())
+    assert std.bytes.eq(b.view_of()[end..], after)
+    let scan: u64 = 0
+    let limits = http.ConnLimits { max_head: WORKER_MARKED_LIMITS.max_head + r.growth, max_headers: WORKER_MARKED_LIMITS.max_headers + r.names.len() }
+    let step = http.next_head(b.view_of(), mut scan, limits)
+    assert step is .Whole { .. }
+    let .Whole { head: ruled, end: again } = step else { fail std.NotFound {} }
+    assert again == end && ruled.method == head.method && ruled.content_length == head.content_length && ruled.chunked == head.chunked
+    let said: [u8] = b.view_of()
+    for name in r.names { assert fuzz_count(said, ruled, name) <= 1 }
+    if fuzz_count(said, ruled, "x-set") == 1 {
+        let v = http.header(said, ruled, "x-set")?
+        assert std.bytes.eq(said[v.off.to_u64()..v.off.to_u64() + v.len.to_u64()], "yes")
+    }
+}
+
+test "fuzz: what fills the cache carries nothing of the visitor who asked" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rx = fuzz_request(mut t)
+    let head = fuzz_head(mut t, rx)?
+    let asked = asked_of(rx, head, policy_test_settings())
+    t.assume(asked.route is .Cached)
+    let tx = std.bytes.Bytes.new()
+    write_request(mut tx, rx, head, "", true, accepted_encoding(rx, head), "10.0.0.9")
+    let scan: u64 = 0
+    let step = http.next_head(tx.view_of(), mut scan, http.ConnLimits { max_head: 65_536, max_headers: 256 })
+    assert step is .Whole { .. }
+    let .Whole { head: sent, end } = step else { fail std.NotFound {} }
+    let told: u64 = 0
+    for name in ["cookie", "authorization", "range", "if-range", "if-none-match", "if-modified-since", "x-forwarded-for"] {
+        told += fuzz_count(tx.view_of(), sent, name)
+    }
+    assert end == tx.len() && sent.method == .Get && told == 0
+}
+
+test "fuzz: no answer that is private is kept, and what is kept answers the same request" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let rx = fuzz_request(mut t)
+    let head = fuzz_head(mut t, rx)?
+    let fields = fuzz_fields(mut t, 9)
+    let body = "0123456789"
+    let life = life_of(200, fields, .Some(10), policy_test_settings(), 1_000_000_000, if t.bool() { .Some(60) } else { .None })
+    let low = std.text.ascii_lower_str(fields)
+    assert !low.contains("set-cookie:") || life.is_none()
+    let o = object_of(200, fields, policy_test_bytes(body), .Some(10), life, rx, head, 0)
+    let asked = asked_of(rx, head, policy_test_settings())
+    assert life.is_none() || vary_matches(o.vary, asked, rx, head) || low.contains("\u{e9}") || rx.contains("\u{e9}")
+    let form = form_of(o, rx, head)
+    let inside = if form is .Part(p) { p.from < p.to && p.to <= 10 && p.of == 10 } else { true }
+    assert inside
+    for source in [Source.Hit, .Pass] {
+        let out = std.bytes.Bytes.new()
+        write_head(mut out, o, source, 5, true, form, .Length)
+        assert std.bytes.ends_with(out.view_of(), "\r\n\r\n") && std.bytes.starts_with(out.view_of(), "HTTP/1.1 ")
+    }
+}
+
+test "fuzz: an answer of the site reads the same however it is split" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces: [str; 18] = [
+        "HTTP/1.1 200 OK\r\n", "HTTP/1.1 204 No\r\n", "HTTP/1.0 200 OK\r\n", "HTTP/1.1 100 Continue\r\n\r\n", "Content-Length: 5\r\n", "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n", "X: y\r\n", "\r\n", "hello", "3\r\nabc\r\n", "0\r\n\r\n", "0\r\n", "\n", "\r", "5", "ffffffffffffffff\r\n", ";a=\"b\"",
+    ]
+    let wire: str = "HTTP/1.1 200 OK\r\n"
+    for _ in 0..t.pick(9) { wire.push(pieces[t.pick(18)]) }
+    assert !origin_every(wire, t.bool(), 1 + t.pick(12)).is_empty()
+}

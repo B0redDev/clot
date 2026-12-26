@@ -11,7 +11,7 @@ priv fn policy_test_head(rx: [u8]) -> http.RequestHead fails { std.NotFound } {
 priv fn policy_test_settings() -> Settings {
     let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
     let ignored: Vec<str> = ["_ga", "_utm"]
-    Settings { listen: any, admin: any, origin: any, workers: 1, max_object: 16, ignored_cookies: ignored }
+    Settings { listen: any, admin: any, workers: 1, max_object: 16, keep_ms: 0, ignored_cookies: ignored }
 }
 
 priv fn policy_test_route(rx: str) -> Route fails { std.NotFound } {
@@ -244,6 +244,21 @@ test "policy: Age is taken off the TTL" {
 test "policy: stale-while-revalidate sets the grace, must-revalidate removes it" {
     assert policy_test_life(200, "Cache-Control: max-age=60, stale-while-revalidate=30\r\n") == .Some(Life { ttl_ms: 60_000, grace_ms: 30_000, age_ms: 0 })
     assert policy_test_life(200, "Cache-Control: max-age=60, must-revalidate\r\n") == .Some(Life { ttl_ms: 60_000, grace_ms: 0, age_ms: 0 })
+}
+
+test "policy: a page is kept for a failing site unless it must be right" {
+    let s = policy_test_settings()
+    s.keep_ms = 9_000
+    let cases: [(str, u64); 4] = [
+        ("", 9_000),
+        ("Cache-Control: max-age=60, stale-if-error=5\r\n", 5_000),
+        ("Cache-Control: max-age=60, stale-if-error=0\r\n", 0),
+        ("Cache-Control: max-age=60, stale-if-error=5, must-revalidate\r\n", 0),
+    ]
+    for (fields, want) in cases {
+        let .Some(life) = life_of(200, fields, .Some(1), s, 0) else { fail std.NotFound {} }
+        assert life.keep_ms == want
+    }
 }
 
 test "policy: a variant is only served for the same request values" {

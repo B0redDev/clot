@@ -1,0 +1,55 @@
+/// What takes time and must not hold a worker up: finding and checking the site, and writing the access log.
+namespace clot
+
+/// How long it may miss that Clot is stopping.
+priv const CHORES_NAP_MS: i64 = 200
+
+/// Runs until the hub says stop.
+pub fn run_chores(hub: Hub) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe } {
+    let log = Log.new()
+    let site = SiteWatch.new()
+    let pen = Pen.new()
+    let lines = std.bytes.Bytes.new()
+    let era: u64 = 0
+    let start = std.sys.Clock.now() / 1_000_000
+    while hub.stop.load(std.sync.Ordering.SeqCst) == 0 {
+        std.sys.Clock.sleep(std.time.millis(CHORES_NAP_MS))
+        // Each reload opens the log again, so that it can be moved away first.
+        let now_era = hub.live_era.load(std.sync.Ordering.Acquire)
+        if now_era != era {
+            era = now_era
+            pen.open(hub.live.with { l => l.s.access_log.clone() })
+        }
+        chores_write(hub, mut pen, mut lines, mut log)
+        site.step(hub.site, std.sys.Clock.now() / 1_000_000 - start, hub.stop, mut log)
+        log.write(hub.telling)
+    }
+    chores_write(hub, mut pen, mut lines, mut log)
+    pen.close()
+}
+
+/// The lines of the last answers, once the workers are gone.
+pub fn end_chores(hub: Hub) needs { std.sys.Stdio, std.sys.Fs, LogPipe } {
+    let pen = Pen.new()
+    pen.open(hub.live.with { l => l.s.access_log.clone() })
+    chores_write(hub, mut pen, mut std.bytes.Bytes.new(), mut Log.new())
+    pen.close()
+}
+
+/// `lines`: what an unread standard output did not take the last time.
+priv fn chores_write(hub: Hub, mut pen: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Stdio, std.sys.Fs, LogPipe } {
+    let lost: u64 = 0
+    for id in 0..hub.access.len_linear() {
+        let fresh = std.bytes.Bytes.new()
+        hub.access[id].value.with { mut p =>
+            std.mem.swap(mut p.lines, mut fresh)
+            lost += p.lost
+            p.lost = 0
+        }
+        if lines.is_empty() { std.mem.swap(mut lines, mut fresh) } else { lines.push_bytes(fresh.view_of()) }
+    }
+    pen.write(mut lines, mut log)
+    lost += pen.lost
+    pen.lost = 0
+    let _ = hub.access_lost.fetch_add(lost, std.sync.Ordering.Relaxed)
+}

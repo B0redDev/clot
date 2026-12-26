@@ -20,6 +20,8 @@ priv struct StoreEntry {
     skip_until_ms: u64
     /// No refresh of a stale object before then.
     retry_at_ms: u64
+    /// The last fetch failed: what is kept for this case is served without waiting for the next one.
+    failing: bool
     /// What it counts against the shard: it is in the SIEVE list exactly when this is above 0.
     bytes: u64
     fetching: bool
@@ -153,14 +155,35 @@ pub fn Store.skip(st: Store, key: [u8], refresh: bool, brief: bool, now_ms: u64)
 }
 
 /// The fetch failed: keeps any stale object, holds back its next refresh, ends the fetch and
-/// returns who waited.
-pub fn Store.give_up(st: Store, key: [u8], now_ms: u64) -> Vec<Waiter> {
+/// returns who waited. `site`: the site is to blame, not the one request.
+pub fn Store.give_up(st: Store, key: [u8], now_ms: u64, site: bool = true) -> Vec<Waiter> {
     let retry_at = now_ms.saturating_add(STORE_RETRY_MS)
     st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_lookup(sh, key)
-        if i == STORE_NIL { [] } else { store_finish(mut sh, i, retry_at) }
+        if i == STORE_NIL { return [] }
+        let waiters = store_finish(mut sh, i, retry_at)
+        // An entry without objects is gone by now, and an empty slot says nothing.
+        sh.slab[i].failing = site
+        waiters
     }
 }
+
+/// After a failure: the copy that would have answered this request, if it is still kept.
+pub fn Store.rescue(st: Store, key: [u8], asked: Asked, rx: [u8], head: http.RequestHead, now_ms: u64) -> Option<Shared<Object>> {
+    st.shards[store_shard(st, key)].value.with { sh =>
+        let i = store_lookup(sh, key)
+        if i == STORE_NIL { return Option<Shared<Object>>.None }
+        let j = sh.slab[i].variants.len()
+        while j > 0 {
+            j -= 1
+            let fits = sh.slab[i].variants[j].with { o => now_ms < store_end(o) && vary_matches(o.vary, asked, rx, head) }
+            if fits { return .Some(sh.slab[i].variants[j].share()) }
+        }
+        Option<Shared<Object>>.None
+    }
+}
+
+priv fn store_end(o: Object) -> u64 { std.num.max(o.stale_until_ms, o.kept_until_ms) }
 
 /// Removes every variant of a key. A fetch already running must not store what it brings back.
 pub fn Store.purge(st: Store, key: [u8]) -> bool {
@@ -277,6 +300,7 @@ priv fn store_entry(mut sh: StoreShard, key: [u8]) -> u64 {
             waiters: [],
             skip_until_ms: 0,
             retry_at_ms: 0,
+            failing: false,
             bytes: 0,
             fetching: false,
             purged: false,
@@ -288,6 +312,7 @@ priv fn store_entry(mut sh: StoreShard, key: [u8]) -> u64 {
     sh.slab[i].key = std.slice.to_vec(key)
     sh.slab[i].visited = false
     sh.slab[i].retry_at_ms = 0
+    sh.slab[i].failing = false
     sh.index.insert(std.slice.to_vec(key), i)
     i
 }
@@ -298,8 +323,9 @@ priv fn store_answer(mut sh: StoreShard, i: u64, asked: Asked, rx: [u8], head: h
     while j > 0 {
         j -= 1
         // `Some(fresh)` when the variant answers this request.
+        let failing = sh.slab[i].failing
         let hit = sh.slab[i].variants[j].with { o =>
-            if vary_matches(o.vary, asked, rx, head) { Option<bool>.Some(now_ms < o.fresh_until_ms) } else { Option<bool>.None }
+            if (failing || now_ms < o.stale_until_ms) && vary_matches(o.vary, asked, rx, head) { Option<bool>.Some(now_ms < o.fresh_until_ms) } else { Option<bool>.None }
         }
         if hit is .Some(fresh) {
             sh.slab[i].visited = true
@@ -327,7 +353,7 @@ priv fn store_expire(mut sh: StoreShard, i: u64, now_ms: u64, mut dead: Vec<Shar
     let j = sh.slab[i].variants.len()
     while j > 0 {
         j -= 1
-        let gone = sh.slab[i].variants[j].with { o => now_ms >= o.stale_until_ms }
+        let gone = sh.slab[i].variants[j].with { o => now_ms >= store_end(o) }
         if gone {
             store_drop_variant(mut sh, i, j, mut dead)
             changed = true
@@ -380,6 +406,7 @@ priv fn store_reclaim(mut sh: StoreShard, i: u64) {
 priv fn store_finish(mut sh: StoreShard, i: u64, retry_at_ms: u64) -> Vec<Waiter> {
     let waiters = std.mem.take(mut sh.slab[i].waiters)
     sh.slab[i].retry_at_ms = retry_at_ms
+    sh.slab[i].failing = false
     sh.slab[i].fetching = false
     sh.slab[i].purged = false
     store_reclaim(mut sh, i)

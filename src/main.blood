@@ -1,12 +1,14 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]..."
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE]"
 /// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
-priv const MAIN_SETTINGS: [str; 12] = [
-    "origin", "listen", "tls-listen", "cert", "key", "admin", "workers", "memory-mb", "default-ttl", "grace",
-    "origin-timeout", "ignore-cookie",
+priv const MAIN_SETTINGS: [str; 16] = [
+    "origin", "health", "listen", "tls-listen", "cert", "key", "admin", "admin-token-file", "workers", "memory-mb",
+    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log",
 ]
+/// The shortest `admin-token-file` taken: shorter ones can be guessed.
+priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
 priv const MAIN_VERSION: str = "0.1.0"
 /// `run_workers` runs at most this many side by side.
@@ -98,7 +100,7 @@ priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Process, 
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
-    if s.tls_listen.is_some() || !s.config.is_empty() || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
+    if main_rereads(s) || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
     let watcher = std.sys.Signals.open(watched) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("clot: cannot watch signals")
@@ -112,6 +114,11 @@ priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Process, 
     let code = main_serve(s, move rules, watcher, signal_fd)
     watcher.close() ?? ()
     code
+}
+
+/// Whether a SIGHUP has something to read again.
+pub fn main_rereads(s: Settings) -> bool {
+    s.tls_listen.is_some() || !s.config.is_empty() || !s.access_log.is_empty() || !s.admin_token.is_empty()
 }
 
 priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
@@ -130,15 +137,16 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
         std.sys.Stdio.eprintln("clot: $workers workers need at least $least open files and the limit is $descriptors: raise it (ulimit -n) or lower --workers")
         return 1
     }
-    let addrs: Vec<std.sys.SocketAddr> = [s.origin]
-    let named = !s.origin_host.is_empty()
-    if named {
-        addrs = site_find(s.origin_host, s.origin.port())
-        if addrs.is_empty() {
-            std.sys.Stdio.eprintln("clot: cannot find ${s.origin_host}")
-            return 1
+    let origins = s.origins.clone()
+    let found = false
+    for i in 0..origins.len() {
+        if !origins[i].host.is_empty() {
+            origins[i].addrs = site_find(origins[i].host, origins[i].port)
+            if origins[i].addrs.is_empty() { std.sys.Stdio.eprintln("clot: cannot find ${origins[i].host}") }
         }
+        if !origins[i].addrs.is_empty() { found = true }
     }
+    if !found { return 1 }
     let server: Vec<tls.TlsServer> = Vec.new_linear()
     if s.tls_listen.is_some() && main_identity(s, mut server) is .Some(wrong) {
         std.sys.Stdio.eprintln("clot: $wrong")
@@ -150,15 +158,15 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
             return main_give_up(move server, 1)
         },
     }
-    let hub = Hub.open(workers, Site.open(s, move addrs), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules })
-    // The file can name the site later. One more than the pool has threads runs all the same, in the time that the
-    // others wait.
-    let finder = named || !s.config.is_empty()
-    let codes: Vec<u8> = std.tasks.run_workers(if finder { workers + 1 } else { workers }, { id =>
+    let started: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    let hub = Hub.open(workers, Site.open(s, move origins), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules }, started.to_u64())
+    // One more than the pool has threads runs all the same, in the time that the others wait.
+    let codes: Vec<u8> = std.tasks.run_workers(workers + 1, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
-        hub.site.watch(hub.stop, hub.telling)
+        run_chores(hub)
         0
     })
+    end_chores(hub)
     hub.close()
     st.close()
     for code in codes {
@@ -217,7 +225,6 @@ priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs } 
     let s = Settings {
         listen: std.sys.SocketAddr.unspecified(8080),
         admin: std.sys.SocketAddr.localhost(6082),
-        origin: std.sys.SocketAddr.localhost(0),
         workers: 0,
         ignored_cookies: [],
         args: args.clone(),
@@ -234,19 +241,36 @@ priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs } 
         i += 2
     }
     let rules = if s.config.is_empty() { Rules.none() } else { main_config(mut s)? }
+    let filed = !s.origins.is_empty()
     for at in pairs {
         let flag: str = args[at].clone()
         let name: str = if flag == "--ttl" { "default-ttl" } else { flag[std.num.min(2, flag.len())..].clone() }
         if !flag.starts_with("--") || !main_knows(name) { fail BadFlag { text: "unknown flag $flag; $MAIN_USAGE" } }
+        if name == "origin" && filed {
+            s.origins = []
+            filed = false
+        }
         main_set(mut s, name, args[at + 1]) catch { BadFlag { text } => fail BadFlag { text: "--$text" } }
     }
-    if s.origin.port() == 0 { fail BadFlag { text: "--origin is required; $MAIN_USAGE" } }
+    if s.origins.is_empty() { fail BadFlag { text: "--origin is required; $MAIN_USAGE" } }
     // Two listeners on one address would each get some of the connections.
     let tls_too = if s.tls_listen is .Some(a) { a == s.listen || a == s.admin } else { false }
     if tls_too || s.listen == s.admin { fail BadFlag { text: "listen, tls-listen and admin need different addresses" } }
     let secure = s.tls_listen.is_some()
     if secure == s.cert.is_empty() || secure == s.key.is_empty() { fail BadFlag { text: "tls-listen, cert and key go together" } }
+    if access_wrong(s.access_log) is .Some(wrong) { fail BadFlag { text: wrong } }
+    if !s.admin_token.is_empty() { s.admin_token = main_token(s.admin_token)? }
     (s, rules)
+}
+
+priv fn main_token(path: str) -> str needs { std.sys.Fs } fails { BadFlag } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail BadFlag { text: "cannot read $path" },
+        std.Malformed { .. } => fail BadFlag { text: "$path is not a text file" },
+    }
+    let token = text.trim()
+    if token.len() < MAIN_TOKEN { fail BadFlag { text: "the token in $path must have at least $MAIN_TOKEN characters" } }
+    token
 }
 
 priv fn main_knows(name: str) -> bool {
@@ -259,7 +283,21 @@ priv fn main_knows(name: str) -> bool {
 /// `name` is one of `MAIN_SETTINGS`. What is wrong starts with it.
 priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
     if name == "origin" {
-        main_origin(mut s, value)?
+        s.origins.push(main_origin(value)?)
+    } else if name == "health" {
+        let clean = value.contains("/")
+        for i in 0..value.len() {
+            if value.byte(i) <= ' ' || value.byte(i) > '~' { clean = false }
+        }
+        if !clean { fail BadFlag { text: "health wants a page like /health or example.com/health, not $value" } }
+        s.health = value.clone()
+    } else if name == "admin-token-file" {
+        // `main_settings` reads it.
+        s.admin_token = value.clone()
+    } else if name == "access-log" {
+        s.access_log = value.clone()
+    } else if name == "keep" {
+        s.keep_ms = main_time(name, value, 0, 315_360_000)? * 1000
     } else if name == "listen" {
         s.listen = main_addr(name, value)?
     } else if name == "tls-listen" {
@@ -288,7 +326,7 @@ priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
 }
 
 /// An address, or a name and a port.
-priv fn main_origin(mut s: Settings, value: str) fails { BadFlag } {
+priv fn main_origin(value: str) -> Origin fails { BadFlag } {
     let wrong: str = "origin wants your site as 127.0.0.1:8000 or example.com:80, not $value"
     let colon = std.bytes.find_byte(value, 0, value.len(), ':')
     let host: str = value[0..colon].clone()
@@ -298,16 +336,15 @@ priv fn main_origin(mut s: Settings, value: str) fails { BadFlag } {
         if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { named = false }
     }
     let numeric: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(value)?) } catch { std.Malformed { .. } => .None }
+    let port: u16 = 0
     if numeric is .Some(addr) {
-        s.origin = addr
-        s.origin_host = ""
+        port = addr.port()
+        host = ""
     } else if named {
-        s.origin = std.sys.SocketAddr.localhost(main_number("origin", value[std.num.min(colon + 1, value.len())..], 0, 65_535)?.to_u16())
-        s.origin_host = host
-    } else {
-        fail BadFlag { text: wrong }
+        port = main_number("origin", value[std.num.min(colon + 1, value.len())..], 0, 65_535)?.to_u16()
     }
-    if s.origin.port() == 0 { fail BadFlag { text: wrong } }
+    if port == 0 { fail BadFlag { text: wrong } }
+    Origin { host, port, addrs: if numeric is .Some(addr) { [addr] } else { [] } }
 }
 
 priv fn main_addr(flag: str, value: str) -> std.sys.SocketAddr fails { BadFlag } {

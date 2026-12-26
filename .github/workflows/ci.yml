@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,7 +18,10 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 90
+    env:
+      # every night there is time to look further
+      NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,6 +36,10 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      - run: blood test --asan
+      - run: blood test --tsan
+      - name: Look for inputs that break what must always hold
+        run: blood test src/fuzz_tests.blood -k fuzz --fuzz "$([ "$NIGHTLY" = true ] && echo 300s || echo 10s)"
       - run: blood build clot.main -o clot
       - run: python3 tests/e2e.py
-      - run: python3 tests/soak.py
+      - run: python3 tests/soak.py "$([ "$NIGHTLY" = true ] && echo 1800 || echo 30)"

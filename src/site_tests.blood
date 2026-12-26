@@ -4,35 +4,79 @@ priv fn site_test_addrs(list: Vec<str>) -> Vec<std.sys.SocketAddr> fails { std.M
     std.sys.SocketAddr.from_dns(list, 80)?
 }
 
+priv fn site_test_origin(host: str, list: Vec<str>) -> Origin fails { std.Malformed } {
+    Origin { host: host.clone(), port: 80, addrs: site_test_addrs(list)? }
+}
+
+priv fn site_test_era(site: Site) -> u64 { site.era.load(std.sync.Ordering.Relaxed) }
+
+/// The addresses that get requests, in turn.
+priv fn site_test_live(site: Site) -> str {
+    let (_, n) = site.pick(0)
+    let all: Vec<str> = []
+    for i in 0..n {
+        let (a, _) = site.pick(i)
+        all.push(a.ip().text())
+    }
+    std.text.join(all, " ")
+}
+
 test "site: every address gets its turn, and only other ones make another era" {
-    let any = std.sys.SocketAddr.localhost(80)
-    let s = Settings { listen: any, admin: any, origin: any, origin_host: "web", workers: 1, ignored_cookies: [] }
-    let two = site_test_addrs(["10.0.0.1", "10.0.0.2"])?
-    let turned = site_test_addrs(["10.0.0.2", "10.0.0.1"])?
-    let other = site_test_addrs(["10.0.0.3"])?
-    let site = Site.open(s, move two)
+    let s = policy_test_settings()
+    let site = Site.open(s, [site_test_origin("web", ["10.0.0.1", "10.0.0.2"])?, site_test_origin("", ["10.0.0.2"])?])
     defer site.close()
-    let (first, n) = site.pick(0)
-    let (second, _) = site.pick(3)
-    assert n == 2 && first.text() == "10.0.0.1:80" && second.text() == "10.0.0.2:80"
-    site.move_to("web", 80, move turned)
-    assert site.era.load(std.sync.Ordering.Relaxed) == 0
-    site.move_to("web", 80, move other)
-    assert site.era.load(std.sync.Ordering.Relaxed) == 1
-    let (now, _) = site.pick(7)
-    assert now.text() == "10.0.0.3:80"
-    // Another name has no address yet, and what comes late for the old one is not for it.
-    s.origin_host = "new"
+    assert site_test_live(site) == "10.0.0.1 10.0.0.2"
+    let (third, _) = site.pick(3)
+    assert third.text() == "10.0.0.2:80"
+    site.learn(1, [site_test_origin("web", ["10.0.0.2", "10.0.0.1"])?], [])
+    assert site_test_era(site) == 0
+    site.learn(1, [site_test_origin("web", ["10.0.0.3"])?], [])
+    assert site_test_era(site) == 1 && site_test_live(site) == "10.0.0.3"
+}
+
+test "site: an address that is down gets no requests, unless all are" {
+    let two = site_test_origin("", ["10.0.0.1", "10.0.0.2"])?
+    let site = Site.open(policy_test_settings(), [two.clone()])
+    defer site.close()
+    site.learn(1, [two.clone()], site_test_addrs(["10.0.0.1"])?)
+    assert site_test_live(site) == "10.0.0.2" && site_test_era(site) == 1
+    let (all, down) = site.count()
+    assert all == 2 && down == 1
+    site.learn(1, [two.clone()], site_test_addrs(["10.0.0.1", "10.0.0.2"])?)
+    assert site_test_live(site) == "10.0.0.1 10.0.0.2"
+    site.learn(1, [two.clone()], [])
+    assert site_test_era(site) == 2
+}
+
+test "site: a new configuration keeps what is known, and nothing late changes it" {
+    let s = policy_test_settings()
+    let site = Site.open(s, [site_test_origin("web", ["10.0.0.1"])?])
+    defer site.close()
+    // A name not found yet: the old address goes on.
+    s.origins = [Origin { host: "new", port: 80, addrs: [] }]
     site.point(s)
-    let late = site_test_addrs(["10.0.0.4"])?
-    site.move_to("web", 80, move late)
-    let (still, _) = site.pick(0)
-    assert still.text() == "10.0.0.3:80" && site.era.load(std.sync.Ordering.Relaxed) == 1
-    s.origin_host = ""
-    s.origin = std.sys.SocketAddr.localhost(81)
+    assert site_test_live(site) == "10.0.0.1" && site_test_era(site) == 0
+    site.learn(1, [site_test_origin("web", ["10.0.0.9"])?], [])
+    assert site_test_live(site) == "10.0.0.1"
+    site.learn(2, [site_test_origin("new", ["10.0.0.2"])?], [])
+    assert site_test_live(site) == "10.0.0.2"
+    s.origins = [Origin { host: "new", port: 80, addrs: [] }, site_test_origin("", ["10.0.0.3"])?]
     site.point(s)
-    let (plain, _) = site.pick(0)
-    assert plain.text() == "127.0.0.1:81" && site.era.load(std.sync.Ordering.Relaxed) == 2
+    assert site_test_live(site) == "10.0.0.2 10.0.0.3"
+}
+
+test "site: two failed checks in a row take an address out, one good one brings it back" {
+    let x = SiteWatch.new()
+    let log = Log.new()
+    let down: Vec<std.sys.SocketAddr> = []
+    let a = std.sys.SocketAddr.localhost(80)
+    for ok in [false, true, false] { site_judge(mut x, a, ok, mut down, mut log) }
+    assert down.is_empty() && log.lines.is_empty()
+    for _ in 0..3 { site_judge(mut x, a, false, mut down, mut log) }
+    assert down == [a]
+    site_judge(mut x, a, true, mut down, mut log)
+    assert down.is_empty()
+    assert log.lines.to_str()? == "clot: 127.0.0.1:80 does not answer: it gets no requests while another one does\nclot: 127.0.0.1:80 answers again\n"
 }
 
 test "site: a name gives its addresses, an unknown one none" {

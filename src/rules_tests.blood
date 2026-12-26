@@ -125,7 +125,7 @@ test "rules: comments, quotes and empty lines" {
 test "rules: settings stand among them" {
     let s = policy_test_settings()
     let r = Rules.parse("origin site.example:81 # here\nlisten 0.0.0.0:80\nmemory-mb 10\nttl 5\ndefault-ttl 1h\ngrace 90\nignore-cookie _x", mut s)?
-    assert s.origin_host == "site.example" && s.origin.port() == 81 && s.listen.text() == "0.0.0.0:80"
+    assert s.origins.len() == 1 && s.origins[0].host == "site.example" && s.origins[0].port == 81 && s.listen.text() == "0.0.0.0:80"
     assert s.max_bytes == 10_485_760 && s.default_ttl_ms == 3_600_000 && s.grace_ms == 90_000
     assert s.ignored_cookies == ["_ga", "_utm", "_x"] && r.idle()
 }

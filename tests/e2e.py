@@ -27,7 +27,7 @@ BIN = os.environ.get("CLOT_BIN") or str(Path(__file__).resolve().parent.parent /
 HOST = "clot.test"
 FRESH = "Cache-Control: max-age=60"
 COOKIE = "Cookie: session=1"
-LIMIT_S = 150
+LIMIT_S = 240
 
 Response = namedtuple("Response", "status headers body")
 
@@ -1189,6 +1189,185 @@ def config_alone():
         eq(get("/after-all").status, 200, "a page after all the reloads")
 
 
+def metrics(headers=()):
+    """Every sample of /metrics by its name and labels."""
+    text = admin("/metrics", "GET", headers).body.decode()
+    return {k: float(v) for k, v in (line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#"))}
+
+
+def counted():
+    """The metrics and the access log tell what clients saw."""
+    with tempfile.TemporaryDirectory() as folder, Ruled(f"access-log {folder}/access.log\n", "--workers", "1") as ruled:
+        log = Path(folder, "access.log")
+
+        def lines(path=log):
+            return [json.loads(line) for line in path.read_text().splitlines()]
+
+        t = url("/seen", size=50_000, h=FRESH) + "&secret=1"
+        cached(get(t), "MISS", "first")
+        cached(get(t), "HIT", "second")
+        eq(get(t, ["Range: bytes=0-9"]).status, 206, "a range")
+        eq(get(url("/lost", status=404), [COOKIE]).status, 404, "a page that is not there")
+        eq(get(url("/late", delay=300)).status, 200, "a slow page")
+        with Client() as c:
+            c.send(b"NONSENSE\r\n\r\n")
+            assert c.response().status >= 400, "nonsense got an answer"
+        with Client(rcvbuf=4096) as c:
+            c.send(request(url("/left", size=30_000_000), headers=[COOKIE]))
+            c.fill()
+        eventually(lambda: len(lines()) == 7, "seven lines")
+        got = lines()
+        eq([(x["status"], x["cache"]) for x in got], [(200, "MISS"), (200, "HIT"), (206, "HIT"), (404, "PASS"), (200, "MISS"),
+                                                     (got[5]["status"], "PASS"), (200, "PASS")], "statuses")
+        eq([x.get("path") for x in got], ["/seen"] * 3 + ["/lost", "/late", None, "/left"], "paths")
+        eq({x["host"] for x in got if "host" in x}, {HOST}, "hosts")
+        assert "secret" not in log.read_text() and "session" not in log.read_text(), "the log has a query or a cookie"
+        assert got[0]["bytes"] > 50_000 and got[2]["bytes"] < 1_000, got
+        assert 300 <= got[4]["ms"] < 1_500, got[4]
+        eq([x.get("cut", False) for x in got], [False] * 6 + [True], "cut answers")
+        m = metrics()
+        eq([m[f'clot_requests_total{{cache="{k}"}}'] for k in ("hit", "miss", "pass")], [2, 2, 2], "requests")
+        eq([m[f'clot_answers_total{{code="{k}"}}'] for k in ("cut", "2xx")], [1, 4], "answers")
+        eq(m['clot_request_seconds_count{cache="miss"}'], 2, "timed misses")
+        assert 0.3 <= m['clot_request_seconds_sum{cache="miss"}'] < 1.5, m
+        assert m['clot_origin_seconds_bucket{le="0.25"}'] < m["clot_origin_seconds_count"], "the slow page looks fast"
+        # as logrotate does it
+        log.rename(f"{folder}/old.log")
+        get("/between")
+        eventually(lambda: len(lines(Path(folder, "old.log"))) == 8, "a line in the file that was moved")
+        clot.proc.send_signal(signal.SIGHUP)
+        eventually(log.exists, "a new file")
+        get("/after")
+        eventually(lambda: [x["path"] for x in lines()] == ["/after"], "a line in the new file")
+        eq(metrics()["clot_reloads_total"], 1, "reloads")
+        # what was answered last is written before Clot is gone
+        for i in range(50):
+            get(f"/last{i}")
+        clot.proc.send_signal(signal.SIGTERM)
+        eq(clot.proc.wait(timeout=3), 0, "exit code")
+        eq(len(lines()), 51, "lines at the end")
+        os.mkfifo(f"{folder}/pipe")
+        for bad in (f"{folder}/pipe", f"{folder}/no/such", folder):
+            ruled.write(f"access-log {bad}\n")
+            run = subprocess.run(clot.args, capture_output=True, text=True, timeout=5)
+            assert run.returncode == 2 and "access-log" in run.stderr, f"{bad}: {run}"
+
+
+def unread_access_log():
+    """The standard output is a pipe that nobody reads: Clot must answer, and stop, all the same."""
+    out, into = os.pipe()
+    fcntl.fcntl(into, fcntl.F_SETPIPE_SZ, 4096)
+    server = Clot(origin.port, "--workers", "1", "--access-log", "-")
+    server.log = tempfile.TemporaryFile()
+    server.proc = subprocess.Popen(server.args, stdout=into, stderr=server.log)
+    os.close(into)
+    try:
+        eventually(lambda: server.proc.poll() is None and not socket.socket().connect_ex(("127.0.0.1", server.port)), "a server")
+        with Client(server.port) as c:
+            for i in range(300):
+                c.send(request(f"/{'x' * 300}{i % 3}"))
+                eq(c.response().status, 200, f"request {i}")
+        time.sleep(0.5)
+        server.proc.send_signal(signal.SIGTERM)
+        eq(server.proc.wait(timeout=3), 0, "exit code")
+        first = os.read(out, 4096).split(b"\n")[0]
+        eq(json.loads(first)["status"], 200, "the first line")
+    finally:
+        os.close(out)
+        server.stop()
+
+
+def old_pages_for_a_failing_site():
+    """Past its grace a page is only for a site that fails, and then nobody waits for the site twice."""
+    with Ruled("default-ttl 1\ngrace 0\nkeep 1m\norigin-timeout 1\n"):
+        fine = {p: get(url(p, size=100)) for p in ("/keep-500", "/keep-hang", "/keep-cut", "/keep-gone", "/keep-strict")}
+        strict = url("/keep-strict-2", h="Cache-Control: max-age=1, must-revalidate")
+        get(strict)
+        time.sleep(1.2)
+        cached(get(url("/keep-gone", size=100)), "MISS", "a page past its time from a site that is well")
+        time.sleep(1.2)
+        origin.overrides.update({"/keep-500": {"status": ["503"]}, "/keep-hang": {"hang": ["1"]}, "/keep-cut": {"cut": ["1"]},
+                                 "/keep-gone": {"status": ["404"]}, "/keep-strict-2": {"status": ["500"]}})
+        for path in ("/keep-500", "/keep-hang"):
+            got = burst(url(path, size=100), 5)
+            for r in got:
+                cached(r, "STALE", path)
+                eq(r.body, fine[path].body, f"{path}: the old page")
+            begin = time.monotonic()
+            cached(get(url(path, size=100)), "STALE", f"{path} again")
+            assert time.monotonic() - begin < 0.5, "a visitor waited for a site known to fail"
+        eq(get(url("/keep-gone", size=100)).status, 404, "a page that the site removed")
+        eq(get(strict).status, 500, "a page that must be right")
+        origin.overrides.clear()
+        time.sleep(1.2)
+        get(url("/keep-500", size=100))
+        eventually(lambda: get(url("/keep-500", size=100)).headers["x-cache"] == "HIT", "a fresh page once the site is back")
+
+
+def several_origins():
+    """Requests go to each origin that is well, and nobody notices when one is not."""
+    a, b = Origin(), Origin()
+    for o in (a, b):
+        o.start()
+    with Ruled(f"origin 127.0.0.1:{a.port}\norigin 127.0.0.1:{b.port}\nhealth {HOST}/health\n") as ruled:
+        clot.stop()
+        clot.args = [BIN, "--config", ruled.file.name, "--listen", f"127.0.0.1:{clot.port}", "--admin", f"127.0.0.1:{clot.admin}"]
+        clot.start()
+
+        def share(tag):
+            for i in range(40):
+                # its own connection to the site: a POST never gets a used one
+                eq(get(f"/{tag}{i}", [COOKIE], "POST", b"x").status, 200, f"{tag}{i}")
+            return [sum(n for p, n in o.hits.items() if p.startswith(f"/{tag}")) for o in (a, b)]
+
+        both = share("both")
+        assert min(both) >= 10, f"not shared out: {both}"
+        eventually(lambda: a.hits["/health"] and b.hits["/health"], "checks of both")
+        eq(a.seen["/health"][0].get("Host") or a.seen["/health"][0].get("host"), HOST, "Host of a check")
+        b.overrides["/health"] = {"status": ["503"]}
+        deadline = time.monotonic() + 15
+        while metrics()["clot_origins_down"] != 1:
+            assert time.monotonic() < deadline, "the sick origin still counts as well"
+            time.sleep(0.2)
+        eq(share("one"), [40, 0], "requests while one is down")
+        assert "does not answer" in clot.said(), clot.tail()
+        b.overrides.clear()
+        deadline = time.monotonic() + 10
+        while metrics()["clot_origins_down"]:
+            assert time.monotonic() < deadline, "the origin that is well again counts as down"
+            time.sleep(0.2)
+        assert min(share("again")) >= 10, "not shared out again"
+        # one that refuses connections costs nobody an error, before any check has seen it
+        dead = free_port()
+        ruled.reload(f"origin 127.0.0.1:{dead}\norigin 127.0.0.1:{a.port}\n", "clot: reloaded")
+        eq(share("dead")[0], 40, "requests next to a dead origin")
+
+
+def admin_token():
+    with tempfile.TemporaryDirectory() as folder:
+        token = Path(folder, "token")
+        token.write_text("correct horse battery\n")
+        with Ruled(f"admin-token-file {token}\n") as ruled:
+            t = url("/token", h=FRESH)
+            get(t)
+            for wrong in ([], ["Authorization: Bearer wrong"], ["Authorization: Bearer correct horse batter"], ["Authorization: Bearer "],
+                          ["Authorization: Basic correct horse battery"], ["Authorization: correct horse battery"]):
+                for path, method in (("/stats", "GET"), ("/metrics", "GET"), ("/purge-all", "POST"), ("/nothing", "GET")):
+                    eq(admin(path, method, wrong).status, 401, f"{path} with {wrong}")
+                eq(purge_method(t, *wrong).status, 401, f"PURGE with {wrong}")
+            cached(get(t), "HIT", "a page that nobody was allowed to purge")
+            right = "Authorization: bearer correct horse battery"
+            eq(metrics([right])["clot_cache_objects"], 1, "objects")
+            eq(json.loads(purge_method(t, right).body), {"purged": True}, "PURGE with the token")
+            token.write_text("another one, just as long")
+            clot.proc.send_signal(signal.SIGHUP)
+            eventually(lambda: admin("/stats", "GET", [right]).status == 401, "the old token refused")
+            token.write_text("short")
+            run = subprocess.run(clot.args, capture_output=True, text=True, timeout=5)
+            assert run.returncode == 2 and "at least 16" in run.stderr and "short" not in run.stderr, run
+            assert "horse" not in clot.said(), "a token in the log"
+
+
 def flags_win():
     with Ruled("workers 1\ndefault-ttl 0\norigin 127.0.0.1:1\n", "--ttl", "1m"):
         cached(get("/flags"), "MISS", "first")
@@ -1958,6 +2137,11 @@ def main():
             ("rules: a wrong file is refused", rules_refused),
             ("config: a file alone, and what a reload changes", config_alone),
             ("config: a flag counts more than the file", flags_win),
+            ("metrics and access log", counted),
+            ("an access log that nobody reads", unread_access_log),
+            ("old pages for a failing site", old_pages_for_a_failing_site),
+            ("several origins", several_origins),
+            ("a token for the admin port", admin_token),
             ("the site learns the client's address", client_address),
             ("a request with many headers", many_headers),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],

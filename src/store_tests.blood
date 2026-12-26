@@ -1,9 +1,79 @@
 namespace clot
 
 /// 64 shards of `shard_bytes` each; uncacheable marks last 100 ms.
+test "store: a page past its grace only stands in for a site that fails" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let st = store_test_open(100_000)?
+        let asked = asked_of(rx, head, policy_test_settings())
+        let me = Waiter { worker: 0, slot: 0, gen: 0 }
+        let life = Life { ttl_ms: 100, grace_ms: 50, age_ms: 0, keep_ms: 1_000 }
+        let page = Shared.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
+        assert store_test_word(st.find("k", asked, rx, head, me, 0)) == "lead"
+        let _ = st.fill("k", page, 0)
+        page.release()
+        assert store_test_word(st.find("k", asked, rx, head, me, 99)) == "fresh"
+        // Whoever comes after the grace asks the site, and gets the old page once that has failed.
+        assert store_test_word(st.find("k", asked, rx, head, me, 200)) == "lead"
+        assert store_test_rescued(st.rescue("k", asked, rx, head, 200))
+        let _ = st.give_up("k", 200)
+        // From then on nobody waits: one request a second asks behind their backs.
+        assert store_test_word(st.find("k", asked, rx, head, me, 300)) == "stale"
+        assert store_test_word(st.find("k", asked, rx, head, me, 1_100)) == "lead"
+        st.close()
+    }
+}
+
+test "store: a request refused on its own does not bring old pages back" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let st = store_test_open(100_000)?
+        let asked = asked_of(rx, head, policy_test_settings())
+        let me = Waiter { worker: 0, slot: 0, gen: 0 }
+        let life = Life { ttl_ms: 100, grace_ms: 0, age_ms: 0, keep_ms: 1_000 }
+        let page = Shared.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
+        assert store_test_word(st.find("k", asked, rx, head, me, 0)) == "lead"
+        let _ = st.fill("k", page, 0)
+        page.release()
+        assert store_test_word(st.find("k", asked, rx, head, me, 200)) == "lead"
+        let _ = st.give_up("k", 200, false)
+        assert store_test_word(st.find("k", asked, rx, head, me, 300)) == "lead"
+        let _ = st.give_up("k", 300)
+        assert st.purge("k")
+        assert !store_test_rescued(st.rescue("k", asked, rx, head, 300))
+        st.close()
+    }
+}
+
+priv fn store_test_rescued(move o: Option<Shared<Object>>) -> bool {
+    if move o is .Some(x) {
+        x.release()
+        return true
+    }
+    false
+}
+
+priv fn store_test_word(move f: Found) -> str {
+    match move f {
+        .Fresh(o) => {
+            o.release()
+            "fresh"
+        },
+        .Stale { object, lead } => {
+            object.release()
+            if lead { "stale and lead" } else { "stale" }
+        },
+        .Lead => "lead",
+        .Queued => "queued",
+        .Skip => "skip",
+    }
+}
+
 priv fn store_test_open(shard_bytes: u64) -> Store needs { std.sys.Random } fails { std.sys.IoError } {
     let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
-    Store.open(Settings { listen: any, admin: any, origin: any, workers: 1, max_bytes: shard_bytes * 64, skip_ms: 100, ignored_cookies: [] })?
+    Store.open(Settings { listen: any, admin: any, workers: 1, max_bytes: shard_bytes * 64, skip_ms: 100, ignored_cookies: [] })?
 }
 
 priv fn store_test_drop(move o: Shared<Object>) -> u16 {

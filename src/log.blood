@@ -46,7 +46,7 @@ pub fn Log.turn(mut l: Log, now_ms: u64) {
 /// that. `busy` is shared by all who write there, or two could take the same room.
 pub fn Log.write(mut l: Log, busy: Atomic<u32>) needs { std.sys.Stdio, LogPipe } {
     if l.lines.is_empty() || busy.swap(1, std.sync.Ordering.AcqRel) != 0 { return }
-    while !l.lines.is_empty() && log_ready() {
+    while !l.lines.is_empty() && log_ready(2) {
         let n = log_piece(l.lines.view_of())
         std.sys.Stdio.write_err_bytes_no_sigpipe(l.lines.view_of()[0..n]) ?? ()
         l.lines.consume(n)
@@ -54,9 +54,9 @@ pub fn Log.write(mut l: Log, busy: Atomic<u32>) needs { std.sys.Stdio, LogPipe }
     busy.store(0, std.sync.Ordering.Release)
 }
 
-priv fn log_ready() -> bool needs { LogPipe } {
+priv fn log_ready(fd: i32) -> bool needs { LogPipe } {
     // POLLOUT.
-    let p = LogPoll { fd: 2, events: 4, revents: 0 }
+    let p = LogPoll { fd, events: 4, revents: 0 }
     LogPipe.poll(mut p, 1, 0) > 0
 }
 

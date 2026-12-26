@@ -5,9 +5,9 @@ namespace clot
 pub struct Settings {
     pub listen: std.sys.SocketAddr
     pub admin: std.sys.SocketAddr
-    /// Only its port counts when `origin_host` has a name.
-    pub origin: std.sys.SocketAddr
-    pub origin_host: str = ""
+    pub origins: Vec<Origin> = []
+    /// What to ask the origins for, to see whether they are well: `HOST/PATH`, `/PATH` or empty.
+    pub health: str = ""
     pub tls_listen: Option<std.sys.SocketAddr> = .None
     /// PEM files, for `tls_listen` only.
     pub cert: str = ""
@@ -18,6 +18,8 @@ pub struct Settings {
     pub max_body: u64 = 67_108_864
     pub default_ttl_ms: u64 = 120_000
     pub grace_ms: u64 = 10_000
+    /// How long after its time a page may stand in for a site that fails.
+    pub keep_ms: u64 = 3_600_000
     pub skip_ms: u64 = 120_000
     pub connect_ms: u64 = 3_500
     pub origin_ms: u64 = 60_000
@@ -27,6 +29,10 @@ pub struct Settings {
     /// The command line, to read it all again, and the file it names, or empty.
     pub args: Vec<str> = []
     pub config: str = ""
+    /// A file, `-` for the standard output, or empty.
+    pub access_log: str = ""
+    /// What requests to `admin` must show, or empty.
+    pub admin_token: str = ""
 }
 
 /// One request header a response varies on, with the value it was made for.
@@ -48,6 +54,8 @@ pub struct Object {
     pub born_ms: u64
     pub fresh_until_ms: u64
     pub stale_until_ms: u64
+    /// Until then it may still stand in for a site that fails, if that is later.
+    pub kept_until_ms: u64 = 0
     /// Who keeps it in memory: see `hold_object`.
     pub holds: Atomic<u64>
 }
@@ -58,6 +66,8 @@ pub struct Life {
     pub ttl_ms: u64
     pub grace_ms: u64
     pub age_ms: u64
+    /// Counted from the end of `ttl_ms`, like `grace_ms`.
+    pub keep_ms: u64 = 0
 }
 
 /// A response read whole from the origin. `fields` are its raw header lines, each ended by CRLF.

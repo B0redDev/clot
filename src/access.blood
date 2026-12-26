@@ -1,0 +1,156 @@
+/// The access log: a line of JSON for each answer. Workers only gather lines; the thread that does the chores writes
+/// them, because a disk may be slow. No address, query or cookie is in it: they can tell who somebody is.
+namespace clot
+
+/// What a worker's lines may take while they wait. Past this they are only counted.
+priv const ACCESS_WAITING: u64 = 4_194_304
+/// Of a host and of a path. Even if each byte needs six, the line fits in what a pipe takes at once.
+priv const ACCESS_HOST: u64 = 200
+priv const ACCESS_PATH: u64 = 400
+
+/// Lines of one worker on their way to the file.
+pub struct AccessPage {
+    pub lines: std.bytes.Bytes
+    pub lost: u64
+}
+
+/// What one line is about. `head` is the request in `rx`, `None` when it could not be read.
+pub struct AccessEntry {
+    pub status: u16
+    pub from: Source
+    pub ms: u64
+    pub bytes: u64
+    pub whole: bool
+}
+
+pub fn AccessPage.new() -> AccessPage { AccessPage { lines: std.bytes.Bytes.new(), lost: 0 } }
+
+/// Takes all of `fresh`, which is empty afterwards.
+pub fn AccessPage.take(mut p: AccessPage, mut fresh: std.bytes.Bytes) {
+    if p.lines.is_empty() {
+        std.mem.swap(mut p.lines, mut fresh)
+    } else if p.lines.len() + fresh.len() > ACCESS_WAITING {
+        p.lost += std.bytes.count_byte(fresh.view_of(), '\n')
+    } else {
+        p.lines.push_bytes(fresh.view_of())
+    }
+    fresh.clear()
+}
+
+pub fn access_line(mut out: std.bytes.Bytes, wall_s: u64, e: AccessEntry, rx: [u8], head: Option<http.RequestHead>) {
+    out.push_str("{\"time\":\"")
+    out.push_str(std.time.format_rfc3339(std.time.Timestamp { ns: wall_s.to_i64() * 1_000_000_000 }))
+    out.push_str("\",\"status\":")
+    out.push_u64(e.status.to_u64())
+    out.push_str(match e.from {
+        .Hit => ",\"cache\":\"HIT\"",
+        .Stale => ",\"cache\":\"STALE\"",
+        .Miss => ",\"cache\":\"MISS\"",
+        .Pass => ",\"cache\":\"PASS\"",
+    })
+    out.push_str(",\"ms\":")
+    out.push_u64(e.ms)
+    out.push_str(",\"bytes\":")
+    out.push_u64(e.bytes)
+    if !e.whole { out.push_str(",\"cut\":true") }
+    if head is .Some(h) {
+        out.push_str(",\"method\":\"")
+        out.push_str(http.method_name(h.method))
+        out.push_str("\",\"host\":\"")
+        let host = http.header(rx, h, "host") ?? std.bytes.Span { off: 0, len: 0 }
+        access_text(mut out, rx[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()], ACCESS_HOST)
+        out.push_str("\",\"path\":\"")
+        access_text(mut out, http.path_bytes(rx, h), ACCESS_PATH)
+        out.push_byte('"')
+    }
+    out.push_str("}\n")
+}
+
+/// At most `most` bytes of `text`, as the inside of a JSON string. A byte that is not ASCII becomes the character of
+/// that number: a client may send anything.
+priv fn access_text(mut out: std.bytes.Bytes, text: [u8], most: u64) {
+    for b in text[0..std.num.min(text.len(), most)] {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b >= ' ' && b <= '~' {
+            out.push_byte(b)
+        } else {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        }
+    }
+}
+
+/// Where the lines go.
+pub linear struct Pen {
+    /// -1 for the standard output, or without a log.
+    priv fd: i32
+    priv path: str
+    /// The file did not take the last lines.
+    priv broken: bool
+    pub lost: u64
+}
+
+pub fn Pen.new() -> Pen { Pen { fd: -1, path: "", broken: false, lost: 0 } }
+
+/// Opens the file by its name, which may lead to another one since the last time.
+pub fn Pen.open(mut p: Pen, path: str) needs { std.sys.Fs } {
+    p.shut()
+    p.path = path.clone()
+    if path.is_empty() || path == "-" { return }
+    p.fd = access_open(path) ?? -1
+}
+
+/// Whether lines can be added to `path`. What is no plain file could keep Clot waiting for somebody to read it.
+pub fn access_wrong(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path == "-" { return .None }
+    let fd = access_open(path) ?? return .Some("access-log: cannot write to $path, or it is no plain file")
+    std.sys.Fs.close(std.os.from_raw(fd)) ?? ()
+    .None
+}
+
+priv fn access_open(path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io_of(std.os.EINVAL, path) }
+    std.os.into_raw(std.sys.Fs.open(path, .Append)?)
+}
+
+pub fn Pen.shut(mut p: Pen) needs { std.sys.Fs } {
+    if p.fd >= 0 { std.sys.Fs.close(std.os.from_raw(p.fd)) ?? () }
+    p.fd = -1
+}
+
+pub fn Pen.close(move p: Pen) needs { std.sys.Fs } {
+    p.shut()
+    let Pen { .. } = move p
+}
+
+/// Writes `lines`, or counts them as lost. Of a standard output that nobody reads it keeps what does not fit.
+pub fn Pen.write(mut p: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Fs, std.sys.Stdio, LogPipe } {
+    if lines.is_empty() { return }
+    let ok = true
+    if p.path == "-" {
+        while ok && !lines.is_empty() && log_ready(1) {
+            let n = log_piece(lines.view_of())
+            ok = try {
+                std.sys.Stdio.write_out_no_sigpipe(lines.view_of()[0..n])?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if ok { lines.consume(n) }
+        }
+        if ok && lines.len() <= ACCESS_WAITING { return }
+    } else if p.fd >= 0 {
+        let fd = std.os.from_raw(p.fd)
+        ok = try {
+            std.sys.Fs.write_all(fd, lines.view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move fd)
+    } else {
+        ok = p.path.is_empty()
+    }
+    if !ok || p.path == "-" { p.lost += std.bytes.count_byte(lines.view_of(), '\n') }
+    if !ok && !p.broken { log.tell("cannot write to the access log ${p.path}: its lines are lost until that works") }
+    p.broken = !ok
+    lines.clear()
+}

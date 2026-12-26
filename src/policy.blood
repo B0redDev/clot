@@ -23,6 +23,7 @@ priv struct PolicyControl {
     max_age: Option<u64> = .None,
     shared: Option<u64> = .None,
     swr: Option<u64> = .None,
+    sie: Option<u64> = .None,
     revalidate: bool = false,
 }
 
@@ -141,7 +142,8 @@ pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall
     let age_ms: u64 = age * 1000
     if ttl_ms == 0 || age_ms >= ttl_ms { return .None }
     let grace_ms: u64 = if control.revalidate { 0 } else if control.swr is .Some(n) { n * 1000 } else { s.grace_ms }
-    .Some(Life { ttl_ms, grace_ms, age_ms })
+    let keep_ms: u64 = if control.revalidate { 0 } else if control.sie is .Some(n) { n * 1000 } else { s.keep_ms }
+    .Some(Life { ttl_ms, grace_ms, age_ms, keep_ms })
 }
 
 /// `None` life builds an object that is only sent, never stored. `body` may still be on its way.
@@ -213,12 +215,14 @@ pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: 
     let born_ms: u64 = now_ms
     let fresh_until_ms: u64 = now_ms
     let stale_until_ms: u64 = now_ms
+    let kept_until_ms: u64 = now_ms
     if life is .Some(t) {
         born_ms = now_ms.saturating_sub(t.age_ms)
         fresh_until_ms = now_ms.saturating_add(t.ttl_ms.saturating_sub(t.age_ms))
         stale_until_ms = fresh_until_ms.saturating_add(t.grace_ms)
+        kept_until_ms = fresh_until_ms.saturating_add(t.keep_ms)
     }
-    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms, holds: Atomic.new<u64>(0) }
+    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms, kept_until_ms, holds: Atomic.new<u64>(0) }
 }
 
 /// Gives an object that was made while its body arrived the whole of it, and the length its head lacked.
@@ -564,6 +568,8 @@ priv fn policy_control(rx: [u8], from: u64, to: u64, mut c: PolicyControl) -> bo
             c.max_age = .Some(policy_least(c.max_age, policy_number(rx[v..w]) ?? 0))
         } else if std.bytes.eq_ignore_ascii_case(rx, a, name_end, "stale-while-revalidate") {
             c.swr = .Some(policy_least(c.swr, policy_number(rx[v..w]) ?? 0))
+        } else if std.bytes.eq_ignore_ascii_case(rx, a, name_end, "stale-if-error") {
+            c.sie = .Some(policy_least(c.sie, policy_number(rx[v..w]) ?? 0))
         } else if std.bytes.eq_ignore_ascii_case(rx, a, name_end, "must-revalidate")
             || std.bytes.eq_ignore_ascii_case(rx, a, name_end, "proxy-revalidate") {
             c.revalidate = true

@@ -16,15 +16,37 @@ ExecReload=/usr/local/bin/clot --config /etc/clot.conf --check
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=100ms
-# The key must be readable by this user: add the group that owns it.
+
+# The key and the token must be readable by this user: add the group that owns them.
 DynamicUser=yes
 #SupplementaryGroups=ssl-cert
+# for `access-log /var/log/clot/access.log`
+LogsDirectory=clot
+UMask=0027
+
+# Nothing but the network and its own files.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
 
 [Install]
 WantedBy=multi-user.target

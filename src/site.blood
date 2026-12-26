@@ -1,31 +1,49 @@
-/// Where the site is. A name may have several addresses, and other ones later: a restarted container gets a new one.
+/// Where the site is: one or more origins, each an address or a name. A name may have several addresses, and other
+/// ones later: a restarted container gets a new one. Of several addresses only those that answer get requests.
 namespace clot
 
-priv const SITE_AGAIN_MS: u64 = 10_000
-/// How long the finder may miss that Clot is stopping.
-priv const SITE_NAP_MS: i64 = 200
+priv const SITE_FIND_MS: u64 = 10_000
+priv const SITE_CHECK_MS: u64 = 5_000
+/// For each part of the answer to a check. The connection has a second, too.
+priv const SITE_WAIT_MS: i32 = 1_000
+/// Failed checks in a row that take an address out.
+priv const SITE_FAILURES: u64 = 2
 
-priv struct SitePlace {
+pub struct Origin {
     /// Empty when it was given as an address.
-    host: str
-    port: u16
-    /// Never empty. Those of the place before, until `host` is found.
-    addrs: Vec<std.sys.SocketAddr>
+    pub host: str
+    pub port: u16
+    /// The last known ones, none before a name is found.
+    pub addrs: Vec<std.sys.SocketAddr>
+}
+
+priv struct SiteState {
+    origins: Vec<Origin>
+    /// `Settings.health`.
+    health: str
+    down: Vec<std.sys.SocketAddr>
+    /// Those that get requests: never empty.
+    live: Vec<std.sys.SocketAddr>
+    /// Changes with the configuration: what was found out for an older one does not count.
+    turn: u64
 }
 
 pub struct Site {
-    priv place: Mutex<SitePlace>
+    priv state: Mutex<SiteState>
     /// Changes with the addresses: a connection of another era may lead to somebody else by now.
     pub era: Atomic<u64>
 }
 
-pub fn Site.open(s: Settings, move addrs: Vec<std.sys.SocketAddr>) -> Site {
-    Site { place: Mutex.new(SitePlace { host: s.origin_host.clone(), port: s.origin.port(), addrs }), era: Atomic.new<u64>(0) }
+/// At least one of `origins` has an address.
+pub fn Site.open(s: Settings, move origins: Vec<Origin>) -> Site {
+    let state = SiteState { origins, health: s.health.clone(), down: [], live: [], turn: 1 }
+    let _ = site_choose(mut state)
+    Site { state: Mutex.new(move state), era: Atomic.new<u64>(0) }
 }
 
 pub fn Site.close(move site: Site) {
-    let Site { place, .. } = move site
-    let _ = Mutex.into_inner(move place)
+    let Site { state, .. } = move site
+    let _ = Mutex.into_inner(move state)
 }
 
 /// The addresses of `host`, in the order to try them. None when it cannot be found.
@@ -36,60 +54,190 @@ pub fn site_find(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sy
 
 /// The address whose turn is `at`, and how many there are.
 pub fn Site.pick(site: Site, at: u64) -> (std.sys.SocketAddr, u64) {
-    site.place.with { p => (p.addrs[at % p.addrs.len()], p.addrs.len()) }
+    site.state.with { st => (st.live[at % st.live.len()], st.live.len()) }
 }
 
-/// Sends the requests to come where `s` says. For a name that is once `watch` has found it.
+/// How many addresses there are, and how many of them are down.
+pub fn Site.count(site: Site) -> (u64, u64) {
+    site.state.with { st => (site_addrs(st.origins).len(), st.down.len()) }
+}
+
+/// Sends the requests to come where `s` says. For a name that is once `SiteWatch.step` has found it.
 pub fn Site.point(site: Site, s: Settings) {
-    site.place.with { mut p =>
-        p.host = s.origin_host.clone()
-        p.port = s.origin.port()
-    }
-    if s.origin_host.is_empty() { site.move_to(s.origin_host, s.origin.port(), [s.origin]) }
-}
-
-/// The addresses of `host`, unless the site is another by now. Resolvers answer in any order, so only other
-/// addresses make another era.
-pub fn Site.move_to(site: Site, host: str, port: u16, move fresh: Vec<std.sys.SocketAddr>) {
-    let moved = site.place.with { mut p =>
-        if p.host != host || p.port != port { return false }
-        let a = p.addrs.clone()
-        let b = fresh.clone()
-        a.sort()
-        b.sort()
-        if a == b { return false }
-        std.mem.swap(mut p.addrs, mut fresh)
+    site.change { mut st =>
+        let origins = s.origins.clone()
+        for i in 0..origins.len() {
+            for old in st.origins {
+                if !old.host.is_empty() && old.host == origins[i].host && old.port == origins[i].port { origins[i].addrs = old.addrs.clone() }
+            }
+        }
+        st.origins = move origins
+        st.health = s.health.clone()
+        st.down = []
+        st.turn += 1
         true
     }
+}
+
+/// What was found out for the configuration `turn`.
+pub fn Site.learn(site: Site, turn: u64, move origins: Vec<Origin>, move down: Vec<std.sys.SocketAddr>) {
+    site.change { mut st =>
+        if st.turn != turn { return false }
+        std.mem.swap(mut st.origins, mut origins)
+        std.mem.swap(mut st.down, mut down)
+        true
+    }
+}
+
+/// `f` answers whether it changed anything.
+priv fn Site.change(site: Site, f: |mut SiteState| -> bool) {
+    let moved = site.state.with { mut st => f(mut st) && site_choose(mut st) }
     if moved { let _ = site.era.fetch_add(1, std.sync.Ordering.AcqRel) }
 }
 
-/// Looks the name up again and again until `stop`. While it cannot be found, the last addresses stay.
-pub fn Site.watch(site: Site, stop: Atomic<u32>, told: Atomic<u32>) needs { std.sys.Dns, std.sys.Clock, std.sys.Stdio, LogPipe } {
-    let log = Log.new()
-    let lost = false
-    let (known, known_port) = site.place.with { p => (p.host.clone(), p.port) }
-    let next = SITE_AGAIN_MS
-    let start = std.sys.Clock.now() / 1_000_000
-    while stop.load(std.sync.Ordering.SeqCst) == 0 {
-        std.sys.Clock.sleep(std.time.millis(SITE_NAP_MS))
-        let now = std.sys.Clock.now() / 1_000_000 - start
-        let (host, port) = site.place.with { p => (p.host.clone(), p.port) }
-        let other = host != known || port != known_port
-        if other { lost = false }
-        if !host.is_empty() && (other || now >= next) {
-            next = now + SITE_AGAIN_MS
-            let fresh = site_find(host, port)
-            if fresh.is_empty() {
-                if !lost { log.tell("cannot find $host: the last address of the site stays in use") }
-                lost = true
-            } else {
-                lost = false
-                site.move_to(host, port, move fresh)
+/// Whether other addresses get requests from now on. Resolvers answer in any order, so that alone says nothing.
+priv fn site_choose(mut st: SiteState) -> bool {
+    let all = site_addrs(st.origins)
+    let live: Vec<std.sys.SocketAddr> = []
+    for a in all {
+        if !st.down.contains(a) { live.push(a) }
+    }
+    // With none that answers any may be the first to do it again.
+    if live.is_empty() { live = move all }
+    if live.is_empty() { return false }
+    let a = st.live.clone()
+    let b = live.clone()
+    a.sort()
+    b.sort()
+    if a == b { return false }
+    st.live = move live
+    true
+}
+
+/// Each once.
+priv fn site_addrs(origins: Vec<Origin>) -> Vec<std.sys.SocketAddr> {
+    let all: Vec<std.sys.SocketAddr> = []
+    for o in origins {
+        for a in o.addrs {
+            if !all.contains(a) { all.push(a) }
+        }
+    }
+    all
+}
+
+/// Looks names up again and again, and checks the addresses. For the thread that does the chores: both take time.
+pub struct SiteWatch {
+    priv turn: u64
+    priv find_at: u64
+    priv check_at: u64
+    /// Names that could not be found the last time.
+    priv lost: Vec<str>
+    /// Addresses whose last checks failed, and how many.
+    priv failing: Vec<std.sys.SocketAddr>
+    priv failures: Vec<u64>
+}
+
+/// Whoever starts has just found the names of the first configuration.
+pub fn SiteWatch.new() -> SiteWatch {
+    SiteWatch { turn: 1, find_at: SITE_FIND_MS, check_at: 0, lost: [], failing: [], failures: [] }
+}
+
+/// `now` counts from the start.
+pub fn SiteWatch.step(mut x: SiteWatch, site: Site, now: u64, stop: Atomic<u32>, mut log: Log) needs { std.sys.Dns, std.sys.Net, LogPipe } {
+    let turn = site.state.with { st => st.turn }
+    if turn != x.turn {
+        x.turn = turn
+        x.find_at = 0
+        x.check_at = 0
+        x.lost = []
+        x.failing = []
+        x.failures = []
+    }
+    if now < x.find_at && now < x.check_at { return }
+    let (origins, health, down) = site.state.with { st => (st.origins.clone(), st.health.clone(), st.down.clone()) }
+    if now >= x.find_at {
+        x.find_at = now + SITE_FIND_MS
+        for i in 0..origins.len() {
+            if origins[i].host.is_empty() { continue }
+            let host = origins[i].host.clone()
+            let known = x.lost.find_index({ name => name == host })
+            let fresh = site_find(host, origins[i].port)
+            if !fresh.is_empty() {
+                origins[i].addrs = move fresh
+                if known is .Some(k) { let _ = x.lost.swap_remove(k) ?? "" }
+            } else if known.is_none() {
+                log.tell("cannot find $host: ${if origins[i].addrs.is_empty() { "it gets no requests yet" } else { "its last address stays in use" }}")
+                x.lost.push(move host)
             }
         }
-        known = move host
-        known_port = port
-        log.write(told)
     }
+    let all = site_addrs(origins)
+    if now >= x.check_at {
+        x.check_at = now + SITE_CHECK_MS
+        // Alone, it gets the requests in any case.
+        if all.len() > 1 || !health.is_empty() {
+            for a in all {
+                if stop.load(std.sync.Ordering.SeqCst) != 0 { return }
+                site_judge(mut x, a, site_answers(a, health), mut down, mut log)
+            }
+        }
+    }
+    let left: Vec<std.sys.SocketAddr> = []
+    for a in down {
+        if all.contains(a) { left.push(a) }
+    }
+    site.learn(turn, move origins, move left)
+}
+
+priv fn site_judge(mut x: SiteWatch, a: std.sys.SocketAddr, ok: bool, mut down: Vec<std.sys.SocketAddr>, mut log: Log) {
+    let at = x.failing.find_index({ b => b == a })
+    if ok {
+        if at is .Some(i) {
+            let _ = x.failing.swap_remove(i) ?? a
+            let _ = x.failures.swap_remove(i) ?? 0
+        }
+        if down.find_index({ b => b == a }) is .Some(i) {
+            let _ = down.swap_remove(i) ?? a
+            log.tell("${a.text()} answers again")
+        }
+        return
+    }
+    let i = at ?? x.failing.len()
+    if i == x.failing.len() {
+        x.failing.push(a)
+        x.failures.push(0)
+    }
+    x.failures[i] += 1
+    if x.failures[i] >= SITE_FAILURES && !down.contains(a) {
+        down.push(a)
+        log.tell("${a.text()} does not answer: it gets no requests while another one does")
+    }
+}
+
+/// Whether somebody listens there and, with a page to ask for, answers it with anything but a 5xx.
+priv fn site_answers(a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe } {
+    let fd = std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? return false
+    let raw = std.os.into_raw(move fd)
+    let ok = health.is_empty() || site_asks(raw, a, health)
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    ok
+}
+
+priv fn site_asks(raw: i32, a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe } {
+    let slash = std.bytes.find_byte(health, 0, health.len(), '/')
+    let host: str = if slash == 0 { a.text() } else { health[0..slash].clone() }
+    let fd = std.os.from_raw(raw)
+    let open = try {
+        std.sys.Net.send(fd, "GET ${health[slash..]} HTTP/1.1\r\nHost: $host\r\nUser-Agent: clot-check\r\nConnection: close\r\n\r\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let got = std.bytes.Bytes.new()
+    // As far as the first digit of the status.
+    while open && got.len() < 10 {
+        // POLLIN.
+        let p = LogPoll { fd: raw, events: 1, revents: 0 }
+        open = LogPipe.poll(mut p, 1, SITE_WAIT_MS) > 0 && (std.sys.Net.recv_upto(fd, mut got, 64) ?? 0) > 0
+    }
+    let _ = std.os.into_raw(move fd)
+    open && std.bytes.starts_with(got.view_of(), "HTTP/1.") && got.byte(9) != '5'
 }
