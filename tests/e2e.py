@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import resource
 import signal
 import socket
@@ -1185,7 +1186,7 @@ def config_alone():
         ruled.reload(text(origin.port).replace("127.0.0.1:%d\nlisten" % origin.port, "nowhere.invalid:80\nlisten"),
                      "cannot find nowhere.invalid")
         eq(get("/still-there").status, 200, "a page while the new name cannot be found")
-        ruled.reload(text(origin.port, workers=1), "workers need a restart")
+        ruled.reload(text(origin.port, workers=1), "cache-dir need a restart")
         eq(get("/after-all").status, 200, "a page after all the reloads")
 
 
@@ -2070,6 +2071,209 @@ def out_of_time(*_):
     raise Deadline
 
 
+KEPT = "Cache-Control: max-age=600"
+
+
+class OnDisk:
+    """A Clot that keeps a copy of its cache in `folder`; `clot` is that one until the end of the block."""
+
+    def __init__(self, *flags, **popen):
+        self.folder = tempfile.TemporaryDirectory()
+        self.server = Clot(origin.port, "--workers", "2", "--cache-dir", self.folder.name, *flags, **popen)
+
+    def __enter__(self):
+        global clot
+        self.outer = clot
+        self.server.start()
+        clot = self.server
+        return self
+
+    def __exit__(self, *_):
+        global clot
+        clot = self.outer
+        self.server.stop()
+        self.folder.cleanup()
+
+    def files(self):
+        return sorted(Path(self.folder.name).glob("pages-*"))
+
+    def crash(self, early=False):
+        """Dies as with a bug, a moment after the last page. `early`: so soon that the pages it read may be why."""
+        time.sleep(0.5)
+        clot.proc.kill()
+        clot.proc.wait()
+        if not early:
+            (Path(self.folder.name) / "trial").unlink(missing_ok=True)
+
+    def back(self, word="pages back"):
+        clot.start()
+        if word:
+            eventually(lambda: word in clot.said(), f"word of it: {word}")
+
+
+def disk_after_a_crash():
+    with OnDisk() as disk:
+        pages = [url(f"/disk/{n}", size=50_000, h=KEPT) for n in range(40)]
+        phone = url("/disk/vary", size=100, h=[KEPT, "Vary: User-Agent", "N: {n}"])
+        before = [get(p) for p in pages]
+        for agent in "a", "b":
+            get(phone, [f"User-Agent: {agent}"])
+        gone, twice = url("/disk/gone", h=KEPT), url("/disk/twice", h=[KEPT, "N: {n}"])
+        get(gone), get(twice)
+        assert purge_method(gone).body.startswith(b'{"purged":true'), "purge"
+        purge_method(twice)
+        get(twice)
+        time.sleep(1.1)
+        disk.crash()
+        disk.back()
+        assert f"{disk.folder.name}: 43\n" in clot.said(), clot.said()
+        origin.overrides.update({f"/disk/{n}": {"delay": ["300"], "h": [KEPT]} for n in range(40)})
+        for p, old in zip(pages, before):
+            start = time.monotonic()
+            now = get(p)
+            cached(now, "STALE", "after the crash")
+            eq(now.body, old.body, "body after the crash")
+            assert int(now.headers["age"]) >= 1, "its age began again"
+            assert time.monotonic() - start < 0.25, "it waited for the site"
+        eventually(lambda: get(pages[0]).headers["x-cache"] == "HIT", "refresh")
+        eq(count("/disk/0"), 2, "requests to the site")
+        eq([get(phone, [f"User-Agent: {a}"]).headers["n"] for a in "ab"], ["1", "2"], "variants")
+        cached(get(gone), "MISS", "a page purged before the crash")
+        eq(get(twice).headers["n"], "2", "a page purged and fetched again")
+        metrics = get("/metrics", port=clot.admin).body.decode()
+        assert int(re.search(r"clot_disk_bytes (\d+)", metrics)[1]) > 40 * 50_000, "disk bytes"
+
+
+def disk_and_purge_all():
+    with OnDisk() as disk:
+        old, new = url("/disk/old", h=KEPT), url("/disk/new", h=KEPT)
+        get(old)
+        time.sleep(0.3)
+        admin("/purge-all")
+        get(new)
+        disk.crash()
+        disk.back(f"{disk.folder.name}: 1\n")
+        cached(get(new), "STALE", "a page newer than the purge")
+        cached(get(old), "MISS", "a page older than the purge")
+        # purged while it is only on disk: the crash comes before anybody asked for it
+        disk.crash()
+        disk.back()
+        purge_method(new)
+        disk.crash()
+        disk.back()
+        cached(get(new), "MISS", "a page purged after it came back")
+
+
+def disk_after_a_stop():
+    with OnDisk() as disk:
+        t = url("/disk/stop", h=KEPT)
+        get(t)
+        clot.proc.terminate()
+        eq(clot.proc.wait(5), 0, "exit code")
+        eq([p.name for p in Path(disk.folder.name).glob("trial")], [], "mark of the trial")
+        disk.back()
+        cached(get(t), "STALE", "a page from just before the stop")
+        # the site is gone, and its pages are not
+        disk.crash()
+        port, clot.args[2] = clot.args[2], f"127.0.0.1:{free_port()}"
+        disk.back()
+        cached(get(t), "STALE", "a page of a site that is down")
+        time.sleep(0.2)
+        cached(get(t), "STALE", "the same page after a failed refresh")
+        clot.args[2] = port
+
+
+def disk_that_is_damaged():
+    with OnDisk() as disk:
+        pages = [url(f"/disk/bad/{n}", size=20_000, h=KEPT) for n in range(10)]
+        for p in pages:
+            get(p)
+            time.sleep(0.15)
+        disk.crash()
+        file = disk.files()[-1]
+        whole = file.read_bytes()
+        file.write_bytes(whole[:-5_000])
+        disk.back(f"{disk.folder.name}: 9\n")
+        cached(get(pages[0]), "STALE", "a page before the damage")
+        cached(get(pages[9]), "MISS", "the page cut in two")
+        disk.crash()
+        for f in disk.files():
+            f.unlink()
+        # one byte in the middle: that page and those after it are not used
+        file.write_bytes(whole[:100_000] + bytes([whole[100_000] ^ 1]) + whole[100_001:])
+        disk.back(f"{disk.folder.name}: 4\n")
+        disk.crash()
+        for damage in b"", b"clot pages 0.0.1 \n" + whole, os.urandom(100_000), whole[:40] + b"\xff" * 5_000:
+            for f in disk.files():
+                f.unlink()
+            file.write_bytes(damage)
+            disk.back("")
+            cached(get(url("/disk/bad/after", h="Cache-Control: no-store")), "MISS", "a request")
+            time.sleep(0.2)
+            assert "pages back" not in clot.said(), clot.said()
+            disk.crash()
+
+
+def disk_that_crashes_clot():
+    with OnDisk() as disk:
+        get(url("/disk/trial", h=KEPT))
+        disk.crash(early=True)
+        disk.back()
+        disk.crash(early=True)
+        disk.back("are not used")
+        cached(get(url("/disk/trial", h=KEPT)), "MISS", "a page that may crash Clot")
+
+
+def disk_and_other_rules():
+    with tempfile.NamedTemporaryFile("w+", suffix=".conf") as file, OnDisk("--config", file.name) as disk:
+        t = url("/disk/rules", h=KEPT)
+        get(t)
+        time.sleep(0.4)
+        clot.proc.terminate()
+        clot.proc.wait()
+        file.write("if header User-Agent *phone* then set X-Device phone\n")
+        file.flush()
+        disk.back("")
+        cached(get(t), "MISS", "a page made without the new header")
+
+
+def disk_that_is_full():
+    def small():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (300_000, 300_000))
+
+    with OnDisk(preexec_fn=small) as disk:
+        pages = [url(f"/disk/full/{n}", size=50_000, h=KEPT) for n in range(20)]
+        for p in pages:
+            get(p)
+        eventually(lambda: "a restart begins with an empty cache" in clot.said(), "word of the full disk")
+        eq(disk.files(), [], "files that miss something")
+        for p in pages:
+            cached(get(p), "HIT", "a page with a full disk")
+
+
+def disk_for_one_clot():
+    with OnDisk() as disk:
+        other = Clot(origin.port, "--cache-dir", disk.folder.name)
+        got = subprocess.run(other.args, capture_output=True, text=True, timeout=5)
+        eq(got.returncode, 1, "exit code of the second")
+        assert "another Clot uses" in got.stderr, got.stderr
+        got = subprocess.run([*other.args[:-1], "/nowhere", "--check"], capture_output=True, text=True, timeout=5)
+        assert got.returncode == 2 and "cannot write to /nowhere" in got.stderr, got.stderr
+
+
+def disk_stays_small():
+    with OnDisk("--memory-mb", "64") as disk:
+        for n in range(500):
+            get(url(f"/disk/big/{n}", size=500_000, h=KEPT))
+            time.sleep(0.01)
+        time.sleep(0.5)
+        size = sum(f.stat().st_size for f in disk.files())
+        assert 60_000_000 < size < 215_000_000, f"{size} bytes for a cache of 64 MB"
+        disk.crash()
+        disk.back()
+
+
 def main():
     global origin, clot, down, cert, key
     signal.signal(signal.SIGALRM, out_of_time)
@@ -2141,6 +2345,15 @@ def main():
             ("an access log that nobody reads", unread_access_log),
             ("old pages for a failing site", old_pages_for_a_failing_site),
             ("several origins", several_origins),
+            ("disk: pages are back after a crash", disk_after_a_crash),
+            ("disk: purge-all", disk_and_purge_all),
+            ("disk: a stop, and a site that is down", disk_after_a_stop),
+            ("disk: damaged files", disk_that_is_damaged),
+            ("disk: pages that crash Clot", disk_that_crashes_clot),
+            ("disk: other rules", disk_and_other_rules),
+            ("disk: a full disk", disk_that_is_full),
+            ("disk: only one Clot", disk_for_one_clot),
+            ("disk: at most twice the memory", disk_stays_small),
             ("a token for the admin port", admin_token),
             ("the site learns the client's address", client_address),
             ("a request with many headers", many_headers),

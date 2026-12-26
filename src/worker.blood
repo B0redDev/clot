@@ -493,9 +493,12 @@ priv fn worker_listen(addr: std.sys.SocketAddr, reuse_port: bool) -> i32 needs {
     std.os.into_raw(move l)
 }
 
-/// The only place that reads the clock: once per turn.
+/// Milliseconds on the monotonic clock, from long before the machine started: a page can be older than that.
+pub fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 + 1_000_000_000_000 }
+
+/// The only place where a worker reads the clock: once per turn.
 priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
-    w.now_ms = std.sys.Clock.now() / 1_000_000
+    w.now_ms = clock_ms()
     let wall: i64 = std.sys.Clock.wall().ns
     w.wall_s = if wall > 0 { wall.to_u64() / 1_000_000_000 } else { 0 }
 }
@@ -594,10 +597,11 @@ priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys
         .Ok(x) => move x,
         .Err(e) => return "${e.text}. Nothing was changed",
     }
-    let late = s.listen != old.listen || s.tls_listen != old.tls_listen || s.admin != old.admin || s.workers != old.workers
+    let late = s.listen != old.listen || s.tls_listen != old.tls_listen || s.admin != old.admin || s.workers != old.workers || s.cache_dir != old.cache_dir
     s.listen = old.listen
     s.admin = old.admin
     s.workers = old.workers
+    s.cache_dir = old.cache_dir.clone()
     if s.tls_listen.is_none() && old.tls_listen.is_some() {
         s.cert = old.cert.clone()
         s.key = old.key.clone()
@@ -623,7 +627,7 @@ priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys
     if !same { st.purge_all() }
     let said = "reloaded"
     if !same { said.push(", with an empty cache because other headers are set") }
-    if late { said.push(". The new listen, tls-listen, admin or workers need a restart") }
+    if late { said.push(". The new listen, tls-listen, admin, workers or cache-dir need a restart") }
     said
 }
 
@@ -2985,6 +2989,7 @@ priv fn worker_around(st: Store, hub: Hub, w: Worker) -> Around {
         origins,
         origins_down,
         started_s: hub.started_s,
+        on_disk: st.on_disk.load(std.sync.Ordering.Relaxed),
         reloads: hub.live_era.load(std.sync.Ordering.Relaxed) - 1,
     }
 }

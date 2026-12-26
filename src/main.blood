@@ -1,18 +1,19 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE]"
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR]"
 /// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
-priv const MAIN_SETTINGS: [str; 16] = [
+priv const MAIN_SETTINGS: [str; 17] = [
     "origin", "health", "listen", "tls-listen", "cert", "key", "admin", "admin-token-file", "workers", "memory-mb",
-    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log",
+    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir",
 ]
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
 priv const MAIN_VERSION: str = "0.2.0"
-/// `run_workers` runs at most this many side by side.
-priv const MAIN_MAX_WORKERS: u64 = 64
+/// `run_workers` runs at most 64 side by side, and `MAIN_HELPERS` more threads do what takes time.
+priv const MAIN_MAX_WORKERS: u64 = 62
+priv const MAIN_HELPERS: u64 = 2
 /// Descriptors that carry no connection: for the process, and per worker (listeners, poll, waker).
 priv const MAIN_SPARE_FDS: u64 = 64
 priv const MAIN_WORKER_FDS: u64 = 4
@@ -158,15 +159,24 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
             return main_give_up(move server, 1)
         },
     }
+    let lock: Vec<std.sys.Fs.Lock> = Vec.new_linear()
+    if !s.cache_dir.is_empty() && !main_lock(s.cache_dir, mut lock) {
+        std.sys.Stdio.eprintln("clot: another Clot uses ${s.cache_dir}")
+        lock.drain_with { move x => x.release() }
+        st.close()
+        return main_give_up(move server, 1)
+    }
     let started: i64 = std.sys.Clock.wall().ns / 1_000_000_000
     let hub = Hub.open(workers, Site.open(s, move origins), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules }, started.to_u64())
-    // One more than the pool has threads runs all the same, in the time that the others wait.
-    let codes: Vec<u8> = std.tasks.run_workers(workers + 1, { id =>
+    // More than the pool has threads run all the same, in the time that the others wait.
+    let codes: Vec<u8> = std.tasks.run_workers(workers + MAIN_HELPERS, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
-        run_chores(hub)
+        if id == workers { run_chores(hub) } else { run_disk(st, hub, s.cache_dir) }
         0
     })
     end_chores(hub)
+    end_disk(st, hub, s.cache_dir)
+    lock.drain_with { move x => x.release() }
     hub.close()
     st.close()
     for code in codes {
@@ -177,6 +187,18 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
         }
     }
     0
+}
+
+/// Two that write there would spoil each other's pages.
+priv fn main_lock(dir: str, mut lock: Vec<std.sys.Fs.Lock>) -> bool needs { std.sys.Fs } {
+    let got: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("$dir/pages") ?? return false
+    match move got {
+        .Some(x) => {
+            lock.push_linear(move x)
+            true
+        },
+        .None => false,
+    }
 }
 
 priv fn main_give_up(move server: Vec<tls.TlsServer>, code: u8) -> u8 {
@@ -259,6 +281,7 @@ priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs } 
     let secure = s.tls_listen.is_some()
     if secure == s.cert.is_empty() || secure == s.key.is_empty() { fail BadFlag { text: "tls-listen, cert and key go together" } }
     if access_wrong(s.access_log) is .Some(wrong) { fail BadFlag { text: wrong } }
+    if disk_wrong(s.cache_dir) is .Some(wrong) { fail BadFlag { text: wrong } }
     if !s.admin_token.is_empty() { s.admin_token = main_token(s.admin_token)? }
     (s, rules)
 }
@@ -296,6 +319,8 @@ priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
         s.admin_token = value.clone()
     } else if name == "access-log" {
         s.access_log = value.clone()
+    } else if name == "cache-dir" {
+        s.cache_dir = value.clone()
     } else if name == "keep" {
         s.keep_ms = main_time(name, value, 0, 315_360_000)? * 1000
     } else if name == "listen" {

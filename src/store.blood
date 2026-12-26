@@ -1,7 +1,7 @@
 /// The cache: sharded by a keyed hash, several variants per key, one fetch per key, SIEVE eviction.
 namespace clot
 
-priv const STORE_SHARDS: u64 = 64
+pub const STORE_SHARDS: u64 = 64
 priv const STORE_VARIANTS: u64 = 16
 priv const STORE_OVERHEAD: u64 = 256
 priv const STORE_NIL: u64 = std.u64.MAX
@@ -9,6 +9,14 @@ priv const STORE_NIL: u64 = std.u64.MAX
 priv const STORE_KEPT: u64 = 4_294_967_296
 /// After a failed fetch, a stale object is served this long before the next refresh.
 priv const STORE_RETRY_MS: u64 = 1_000
+/// Of a shard, in bytes of pages: while more waits for a slow disk, new pages do not get there.
+priv const STORE_WAITING: u64 = 1_048_576
+
+/// For the log on disk: a page that the cache took in, or without one a key that it must forget.
+pub linear struct Change {
+    pub key: Vec<u8>
+    pub object: Option<Shared<Object>>
+}
 
 /// One key. It is in the index while it has bytes or a fetch is running.
 priv struct StoreEntry {
@@ -43,12 +51,24 @@ priv struct StoreShard {
     bytes: u64
     objects: u64
     evicted: u64
+    /// Not in the log yet, oldest first, and the bytes of their pages.
+    changes: Vec<Change>
+    waiting: u64
+    /// Pages still come from the disk, but not these: they were purged since they were written.
+    loading: bool
+    gone: std.SecureMap<Vec<u8>, bool>
 }
 
 pub struct Store {
     shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>>
     key: std.crypto.SipKey
     skip_ms: u64
+    /// Whether there is a log on disk.
+    logged: bool
+    /// 1 after a `purge_all` that the log does not have yet.
+    pub wiped: Atomic<u32>
+    /// Bytes of the log.
+    pub on_disk: Atomic<u64>
     /// Bytes of the objects that half-sent answers hold and the cache does not, each counted once. Signed: two
     /// threads may add and take away in the wrong order for a moment.
     pub loose: Shared<Atomic<i64>>
@@ -74,6 +94,7 @@ pub struct Totals {
 
 pub fn Store.open(s: Settings) -> Store needs { std.sys.Random } fails { std.sys.IoError } {
     let key: std.crypto.SipKey = try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    let logged = !s.cache_dir.is_empty()
     let shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>> = Vec.new_linear()
     for _ in 0..STORE_SHARDS {
         shards.push_linear(std.sync.CachePadded.new(Mutex.new(StoreShard {
@@ -87,15 +108,20 @@ pub fn Store.open(s: Settings) -> Store needs { std.sys.Random } fails { std.sys
             bytes: 0,
             objects: 0,
             evicted: 0,
+            changes: Vec.new_linear(),
+            waiting: 0,
+            loading: logged,
+            gone: std.SecureMap.with_key(key),
         })))
     }
-    Store { shards, key, skip_ms: s.skip_ms, loose: Shared.new_atomic<i64>(0) }
+    Store { shards, key, skip_ms: s.skip_ms, logged, wiped: Atomic.new<u32>(0), on_disk: Atomic.new<u64>(0), loose: Shared.new_atomic<i64>(0) }
 }
 
 pub fn Store.close(move st: Store) {
     let Store { shards, loose, .. } = move st
     shards.drain_with { move p =>
-        let StoreShard { slab, .. } = Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+        let StoreShard { slab, changes, .. } = Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+        store_drop_changes(loose, move changes)
         slab.drain_with { move e =>
             let StoreEntry { variants, .. } = move e
             store_release(loose, move variants)
@@ -124,6 +150,7 @@ pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> 
     let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_lookup(sh, key)
         let kept = i != STORE_NIL && !sh.slab[i].purged && store_put(mut sh, i, object, size, skip_until, mut dead)
+        if st.logged { store_note(st.loose, mut sh, key, if kept { Option<Shared<Object>>.Some(object.share()) } else { Option<Shared<Object>>.None }) }
         // Counted as kept above, and never was.
         if !kept { dead.push_linear(object.share()) }
         if i == STORE_NIL { [] } else { store_finish(mut sh, i, 0) }
@@ -144,7 +171,10 @@ pub fn Store.skip(st: Store, key: [u8], refresh: bool, brief: bool, now_ms: u64)
             []
         } else {
             if !sh.slab[i].purged {
-                if refresh { store_empty(mut sh, i, mut dead) }
+                if refresh {
+                    store_empty(mut sh, i, mut dead)
+                    if st.logged { store_note(st.loose, mut sh, key, Option<Shared<Object>>.None) }
+                }
                 store_mark_skip(mut sh, i, skip_until, mut dead)
             }
             store_finish(mut sh, i, 0)
@@ -189,6 +219,8 @@ priv fn store_end(o: Object) -> u64 { std.num.max(o.stale_until_ms, o.kept_until
 pub fn Store.purge(st: Store, key: [u8]) -> bool {
     let dead: Vec<Shared<Object>> = Vec.new_linear()
     let had = st.shards[store_shard(st, key)].value.with { mut sh =>
+        // Even without a copy in memory: the disk may have one.
+        if st.logged { store_note(st.loose, mut sh, key, Option<Shared<Object>>.None) }
         let i = store_lookup(sh, key)
         if i == STORE_NIL { false } else { store_purge_entry(mut sh, i, mut dead) }
     }
@@ -200,12 +232,121 @@ pub fn Store.purge_all(st: Store) {
     // ponytail: a whole shard under one lock; batch, looking keys up again after relocking, if it shows.
     for n in 0..STORE_SHARDS {
         let dead: Vec<Shared<Object>> = Vec.new_linear()
+        let changes: Vec<Change> = Vec.new_linear()
         st.shards[n].value.with { mut sh =>
             // Copied out: purging removes from the index.
             let live: Vec<u64> = std.slice.to_vec(sh.index.values_view())
             for i in live { let _ = store_purge_entry(mut sh, i, mut dead) }
+            std.mem.swap(mut sh.changes, mut changes)
+            sh.waiting = 0
+            store_loaded(mut sh)
         }
         store_release(st.loose, move dead)
+        store_drop_changes(st.loose, move changes)
+    }
+    // Last: whoever sees it finds only newer pages in the shards.
+    if st.logged { st.wiped.store(1, std.sync.Ordering.Release) }
+}
+
+// ---- the log on disk
+
+/// What shard `n` has for the log, which is the caller's to release.
+pub fn Store.changes(st: Store, n: u64) -> Vec<Change> {
+    let out: Vec<Change> = Vec.new_linear()
+    st.shards[n].value.with { mut sh =>
+        std.mem.swap(mut sh.changes, mut out)
+        sh.waiting = 0
+    }
+    out
+}
+
+/// The log says that `key` was purged: no older copy may come back.
+pub fn Store.forget(st: Store, key: [u8]) {
+    st.shards[store_shard(st, key)].value.with { mut sh =>
+        if sh.loading { sh.gone.insert(std.slice.to_vec(key), true) }
+    }
+}
+
+/// Takes in a page from the disk, unless the cache knows better or is full.
+pub fn Store.restore(st: Store, key: [u8], object: Shared<Object>) -> bool {
+    let size = store_size(object, key.len())
+    st.shards[store_shard(st, key)].value.with { mut sh =>
+        if !sh.loading || sh.bytes + size > sh.max_bytes || sh.gone.index_of_slice_opt(key).is_some() { return false }
+        let known = store_lookup(sh, key)
+        if known != STORE_NIL {
+            if sh.slab[known].skip_until_ms != 0 || sh.slab[known].variants.len() == STORE_VARIANTS { return false }
+            for j in 0..sh.slab[known].variants.len() {
+                if store_same_vary(sh.slab[known].variants[j], object) { return false }
+            }
+        }
+        let i = if known == STORE_NIL { store_entry(mut sh, key) } else { known }
+        store_weigh(st.loose, object, STORE_KEPT, true)
+        // The oldest of its variants, and the entry the first to be thrown out: what came before it is newer.
+        sh.slab[i].variants.push_linear(object.share())
+        let j = sh.slab[i].variants.len() - 1
+        while j > 0 {
+            sh.slab[i].variants.swap(j, j - 1)
+            j -= 1
+        }
+        sh.objects += 1
+        let first = sh.slab[i].bytes == 0
+        store_account(mut sh, i)
+        if first { store_link_last(mut sh, i) }
+        true
+    }
+}
+
+/// Whether more pages from the disk are worth reading.
+pub fn Store.has_room(st: Store) -> bool {
+    let (bytes, most, loading) = (0u64, 0u64, false)
+    for n in 0..STORE_SHARDS {
+        st.shards[n].value.with { sh =>
+            bytes += sh.bytes
+            most += sh.max_bytes
+            if sh.loading { loading = true }
+        }
+    }
+    loading && bytes < most / 10 * 9
+}
+
+/// No more pages come from the disk.
+pub fn Store.loaded(st: Store) {
+    for n in 0..STORE_SHARDS { st.shards[n].value.with { mut sh => store_loaded(mut sh) } }
+}
+
+priv fn store_loaded(mut sh: StoreShard) {
+    sh.loading = false
+    sh.gone.clear()
+}
+
+priv fn store_note(loose: Shared<Atomic<i64>>, mut sh: StoreShard, key: [u8], move object: Option<Shared<Object>>) {
+    match move object {
+        .Some(o) => {
+            if sh.waiting >= STORE_WAITING {
+                o.release()
+                return
+            }
+            sh.waiting += o.with { x => x.body.len() }
+            hold_object(loose, o)
+            sh.changes.push_linear(Change { key: std.slice.to_vec(key), object: .Some(move o) })
+        },
+        .None => {
+            if sh.loading { sh.gone.insert(std.slice.to_vec(key), true) }
+            sh.changes.push_linear(Change { key: std.slice.to_vec(key), object: .None })
+        },
+    }
+}
+
+priv fn store_drop_changes(loose: Shared<Atomic<i64>>, move changes: Vec<Change>) {
+    changes.drain_with { move c =>
+        let Change { object, .. } = move c
+        match move object {
+            .Some(o) => {
+                let_go_object(loose, o)
+                o.release()
+            },
+            .None => (),
+        }
     }
 }
 
@@ -479,6 +620,17 @@ priv fn store_link(mut sh: StoreShard, i: u64) {
     sh.slab[i].older = head
     if head == STORE_NIL { sh.oldest = i } else { sh.slab[head].newer = i }
     sh.newest = i
+}
+
+/// Moves an entry just linked to the old end of the list.
+priv fn store_link_last(mut sh: StoreShard, i: u64) {
+    if sh.oldest == i { return }
+    store_unlink(mut sh, i)
+    let last = sh.oldest
+    sh.slab[i].newer = last
+    sh.slab[i].older = STORE_NIL
+    sh.slab[last].older = i
+    sh.oldest = i
 }
 
 priv fn store_unlink(mut sh: StoreShard, i: u64) {

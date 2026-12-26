@@ -89,6 +89,8 @@ pub struct Around {
     pub origins: u64
     pub origins_down: u64
     pub started_s: u64
+    /// Bytes of the copy of the cache on disk.
+    pub on_disk: u64
     pub reloads: u64
 }
 
@@ -129,6 +131,7 @@ pub fn stats_metrics(mut out: std.bytes.Bytes, t: Tally, a: Around) {
         ("clot_cache_bytes", "gauge", "Memory they take", a.cache.bytes),
         ("clot_cache_limit_bytes", "gauge", "Memory they may take", a.max_bytes),
         ("clot_cache_evicted_total", "counter", "Pages thrown out to make room", a.cache.evicted),
+        ("clot_disk_bytes", "gauge", "Disk space the copy of the cache takes", a.on_disk),
         ("clot_origins", "gauge", "Addresses of the site", a.origins),
         ("clot_origins_down", "gauge", "Those that do not answer their checks", a.origins_down),
         ("clot_access_lost_total", "counter", "Lines missing from the access log", a.lost),

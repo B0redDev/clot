@@ -1,7 +1,7 @@
 namespace clot
 
 priv fn stats_test_around() -> Around {
-    Around { cache: Totals { objects: 3, bytes: 4_000, evicted: 1 }, max_bytes: 9_000, lost: 0, origins: 2, origins_down: 1, started_s: 7, reloads: 5 }
+    Around { cache: Totals { objects: 3, bytes: 4_000, evicted: 1 }, max_bytes: 9_000, lost: 0, origins: 2, origins_down: 1, started_s: 7, on_disk: 6_000, reloads: 5 }
 }
 
 test "stats: each time is in its bucket and in all larger ones" {

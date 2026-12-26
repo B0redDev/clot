@@ -8,6 +8,7 @@
 
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
 - **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page.
+- **Pages that survive a crash.** With a directory for them, Clot starts with the pages it had. 40,000 of them, 1.6 GB, are back in two seconds.
 - **Several origins.** Requests are shared out among those that answer their checks.
 - **Metrics and an access log.** For Prometheus and as JSON, without addresses, queries or cookies.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
@@ -66,6 +67,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--origin-timeout TIME` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
 | `--access-log FILE` | | A line for each answer; `-` is the standard output |
+| `--cache-dir DIR` | | [Keep the pages over a restart](#keep-the-pages-over-a-restart), in a directory of their own |
 | `--config FILE` | | All of these in a file, and [rules](#rules). A flag counts more than the file |
 | `--check` | | Only says whether there is a mistake in the flags, the file or the certificate |
 
@@ -84,6 +86,16 @@ A site that already sends `PURGE` requests can send them to `--admin`. These go 
 ```sh
 curl -X PURGE -H 'Host: example.com' localhost:6082/news
 ```
+
+### Keep the pages over a restart
+
+With `--cache-dir` Clot writes each page to disk, too, and reads them back when it starts. It answers from the first moment, while they come in.
+
+- **A page from the disk answers at once, and the first request for it also renews it.** Clot can't know what you purged while it was away.
+- The directory takes up to twice `--memory-mb`. Only one Clot can use it, and it must exist. With `clot.service` that is `CacheDirectory=clot` and `cache-dir /var/cache/clot`.
+- What changed in the last tenth of a second before a crash may be missing, a purge too. After a power cut, the last half a minute.
+- Another version of Clot, or rules that `set` other headers, start with an empty cache. So does Clot after a crash in its first ten seconds, because the pages may be the cause.
+- If the disk fails, Clot says so, goes on without it and tries again after a minute.
 
 ### See what it does
 
@@ -127,7 +139,7 @@ clot --config clot.conf
 kill -HUP $(pidof clot)            # read it again, with the certificate
 ```
 
-- A reload changes everything but `listen`, `tls-listen`, `admin` and `workers`, which need a restart.
+- A reload changes everything but `listen`, `tls-listen`, `admin`, `workers` and `cache-dir`, which need a restart.
 - With a mistake in it nothing changes, and Clot says on which line it is. With `clot.service`, `systemctl reload clot` fails and `journalctl -u clot` tells you.
 - The cache stays, unless other headers are `set` than before. A smaller `memory-mb` removes what no longer fits.
 - After a new `origin` the old site's pages stay until they expire: use `purge-all` if they are wrong.
@@ -193,7 +205,7 @@ Open <https://localhost:8443>. The browser warns you, because nobody signed this
 - **A page that says nothing about caching is kept for 120 seconds and shown to everybody.** Clot knows that a page is personal from a cookie or `Authorization` in the request, or from `Set-Cookie` in the response. If your site knows its users in another way, such as their IP address, send `Cache-Control: private` or start Clot with `--ttl 0`.
 - **Any cookie you didn't list turns the cache off for that visitor.** If you use analytics, add its cookies, for example `--ignore-cookie _ga`. Never list a session cookie.
 - **Your site sees Clot's IP address.** The visitor's is the last one in `X-Forwarded-For`, or the one before if another proxy stands in front of Clot. Pages for the cache don't carry it: they are for everybody.
-- **If Clot stops, so does your site.** `clot.service` starts it again after 0.1 seconds, with an empty cache. For a site that must not stop, put a load balancer in front that asks again and falls back to the site itself. For HAProxy:
+- **If Clot stops, so does your site.** `clot.service` starts it again after 0.1 seconds. Without [`--cache-dir`](#keep-the-pages-over-a-restart) its cache is empty then. For a site that must not stop, put a load balancer in front that asks again and falls back to the site itself. For HAProxy:
 
   ```
   option redispatch
@@ -286,6 +298,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 |---|---|
 | `src/policy.blood` | What may be cached, for how long and for whom |
 | `src/store.blood` | The cache: 64 shards, SIEVE eviction, who waits for which fetch |
+| `src/disk.blood` | The copy of the cache on disk |
 | `src/rules.blood` | The configuration file, and what its rules do to a request |
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |

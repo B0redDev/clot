@@ -22,6 +22,9 @@ DynamicUser=yes
 #SupplementaryGroups=ssl-cert
 # for `access-log /var/log/clot/access.log`
 LogsDirectory=clot
+# for `cache-dir /var/cache/clot`
+CacheDirectory=clot
+CacheDirectoryMode=0700
 UMask=0027
 
 # Nothing but the network and its own files.

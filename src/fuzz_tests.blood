@@ -157,3 +157,34 @@ test "fuzz: an answer of the site reads the same however it is split" (seed: u64
     for _ in 0..t.pick(9) { wire.push(pieces[t.pick(18)]) }
     assert !origin_every(wire, t.bool(), 1 + t.pick(12)).is_empty()
 }
+
+@tag("fuzz")
+test "fuzz: a page from the disk is the one that went there, and a damaged file stops nothing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let vary: Vec<VaryOn> = []
+    for _ in 0..t.pick(3) { vary.push(VaryOn { name: FUZZ_NAMES[t.pick(22)].clone(), value: fuzz_text(mut t, 3) }) }
+    let (key, etag, head, body) = (fuzz_text(mut t, 6), fuzz_text(mut t, 2), fuzz_fields(mut t, 4), fuzz_text(mut t, 9))
+    let o = Object {
+        status: 200, head: policy_test_bytes(head), body: policy_test_bytes(body), etag, last_modified: "", vary,
+        born_ms: 5_000, fresh_until_ms: 9_000, stale_until_ms: 8_000, kept_until_ms: 7_000, holds: Atomic.new<u64>(0),
+    }
+    let file = std.bytes.Bytes.new()
+    disk_page(mut file, key, o, 1_000)
+    disk_purge(mut file, DISK_PURGE, key)
+    let records = disk_records(file.view_of(), 0)
+    assert records.len() == 2
+    let r: [u8] = file.view_of()[records[0].0..records[0].1]
+    let at: u64 = 1
+    assert std.bytes.eq(disk_piece(r, mut at)?, key)
+    let .Some(back) = disk_object(r, mut at, 5_500, 1_000)? else { fail std.NotFound {} }
+    assert back.born_ms == 5_000 && back.fresh_until_ms == 0 && back.stale_until_ms == 9_000 && back.kept_until_ms == 7_000
+    assert back.etag == o.etag && store_vary_eq(back.vary, o.vary)
+    assert std.bytes.eq(back.head.view_of(), head) && std.bytes.eq(back.body.view_of(), body)
+    // As if the checksum could not tell.
+    for _ in 0..1 + t.pick(6) { file.set(t.pick(file.len()), [0u8, 1, 8, 255][t.pick(4)]) }
+    let _ = disk_records(file.view_of(), 0)
+    let from = 1 + t.pick(40)
+    let raw: [u8] = file.view_of()[from..file.len() - t.pick(20)]
+    at = t.pick(raw.len() + 1)
+    let _ = disk_object(raw, mut at, 5_500, 1_000) ?? .None
+}
