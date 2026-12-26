@@ -43,3 +43,16 @@ jobs:
       - run: blood build clot.main -o clot
       - run: python3 tests/e2e.py
       - run: python3 tests/soak.py "$([ "$NIGHTLY" = true ] && echo 1800 || echo 30)"
+
+  # what the release builds for Arm, before there is a tag
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --target files --output files .
+      - name: The tests read Zstandard
+        run: command -v zstd || { sudo apt-get update && sudo apt-get install -y zstd; }
+      - run: CLOT_BIN=$PWD/files/clot python3 tests/e2e.py

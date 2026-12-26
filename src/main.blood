@@ -10,7 +10,7 @@ priv const MAIN_SETTINGS: [str; 19] = [
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
-priv const MAIN_VERSION: str = "0.2.0"
+priv const MAIN_VERSION: str = "0.3.0"
 /// `run_workers` runs at most 64 side by side, and `MAIN_HELPERS` more threads do what takes time.
 priv const MAIN_MAX_WORKERS: u64 = 61
 priv const MAIN_HELPERS: u64 = 3

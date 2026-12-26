@@ -1,6 +1,6 @@
 Package {
     name: "clot"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     entry: "clot.main"
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]

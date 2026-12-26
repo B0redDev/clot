@@ -38,6 +38,8 @@ jobs:
           grep -qF "    version: \"$version\"" package.blood
           test "$(files/clot --version)" = "clot $version"
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: The tests read Zstandard
+        run: command -v zstd || { sudo apt-get update && sudo apt-get install -y zstd; }
       - run: CLOT_BIN=$PWD/files/clot python3 tests/e2e.py
       - name: Pack
         run: |
