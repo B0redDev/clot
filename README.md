@@ -277,7 +277,7 @@ python3 bench/run.py --seconds 5
 
 ```sh
 blood check && blood test
-blood test src/fuzz_tests.blood -k fuzz --fuzz 60s    # look for inputs that break it
+blood test --tag fuzz --fuzz 60s    # look for inputs that break it
 blood build clot.main -o clot && python3 tests/e2e.py
 python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 ```

@@ -1,4 +1,4 @@
-/// What must hold for every input. `blood test` tries a few, `blood test --fuzz 60s src/fuzz_tests.blood` looks for more.
+/// What must hold for every input. `blood test` tries a few, `blood test --tag fuzz --fuzz 60s` looks for more.
 namespace clot
 
 priv const FUZZ_NAMES: [str; 22] = [
@@ -63,6 +63,7 @@ priv fn fuzz_count(rx: [u8], head: http.RequestHead, name: str) -> u64 {
     n
 }
 
+@tag("fuzz")
 test "fuzz: no configuration stops Clot, and what is wrong has a line" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let text: str = ""
@@ -76,6 +77,7 @@ test "fuzz: no configuration stops Clot, and what is wrong has a line" (seed: u6
     } catch { BadRule { line, text: wrong } => { assert line >= 1 && line <= text.lines().len() && !wrong.is_empty() } }
 }
 
+@tag("fuzz")
 test "fuzz: a request that went through the rules is still one, and says only what they set" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let r = Rules.parse(
@@ -101,6 +103,7 @@ test "fuzz: a request that went through the rules is still one, and says only wh
     }
 }
 
+@tag("fuzz")
 test "fuzz: what fills the cache carries nothing of the visitor who asked" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let rx = fuzz_request(mut t)
@@ -120,6 +123,7 @@ test "fuzz: what fills the cache carries nothing of the visitor who asked" (seed
     assert end == tx.len() && sent.method == .Get && told == 0
 }
 
+@tag("fuzz")
 test "fuzz: no answer that is private is kept, and what is kept answers the same request" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let rx = fuzz_request(mut t)
@@ -142,6 +146,7 @@ test "fuzz: no answer that is private is kept, and what is kept answers the same
     }
 }
 
+@tag("fuzz")
 test "fuzz: an answer of the site reads the same however it is split" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let pieces: [str; 18] = [

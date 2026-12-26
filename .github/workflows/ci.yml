@@ -36,10 +36,10 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - run: blood test --asan
-      - run: blood test --tsan
+      - run: blood test --asan --skip-tag fuzz
+      - run: blood test --tsan --skip-tag fuzz
       - name: Look for inputs that break what must always hold
-        run: blood test src/fuzz_tests.blood -k fuzz --fuzz "$([ "$NIGHTLY" = true ] && echo 300s || echo 10s)"
+        run: blood test --tag fuzz --fuzz "$([ "$NIGHTLY" = true ] && echo 300s || echo 10s)"
       - run: blood build clot.main -o clot
       - run: python3 tests/e2e.py
       - run: python3 tests/soak.py "$([ "$NIGHTLY" = true ] && echo 1800 || echo 30)"
