@@ -10,6 +10,7 @@
 - **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page.
 - **Pages that survive a crash.** With a directory for them, Clot starts with the pages it had. 40,000 of them, 1.6 GB, are back in two seconds.
 - **Several origins.** Requests are shared out among those that answer their checks.
+- **It checks itself.** Clot can compare the pages it serves with your site's, and tells you when visitors share one that they should not.
 - **Metrics and an access log.** For Prometheus and as JSON, without addresses, queries or cookies.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
 - **One file for everything, changed while it runs.** Where your site is, how much memory to use, which pages skip the cache, which cookies don't matter, how long pages last. The cache stays.
@@ -68,6 +69,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
 | `--access-log FILE` | | A line for each answer; `-` is the standard output |
 | `--cache-dir DIR` | | [Keep the pages over a restart](#keep-the-pages-over-a-restart), in a directory of their own |
+| `--self-check TIME` | | [Compare a page with your site](#let-it-check-itself) this often, such as `10s` |
 | `--config FILE` | | All of these in a file, and [rules](#rules). A flag counts more than the file |
 | `--check` | | Only says whether there is a mistake in the flags, the file or the certificate |
 
@@ -117,6 +119,20 @@ clot_origin_seconds_bucket{le="0.25"} 512
 - It has no address, query or cookie. A path can still name somebody, such as `/users/mario`. `"cut":true` means that the client left before the end.
 - Lines come within a second, and those of two threads can swap places. If the disk can't keep up some are lost and `clot_access_lost_total` counts them: visitors never wait for the log.
 - To rotate it, move the file away and send `kill -HUP`.
+
+### Let it check itself
+
+A cache with a wrong rule shows one visitor the page of another, and nothing fails. With `--self-check 10s` Clot takes a page it has just served, at most one every 10 seconds, and asks your site for it twice more: as that visitor asked, with all the cookies and parameters, and as Clot asks for everybody. If your site makes a difference that the cache doesn't, you read:
+
+```
+clot: self-check: the site has another example.com/news for a visitor with the cookies session than the one everybody gets
+```
+
+- Then a rule is missing, such as `if cookie session* then pass`. If the difference is on purpose, there is nothing to do.
+- What changes with each answer, such as a token or a banner, doesn't count. To be sure, Clot asks 3 times for a page that is right and up to 15 for one that is not.
+- `clot_checks_total` counts how it went: `same`, `personal`, `outdated` for a page that has changed on your site since, and `failed` when your site gave no answer to compare.
+- The line has the names of cookies and parameters, never what is in them. There is one for each page, a hundred at most.
+- These are real requests: your site gets the visitor's cookies, as it would without a cache, and may count a visit more.
 
 ### More than one origin
 
@@ -299,6 +315,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/policy.blood` | What may be cached, for how long and for whom |
 | `src/store.blood` | The cache: 64 shards, SIEVE eviction, who waits for which fetch |
 | `src/disk.blood` | The copy of the cache on disk |
+| `src/check.blood` | The self-check |
 | `src/rules.blood` | The configuration file, and what its rules do to a request |
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |

@@ -1,0 +1,259 @@
+/// The self-check: now and then Clot asks the site again for a page it has just served from the cache, once as that
+/// visitor asked for it and once as Clot asks for everybody. If the two differ, the rules put visitors together that
+/// the site tells apart.
+///
+/// Pages have parts that change each time, such as tokens. So Clot compares pieces of them, and before it says
+/// anything it asks more often: what counts is in every answer of one kind and in none of the other.
+namespace clot
+
+priv const CHECK_NAP_MS: i64 = 200
+/// For a whole answer.
+priv const CHECK_WAIT_MS: u64 = 15_000
+/// How often it asks in both ways before it believes that they differ.
+priv const CHECK_ROUNDS: u64 = 8
+/// Pages it writes a line about; `clot_checks_total` counts the others.
+priv const CHECK_LINES: u64 = 100
+priv const CHECK_NAMES: u64 = 5
+/// What would make an answer partial, empty or compressed.
+priv const CHECK_DROPPED: [str; 7] = [
+    "accept-encoding", "range", "if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+]
+priv const CHECK_END: str = "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+
+/// A page served from the cache, and the two requests for it.
+pub linear struct Probe {
+    /// Host and path.
+    pub page: str
+    /// Names of the visitor's cookies and parameters.
+    pub about: str
+    pub own: std.bytes.Bytes
+    pub shared: std.bytes.Bytes
+    pub object: Shared<Object>
+}
+
+/// How the checks went.
+pub struct Checks {
+    pub same: Atomic<u64>
+    pub personal: Atomic<u64>
+    pub outdated: Atomic<u64>
+    pub failed: Atomic<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv enum CheckResult { Same, Personal, Outdated, Failed }
+
+/// The pieces of the answers to one kind of request, as sorted hashes: those in each of them, and those in any.
+priv struct CheckSeen {
+    status: u16
+    every: Vec<u64>
+    any: Vec<u64>
+}
+
+pub fn Checks.new() -> Checks {
+    Checks { same: Atomic.new<u64>(0), personal: Atomic.new<u64>(0), outdated: Atomic.new<u64>(0), failed: Atomic.new<u64>(0) }
+}
+
+/// Runs until the hub says stop.
+pub fn run_checks(hub: Hub) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, LogPipe } {
+    let log = Log.new()
+    let told: Vec<str> = []
+    let turn: u64 = 0
+    while hub.stop.load(std.sync.Ordering.SeqCst) == 0 {
+        std.sys.Clock.sleep(std.time.millis(CHECK_NAP_MS))
+        let work: Vec<Probe> = Vec.new_linear()
+        hub.probes.with { mut p => std.mem.swap(mut p, mut work) }
+        work.drain_with { move p =>
+            turn += 1
+            let (at, _) = hub.site.pick(turn)
+            let result = check_page(hub, at, p)
+            let sum = match result {
+                .Same => hub.checks.same.fetch_add(1, std.sync.Ordering.Relaxed),
+                .Personal => hub.checks.personal.fetch_add(1, std.sync.Ordering.Relaxed),
+                .Outdated => hub.checks.outdated.fetch_add(1, std.sync.Ordering.Relaxed),
+                .Failed => hub.checks.failed.fetch_add(1, std.sync.Ordering.Relaxed),
+            }
+            let _ = sum
+            let Probe { page, about, object, .. } = move p
+            object.release()
+            if result is .Personal && told.len() < CHECK_LINES && !told.contains(page) {
+                log.tell("self-check: the site has another $page for a visitor$about than the one everybody gets")
+                told.push(move page)
+            }
+        }
+        log.write(hub.telling)
+    }
+}
+
+priv fn check_page(hub: Hub, at: std.sys.SocketAddr, p: Probe) -> CheckResult needs { std.sys.Clock, std.sys.Net, LogPipe } {
+    let shared = check_ask(hub, at, p.shared.view_of()) ?? return .Failed
+    let own = check_ask(hub, at, p.own.view_of()) ?? return .Failed
+    for round in 1..CHECK_ROUNDS {
+        // Twice in any case: a page that changes each time has no `every`.
+        if !shared.add(check_ask(hub, at, p.shared.view_of()) ?? return .Failed) { return .Failed }
+        if !check_differ(own, shared) { break }
+        if round + 1 < CHECK_ROUNDS && !own.add(check_ask(hub, at, p.own.view_of()) ?? return .Failed) { return .Failed }
+    }
+    if check_differ(own, shared) { return .Personal }
+    let kept: Option<CheckSeen> = p.object.with { o => check_seen(o.status, o.head.view_of(), o.body.view_of()) }
+    let .Some(old) = kept else { return .Failed }
+    if old.status != shared.status || check_lacks(old.any, shared.every) { .Outdated } else { .Same }
+}
+
+/// Counts one more answer in. `false`: it has another status, so there is nothing to say about this page.
+priv fn CheckSeen.add(mut s: CheckSeen, more: CheckSeen) -> bool {
+    let every: Vec<u64> = []
+    for h in s.every { if check_has(more.any, h) { every.push(h) } }
+    s.every = move every
+    for h in more.any { s.any.push(h) }
+    s.any.sort()
+    s.any.dedup()
+    s.status == more.status
+}
+
+priv fn check_differ(own: CheckSeen, shared: CheckSeen) -> bool {
+    own.status != shared.status || check_lacks(own.any, shared.every) || check_lacks(shared.any, own.every)
+}
+
+/// Whether one of `wanted` is not in `all`, which is sorted.
+priv fn check_lacks(all: Vec<u64>, wanted: Vec<u64>) -> bool {
+    for h in wanted { if !check_has(all, h) { return true } }
+    false
+}
+
+priv fn check_has(sorted: Vec<u64>, h: u64) -> bool { try { sorted.binary_search(h)? >= 0 } catch { std.NotFound { .. } => false } }
+
+/// `lines` are the headers. `None` when the body is in a coding that Clot cannot read.
+priv fn check_seen(status: u16, lines: [u8], body: [u8]) -> Option<CheckSeen> {
+    let coding = check_header(lines, "content-encoding")
+    if std.bytes.eq_ignore_ascii_case(coding, 0, coding.len(), "gzip") {
+        let plain: Vec<u8> = std.compress.gzip.decompress(body, 67_108_864) ?? return .None
+        return .Some(check_split(status, plain.view_of()))
+    }
+    if coding.len() > 0 && !std.bytes.eq_ignore_ascii_case(coding, 0, coding.len(), "identity") { return .None }
+    .Some(check_split(status, body))
+}
+
+/// The pieces end where a tag, a line or an item of a list does, also in pages without line breaks.
+priv fn check_split(status: u16, body: [u8]) -> CheckSeen {
+    let any: Vec<u64> = []
+    let from: u64 = 0
+    for i in 0..body.len() {
+        if body[i] == '<' || body[i] == '\n' || body[i] == ',' {
+            any.push(std.hash.xxh64(body[from..i], 0))
+            from = i + 1
+        }
+    }
+    any.push(std.hash.xxh64(body[from..], 0))
+    any.sort()
+    any.dedup()
+    CheckSeen { status, every: any.clone(), any }
+}
+
+priv fn check_header(lines: [u8], name: str) -> [u8] from { lines } {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        let colon = http.token_end(lines, at, end)
+        if origin_same(lines[at..colon], name) { return std.bytes.trim_ascii(lines[std.num.min(colon + 1, end)..end]) }
+        at = end + 2
+    }
+    lines[0..0]
+}
+
+/// One request on a connection of its own.
+priv fn check_ask(hub: Hub, at: std.sys.SocketAddr, request: [u8]) -> Option<CheckSeen> needs { std.sys.Clock, std.sys.Net, LogPipe } {
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? return .None
+    let raw = std.os.into_raw(move fd)
+    let got = check_read(hub, raw, request)
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    let .Some(r) = move got else { return .None }
+    check_seen(r.status, r.fields.view_of(), r.body.view_of())
+}
+
+priv fn check_read(hub: Hub, raw: i32, request: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Net, LogPipe } {
+    let until = clock_ms() + CHECK_WAIT_MS
+    let fd = std.os.from_raw(raw)
+    let open = try {
+        std.sys.Net.send(fd, request)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let r = Reading.new(false, 67_108_864)
+    let rx = std.bytes.Bytes.new()
+    let step: Progress = .More
+    while open && step is .More && clock_ms() < until && hub.stop.load(std.sync.Ordering.SeqCst) == 0 {
+        // POLLIN.
+        let p = LogPoll { fd: raw, events: 1, revents: 0 }
+        if LogPipe.poll(mut p, 1, CHECK_NAP_MS.to_i32()) <= 0 { continue }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+        step = if n == 0 { r.ended() } else { r.feed(mut rx) }
+        // The body may have come with the head.
+        if n > 0 && step is .More && !rx.is_empty() { step = r.feed(mut rx) }
+    }
+    let _ = std.os.into_raw(move fd)
+    if step is .Done { .Some(r.take()) } else { .None }
+}
+
+// ---- in a worker
+
+/// The request for everybody, from what `write_request` made of it.
+pub fn check_shared(request: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(request[0..http.line_end_of(request, 0, request.len()) + 2])
+    check_lines(mut out, request, CHECK_DROPPED, false)
+    out.push_str(CHECK_END)
+    out
+}
+
+/// The visitor's request as it came, except that the headers that rules set are those of `shared`.
+pub fn check_own(request: [u8], shared: [u8], names: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(request[0..http.line_end_of(request, 0, request.len()) + 2])
+    let rest = std.bytes.Bytes.new()
+    rest.push_str("\r\n")
+    check_lines(mut rest, request, CHECK_DROPPED, false)
+    check_lines(mut out, rest.view_of(), names, false)
+    check_lines(mut out, shared, names, true)
+    out.push_str(CHECK_END)
+    out
+}
+
+/// The headers of `request` that are among `names`, or with `among` false the others.
+priv fn check_lines(mut out: std.bytes.Bytes, request: [u8], names: [str], among: bool) {
+    let at = http.line_end_of(request, 0, request.len()) + 2
+    while at < request.len() {
+        let end = http.line_end_of(request, at, request.len())
+        if end == at { return }
+        let name: [u8] = request[at..http.token_end(request, at, end)]
+        let found = false
+        for one in names { if origin_same(name, one) { found = true } }
+        if found == among { out.push_bytes(request[at..end + 2]) }
+        at = end + 2
+    }
+}
+
+/// " with the cookies a, b and the parameters c", without their values.
+pub fn check_about(request: [u8]) -> str {
+    let cookies = check_names(check_header(request[http.line_end_of(request, 0, request.len()) + 2..], "cookie"), ';')
+    let line: [u8] = request[0..http.line_end_of(request, 0, request.len())]
+    let from = std.bytes.find_byte(line, 0, line.len(), '?')
+    let to = std.bytes.find_byte(line, from, line.len(), ' ')
+    let asked = check_names(line[std.num.min(from + 1, to)..to], '&')
+    if cookies.is_empty() && asked.is_empty() { return "" }
+    if asked.is_empty() { return " with the cookies $cookies" }
+    if cookies.is_empty() { return " with the parameters $asked" }
+    " with the cookies $cookies and the parameters $asked"
+}
+
+/// Somebody else wrote them: a name that is not plain is left out.
+priv fn check_names(list: [u8], mark: u8) -> str {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < list.len() && out.len() < CHECK_NAMES {
+        let end = std.bytes.find_byte(list, at, list.len(), mark)
+        let equals = std.bytes.find_byte(list, at, end, '=')
+        let name: [u8] = std.bytes.trim_ascii(list[at..equals])
+        if name.len() > 0 && name.len() <= 64 && policy_token(name, 0, name.len()) { out.push(std.text.from_utf8_lossy(name)) }
+        at = end + 1
+    }
+    std.text.join(out, ", ")
+}

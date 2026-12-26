@@ -259,8 +259,8 @@ def count(path):
         return int(c.response().body)
 
 
-def eventually(true, what):
-    deadline = time.monotonic() + 3
+def eventually(true, what, seconds=3):
+    deadline = time.monotonic() + seconds
     while not true():
         assert time.monotonic() < deadline, f"no {what}"
         time.sleep(0.02)
@@ -2274,6 +2274,68 @@ def disk_stays_small():
         disk.back()
 
 
+def checks_found():
+    metrics = get("/metrics", port=clot.admin).body.decode()
+    return {k: int(n) for k, n in re.findall(r'clot_checks_total\{result="(\w+)"\} (\d+)', metrics)}
+
+
+def self_check():
+    rules = "unset Cookie\ndrop-query utm_*\nset X-Device desktop\nif header User-Agent *phone* then set X-Device phone\nself-check 1s\n"
+
+    def look(path, headers=(), change=None, **params):
+        """The page as a hit for the visitor who sent `headers`, and what the check of that found."""
+        t = url(path, h=KEPT, **params)
+        first = get(t)
+        before = checks_found()
+        if change:
+            origin.overrides[path] = {"page": [change]}
+        time.sleep(1.1)
+        eq(get(t, headers).body, first.body, "the page from the cache")
+        eventually(lambda: checks_found() != before, "result of a check", 20)
+        now = checks_found()
+        return [k for k in now if now[k] != before[k]]
+
+    with Ruled(rules):
+        noisy = "<p>a page</p><input value={any}><b>x</b><i>y</i>"
+        eq(look("/check/same", [COOKIE], page="<p>a page</p>"), ["same"], "a page for everybody")
+        eq(count("/check/same"), 4, "requests for a page that is right: one for the visitor, three for the check")
+        eq(look("/check/noise", [COOKIE], page=noisy), ["same"], "a page with a token")
+        eq(look("/check/each", [COOKIE], size=300), ["same"], "a page that is another each time")
+        for n in range(3):
+            eq(look(f"/check/few/{n}", [COOKIE], page=noisy + "<u>{few}</u>"), ["same"], "a page with one of a few banners")
+        eq(clot.said(), "", "lines about pages that are right")
+        eq(look("/check/mine", ["Cookie: session=secret; a=1"], page=noisy + "<p>hello {cookie}"), ["personal"], "a page with a name")
+        said = clot.said()
+        assert "another clot.test/check/mine for a visitor with the cookies session, a and the parameters h, page than" in said, said
+        assert "secret" not in said, said
+        sent = [r.get("cookie") for r in origin.seen["/check/mine"]]
+        eq((sent[0], sent[1], sent[2]), (None, None, "session=secret; a=1"), "cookies of the first requests")
+        eq({r.get("x-device") for r in origin.seen["/check/mine"]}, {"desktop"}, "header that a rule sets")
+        eq(look("/check/mine", [COOKIE], page=noisy + "<p>hello {cookie}"), ["personal"], "the same page again")
+        eq(clot.said(), said, "a second line about the same page")
+        eq(look("/check/old", page="<p>one</p>", change="<p>two</p>"), ["outdated"], "a page that changed")
+        phone = ["User-Agent: phone", "Accept-Encoding: gzip", 'If-None-Match: "x"', "Range: bytes=0-1"]
+        t = url("/check/phone", h=KEPT, page="<p>phone</p>")
+        get(t, ["User-Agent: phone"])
+        time.sleep(1.1)
+        before = checks_found()["same"]
+        get(t, phone)
+        eventually(lambda: checks_found()["same"] > before, "result for a phone", 20)
+        seen = origin.seen["/check/phone"][1:]
+        eq([(r["x-device"], r["accept-encoding"], "range" in r, "if-none-match" in r) for r in seen], [("phone", "identity", False, False)] * 3, "requests for a phone")
+        # a site that hangs holds up nobody
+        t = url("/check/hang", h=KEPT)
+        get(t)
+        origin.overrides["/check/hang"] = {"hang": ["1"]}
+        time.sleep(1.1)
+        for _ in range(3):
+            start = time.monotonic()
+            cached(get(t), "HIT", "a page while its check hangs")
+            assert time.monotonic() - start < 0.2, "it waited for the check"
+        clot.proc.terminate()
+        eq(clot.proc.wait(3), 0, "exit code during a check")
+
+
 def main():
     global origin, clot, down, cert, key
     signal.signal(signal.SIGALRM, out_of_time)
@@ -2345,6 +2407,7 @@ def main():
             ("an access log that nobody reads", unread_access_log),
             ("old pages for a failing site", old_pages_for_a_failing_site),
             ("several origins", several_origins),
+            ("self-check: pages that visitors must not share", self_check),
             ("disk: pages are back after a crash", disk_after_a_crash),
             ("disk: purge-all", disk_and_purge_all),
             ("disk: a stop, and a site that is down", disk_after_a_stop),

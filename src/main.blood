@@ -1,19 +1,19 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR]"
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR] [--self-check TIME]"
 /// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
-priv const MAIN_SETTINGS: [str; 17] = [
+priv const MAIN_SETTINGS: [str; 18] = [
     "origin", "health", "listen", "tls-listen", "cert", "key", "admin", "admin-token-file", "workers", "memory-mb",
-    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir",
+    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir", "self-check",
 ]
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
 priv const MAIN_VERSION: str = "0.2.0"
 /// `run_workers` runs at most 64 side by side, and `MAIN_HELPERS` more threads do what takes time.
-priv const MAIN_MAX_WORKERS: u64 = 62
-priv const MAIN_HELPERS: u64 = 2
+priv const MAIN_MAX_WORKERS: u64 = 61
+priv const MAIN_HELPERS: u64 = 3
 /// Descriptors that carry no connection: for the process, and per worker (listeners, poll, waker).
 priv const MAIN_SPARE_FDS: u64 = 64
 priv const MAIN_WORKER_FDS: u64 = 4
@@ -171,7 +171,9 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
     // More than the pool has threads run all the same, in the time that the others wait.
     let codes: Vec<u8> = std.tasks.run_workers(workers + MAIN_HELPERS, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
-        if id == workers { run_chores(hub) } else { run_disk(st, hub, s.cache_dir) }
+        if id == workers { run_chores(hub) }
+        if id == workers + 1 { run_disk(st, hub, s.cache_dir) }
+        if id == workers + 2 { run_checks(hub) }
         0
     })
     end_chores(hub)
@@ -319,6 +321,8 @@ priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
         s.admin_token = value.clone()
     } else if name == "access-log" {
         s.access_log = value.clone()
+    } else if name == "self-check" {
+        s.check_ms = main_time(name, value, 1, 86_400)? * 1000
     } else if name == "cache-dir" {
         s.cache_dir = value.clone()
     } else if name == "keep" {

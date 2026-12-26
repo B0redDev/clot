@@ -179,7 +179,7 @@ with tempfile.TemporaryDirectory() as folder:
     rules = Path(folder, "rules")
     rules.write_text(RULES)
     e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--config", str(rules),
-                          "--access-log", f"{folder}/access.log", "--cache-dir", folder, tls=True)
+                          "--access-log", f"{folder}/access.log", "--cache-dir", folder, "--self-check", "1", tls=True)
     try:
         clot.start()
         before, peak = descriptors(), 0

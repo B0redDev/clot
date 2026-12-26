@@ -31,6 +31,8 @@ pub struct Settings {
     pub config: str = ""
     /// A file, `-` for the standard output, or empty.
     pub access_log: str = ""
+    /// The least time between two self-checks, or 0 for none.
+    pub check_ms: u64 = 0
     /// A directory for a copy of the cache, or empty.
     pub cache_dir: str = ""
     /// What requests to `admin` must show, or empty.

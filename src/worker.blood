@@ -101,6 +101,10 @@ pub struct Hub {
     /// `worker_reload` replaces it, and changes its era before it drops the pages made under the old one.
     pub live: Mutex<Live>
     pub live_era: Atomic<u64>
+    /// For the next self-check, which may be from then on: at most one page.
+    pub probes: Mutex<Vec<Probe>>
+    check_at_ms: Atomic<u64>
+    pub checks: Checks
 }
 
 pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>, move live: Live, started_s: u64) -> Hub {
@@ -116,11 +120,16 @@ pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64,
         tallies.push_linear(std.sync.CachePadded.new(Mutex.new(Tally.new())))
         access.push_linear(std.sync.CachePadded.new(Mutex.new(AccessPage.new())))
     }
-    Hub { mail, wakers, tallies, access, access_lost: Atomic.new<u64>(0), started_s, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls), live: Mutex.new(move live), live_era: Atomic.new<u64>(1) }
+    Hub { mail, wakers, tallies, access, access_lost: Atomic.new<u64>(0), started_s, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls), live: Mutex.new(move live), live_era: Atomic.new<u64>(1), probes: Mutex.new(Vec.new_linear()), check_at_ms: Atomic.new<u64>(0), checks: Checks.new() }
 }
 
 pub fn Hub.close(move hub: Hub) {
-    let Hub { mail, wakers, tallies, access, site, tls, live, .. } = move hub
+    let Hub { mail, wakers, tallies, access, site, tls, live, probes, .. } = move hub
+    let left = Mutex.into_inner(move probes)
+    left.drain_with { move p =>
+        let Probe { object, .. } = move p
+        object.release()
+    }
     tallies.drain_with { move m => let _ = Mutex.into_inner(std.sync.CachePadded.into_inner(move m)) }
     access.drain_with { move m => let _ = Mutex.into_inner(std.sync.CachePadded.into_inner(move m)) }
     site.close()
@@ -356,6 +365,8 @@ priv struct Worker {
     again: Vec<u64>
     key: std.bytes.Bytes
     head: std.bytes.Bytes
+    /// The request being served as it came, before the rules, when a self-check is due.
+    sample: std.bytes.Bytes
     /// By place in the batch.
     heard: Vec<Heard>
     /// Lent to a gate the same way.
@@ -458,6 +469,7 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
         again: [],
         key: std.bytes.Bytes.with_capacity(256),
         head: std.bytes.Bytes.with_capacity(1024),
+        sample: std.bytes.Bytes.new(),
         heard,
         inbox: std.bytes.Bytes.with_capacity(WORKER_READ),
         sweep: 0,
@@ -1448,6 +1460,14 @@ priv fn worker_secure(mut c: Client, end: u64) -> http.HeadStep {
 /// Puts a request through the rules, before anything else looks at it.
 priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
     w.clients[slot].ruled = w.live_era
+    if w.s.check_ms != 0 && w.now_ms >= hub.check_at_ms.load(std.sync.Ordering.Relaxed) && head.method is .Get {
+        write_request(mut w.sample, w.clients[slot].rx.view_of()[w.clients[slot].at..], head, b"", false, "", w.clients[slot].peer)
+    }
+    worker_ruled(st, hub, mut w, slot, head, end)
+    w.sample.clear()
+}
+
+priv fn worker_ruled(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
     if w.rules.idle() {
         worker_go(st, hub, mut w, slot, head, end, false)
         return
@@ -1555,6 +1575,7 @@ priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.
     match worker_find(st, mut w, slot, head, asked) {
         .Fresh(o) => {
             w.tally.hits += 1
+            if !w.sample.is_empty() { worker_probe(hub, mut w, slot, head, o) }
             let sent = worker_answer(mut w, slot, o, .Hit, .Some(head), keep)
             o.release()
             worker_settle(mut w, slot, sent, keep)
@@ -1570,6 +1591,38 @@ priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.
         .Lead => worker_fetch(st, hub, mut w, slot, head, end, .Fill),
         .Queued => { w.clients[slot].phase = .Waiting { head, end } },
         .Skip => worker_fetch(st, hub, mut w, slot, head, end, .Pass),
+    }
+}
+
+/// Leaves a page just found for the self-check.
+priv fn worker_probe(hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, o: Shared<Object>) {
+    let was = hub.check_at_ms.load(std.sync.Ordering.Relaxed)
+    if w.now_ms < was { return }
+    let (_, first) = hub.check_at_ms.compare_exchange(was, w.now_ms + w.s.check_ms, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+    if !first { return }
+    let rx: [u8] = w.clients[slot].rx.view_of()[w.clients[slot].at..]
+    let host = http.header(rx, head, "host") ?? return
+    let raw = std.bytes.Bytes.new()
+    write_request(mut raw, rx, head, b"", true, "")
+    let page: std.bytes.Bytes = std.bytes.Bytes.new()
+    log_name(mut page, rx[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()])
+    log_name(mut page, http.path_bytes(rx, head))
+    let probe = Probe {
+        page: std.text.from_utf8_lossy(page.view_of()),
+        about: check_about(w.sample.view_of()),
+        own: check_own(w.sample.view_of(), raw.view_of(), w.rules.names),
+        shared: check_shared(raw.view_of()),
+        object: o.share(),
+    }
+    // Whatever waits is older: the last check took longer than the time between two.
+    let old: Vec<Probe> = Vec.new_linear()
+    hub.probes.with { mut p =>
+        std.mem.swap(mut p, mut old)
+        p.push_linear(move probe)
+    }
+    old.drain_with { move p =>
+        let Probe { object, .. } = move p
+        object.release()
     }
 }
 
@@ -2989,6 +3042,10 @@ priv fn worker_around(st: Store, hub: Hub, w: Worker) -> Around {
         origins,
         origins_down,
         started_s: hub.started_s,
+        checks: [
+            ("same", hub.checks.same.load(std.sync.Ordering.Relaxed)), ("personal", hub.checks.personal.load(std.sync.Ordering.Relaxed)),
+            ("outdated", hub.checks.outdated.load(std.sync.Ordering.Relaxed)), ("failed", hub.checks.failed.load(std.sync.Ordering.Relaxed)),
+        ],
         on_disk: st.on_disk.load(std.sync.Ordering.Relaxed),
         reloads: hub.live_era.load(std.sync.Ordering.Relaxed) - 1,
     }
