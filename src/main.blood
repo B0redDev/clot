@@ -1,11 +1,11 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR] [--self-check TIME]"
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR] [--self-check TIME] [--dictionary-mb N]"
 /// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
-priv const MAIN_SETTINGS: [str; 18] = [
+priv const MAIN_SETTINGS: [str; 19] = [
     "origin", "health", "listen", "tls-listen", "cert", "key", "admin", "admin-token-file", "workers", "memory-mb",
-    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir", "self-check",
+    "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir", "self-check", "dictionary-mb",
 ]
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
@@ -321,6 +321,8 @@ priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
         s.admin_token = value.clone()
     } else if name == "access-log" {
         s.access_log = value.clone()
+    } else if name == "dictionary-mb" {
+        s.dictionary_bytes = main_number(name, value, 0, 16_777_216)? * 1_048_576
     } else if name == "self-check" {
         s.check_ms = main_time(name, value, 1, 86_400)? * 1000
     } else if name == "cache-dir" {

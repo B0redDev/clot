@@ -1,0 +1,215 @@
+/// Pages sent as their difference from one that the visitor already has: RFC 9842, with Zstandard.
+///
+/// Clot marks each page as a dictionary for the site's other pages. A browser that kept it sends its hash with the
+/// next request, and if Clot still has that page it answers with what is new.
+namespace clot
+
+/// Of a page without compression. Smaller ones gain nothing, larger ones take too long.
+priv const DICT_LEAST: u64 = 1_000
+priv const DICT_MOST: u64 = 2_097_152
+/// How long after a page expires in the cache a browser may still use it as a dictionary.
+priv const DICT_LATE_S: u64 = 3_600
+/// The magic number and the length of the skippable frame before the data; the hash is inside.
+priv const DICT_MAGIC: [u8; 8] = [0x5e, 0x2a, 0x4d, 0x18, 0x20, 0, 0, 0]
+priv const DICT_NIL: u64 = std.u64.MAX
+
+/// The pages that can be dictionaries, by their hash: those in the cache, and for a while those that no longer are,
+/// because visitors still have them.
+pub struct Shelf {
+    priv state: Mutex<ShelfState>
+    /// How many bytes of pages that are no longer in the cache.
+    pub limit: Atomic<u64>
+}
+
+priv struct ShelfState {
+    index: std.SecureMap<Vec<u8>, u64>
+    slots: Vec<ShelfSlot>
+    free: Vec<u64>
+    /// No longer in the cache, oldest first, and their bytes.
+    old: std.VecDeque<u64>
+    old_bytes: u64
+}
+
+priv struct ShelfSlot {
+    digest: Vec<u8>
+    page: Vec<Shared<Object>>
+    /// How many copies the cache has, and how often it is in `old`.
+    kept: u64
+    queued: u64
+}
+
+pub fn Shelf.open(key: std.crypto.SipKey, limit: u64) -> Shelf {
+    let state = ShelfState { index: std.SecureMap.with_key(key), slots: Vec.new_linear(), free: [], old: std.VecDeque.new(), old_bytes: 0 }
+    Shelf { state: Mutex.new(move state), limit: Atomic.new<u64>(limit) }
+}
+
+pub fn Shelf.close(move x: Shelf) {
+    let Shelf { state, .. } = move x
+    let ShelfState { slots, .. } = Mutex.into_inner(move state)
+    slots.drain_with { move s =>
+        let ShelfSlot { page, .. } = move s
+        page.drain_with { move o => o.release() }
+    }
+}
+
+priv fn shelf_at(st: ShelfState, digest: [u8]) -> u64 {
+    match st.index.index_of_slice_opt(digest) {
+        .Some(at) => st.index.values_view()[at],
+        .None => DICT_NIL,
+    }
+}
+
+/// The cache took `o` in. For each of these there is one `retire`.
+pub fn Shelf.add(x: Shelf, o: Shared<Object>) {
+    o.with { p =>
+        if p.digest.is_empty() { return }
+        x.state.with { mut st =>
+            let i = shelf_at(st, p.digest)
+            if i == DICT_NIL {
+                i = st.free.pop() ?? st.slots.len_linear()
+                if i == st.slots.len_linear() { st.slots.push_linear(ShelfSlot { digest: [], page: Vec.new_linear(), kept: 0, queued: 0 }) }
+                st.slots[i].digest = std.slice.to_vec(p.digest)
+                st.slots[i].page.push_linear(o.share())
+                st.index.insert(std.slice.to_vec(p.digest), i)
+            }
+            st.slots[i].kept += 1
+        }
+    }
+}
+
+/// The cache no longer has `o`.
+pub fn Shelf.retire(x: Shelf, o: Shared<Object>) {
+    let limit = x.limit.load(std.sync.Ordering.Relaxed)
+    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    o.with { p =>
+        if p.digest.is_empty() { return }
+        x.state.with { mut st =>
+            let i = shelf_at(st, p.digest)
+            if i == DICT_NIL { return }
+            st.slots[i].kept -= 1
+            if st.slots[i].kept > 0 { return }
+            st.slots[i].queued += 1
+            st.old.push_back(i)
+            st.old_bytes += shelf_bytes(st, i)
+            while st.old_bytes > limit && st.old.pop_front() is .Some(j) {
+                st.old_bytes -= shelf_bytes(st, j)
+                st.slots[j].queued -= 1
+                if st.slots[j].kept > 0 || st.slots[j].queued > 0 { continue }
+                let _ = st.index.remove(st.slots[j].digest)
+                let page: Vec<Shared<Object>> = Vec.new_linear()
+                std.mem.swap(mut st.slots[j].page, mut page)
+                page.drain_with { move d => dead.push_linear(move d) }
+                st.free.push(j)
+            }
+        }
+    }
+    dead.drain_with { move d => d.release() }
+}
+
+priv fn shelf_bytes(st: ShelfState, i: u64) -> u64 { st.slots[i].page[0].with { p => p.body.cap() + p.head.cap() } }
+
+pub fn Shelf.find(x: Shelf, digest: [u8]) -> Option<Shared<Object>> {
+    x.state.with { st =>
+        let i = shelf_at(st, digest)
+        if i == DICT_NIL { Option<Shared<Object>>.None } else { Option<Shared<Object>>.Some(st.slots[i].page[0].share()) }
+    }
+}
+
+// ---- marking pages
+
+/// The header lines that make a page a dictionary, or nothing if it cannot be one. `fields` are its own.
+pub fn dict_lines(status: u16, fields: [u8], ttl_ms: u64) -> str {
+    let kind = check_header(fields, "content-type")
+    if status != 200 || !std.bytes.eq_ignore_ascii_case(kind, 0, std.num.min(kind.len(), 9), "text/html") { return "" }
+    if check_header(fields, "use-as-dictionary").len() > 0 { return "" }
+    let out: str = "Use-As-Dictionary: match=\"/*\", match-dest=(\"document\")\r\nVary: Accept-Encoding, Available-Dictionary\r\n"
+    let control = std.text.ascii_lower_str(std.text.from_utf8_lossy(check_header(fields, "cache-control")))
+    if control.contains("no-cache") || control.contains("no-store") { return "" }
+    // A browser takes only a page that it may keep for a while, less the page's `Age`. This way it still asks for the
+    // page each time somebody goes there.
+    if control.is_empty() && check_header(fields, "expires").len() == 0 && check_header(fields, "pragma").len() == 0 {
+        out.push("Cache-Control: max-age=0, stale-while-revalidate=${ttl_ms / 1000 + DICT_LATE_S}\r\n")
+    }
+    out
+}
+
+/// What browsers call a page that is marked: the hash of it without compression. Empty for others.
+pub fn dict_digest(o: Object) -> str {
+    if check_header(o.head.view_of(), "use-as-dictionary").len() == 0 { return "" }
+    let page = dict_plain(o)
+    if page.len() < DICT_LEAST { return "" }
+    std.enc.base64_str(std.crypto.sha256(page), .Standard)
+}
+
+/// Empty when it cannot be read or is too big.
+priv fn dict_plain(o: Object) -> Vec<u8> {
+    let coding = check_header(o.head.view_of(), "content-encoding")
+    if coding.len() == 0 { return if o.body.len() <= DICT_MOST { std.slice.to_vec(o.body.view_of()) } else { [] } }
+    if !std.bytes.eq_ignore_ascii_case(coding, 0, coding.len(), "gzip") { return [] }
+    std.compress.gzip.decompress(o.body.view_of(), DICT_MOST) ?? []
+}
+
+// ---- answers
+
+/// `o` as its difference from the page that the request says it has. `cost`: how many bytes were read for that.
+pub fn dict_answer(shelf: Shelf, o: Object, rx: [u8], head: http.RequestHead, mut cost: u64) -> Option<Shared<Object>> {
+    let said = http.header(rx, head, "available-dictionary") ?? return .None
+    let (from, len) = (said.off.to_u64(), said.len.to_u64())
+    if len < 3 || rx[from] != ':' || rx[from + len - 1] != ':' || !dict_taken(rx, head) { return .None }
+    let digest: [u8] = rx[from + 1..from + len - 1]
+    let .Some(held) = shelf.find(digest) else { return .None }
+    let old = held.with { d => dict_plain(d) }
+    held.release()
+    let page = dict_plain(o)
+    if old.is_empty() || page.is_empty() { return .None }
+    cost = old.len() + page.len()
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(DICT_MAGIC)
+    body.push_bytes(std.enc.base64_decode_vec(digest, .Standard) ?? return .None)
+    let window: u64 = 17
+    while window < 23 && 1u64 << window < old.len() + page.len() { window += 1 }
+    body.push_bytes(std.compress.zstd.compress_with_dict_options(page, std.compress.zstd.Dict.raw_content(old), std.compress.zstd.EncodeOptions { window_log: window }))
+    if body.len() >= o.body.len() { return .None }
+    .Some(Shared.new(dict_object(o, move body)))
+}
+
+/// Whether the request takes `dcz`.
+priv fn dict_taken(rx: [u8], head: http.RequestHead) -> bool {
+    let at: u64 = head.headers.off.to_u64()
+    let end: u64 = at + head.headers.len.to_u64()
+    while policy_line(rx, at, end) is .Some(l) {
+        at = l.next
+        if !policy_is(rx, l, "accept-encoding") { continue }
+        let item = l.from
+        while item < l.to {
+            let comma = std.bytes.find_byte(rx, item, l.to, ',')
+            if std.bytes.eq(std.bytes.trim_ascii(rx[item..comma]), "dcz") { return true }
+            item = comma + 1
+        }
+    }
+    false
+}
+
+/// `o` with another body. Its tag becomes a weak one: the bytes are not the same, the page is.
+priv fn dict_object(o: Object, move body: std.bytes.Bytes) -> Object {
+    let stored: [u8] = o.head.view_of()
+    let head = std.bytes.Bytes.with_capacity(stored.len() + 32)
+    let at = std.bytes.find_byte(stored, 0, stored.len(), '\n') + 1
+    head.push_bytes(stored[0..at])
+    while policy_line(stored, at, stored.len()) is .Some(l) {
+        if policy_is(stored, l, "etag") {
+            head.push_str(if stored[l.from] == '"' { "ETag: W/" } else { "ETag: " })
+            head.push_bytes(stored[l.from..l.to])
+            head.push_str("\r\n")
+        } else if !policy_is(stored, l, "content-encoding") && !policy_is(stored, l, "content-length") && !policy_is(stored, l, "accept-ranges") {
+            head.push_bytes(stored[at..l.next])
+        }
+        at = l.next
+    }
+    head.push_str("Content-Encoding: dcz\r\n")
+    policy_length(mut head, body.len())
+    Object {
+        status: o.status, head, body, etag: "", last_modified: "", vary: [],
+        born_ms: o.born_ms, fresh_until_ms: o.fresh_until_ms, stale_until_ms: o.stale_until_ms, holds: Atomic.new<u64>(0),
+    }
+}

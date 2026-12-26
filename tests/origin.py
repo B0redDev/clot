@@ -4,6 +4,7 @@ status=N  delay=MS  size=BYTES  h=Name:Value (repeatable, {n} = request number)
 mode=chunked|close (default Content-Length)  echo=1 (request as JSON)
 page=TEXT (the body, where {cookie} is that header, {n} the request number, {any} never the same twice and {few} one of
 four)
+page64=BASE64 (the body)
 noise=1 (the body is noise(0, size), where no part looks like another)
 range=1 (answer a Range of the form bytes=A-B with a 206)
 drop=1 (close the kept-alive connection when the next request arrives)
@@ -12,6 +13,7 @@ gate=N (body in N pieces: each after the first, or the cut, waits for Origin.rel
 GET /_count?path=/x returns how many requests /x got.
 """
 
+import base64
 import json
 import random
 import re
@@ -117,6 +119,8 @@ class Origin:
                 payload = json.dumps(
                     {"method": method, "target": target, "headers": headers, "body": body.decode("latin-1")}
                 ).encode()
+            elif param("page64"):
+                payload = base64.b64decode(param("page64"))
             elif param("page"):
                 payload = param("page").replace("{cookie}", headers.get("cookie", "nobody")).replace("{n}", str(n))
                 payload = payload.replace("{any}", str(random.random())).replace("{few}", f"banner {random.randrange(4)}").encode()

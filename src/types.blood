@@ -31,6 +31,8 @@ pub struct Settings {
     pub config: str = ""
     /// A file, `-` for the standard output, or empty.
     pub access_log: str = ""
+    /// For pages that visitors still have and the cache no longer does, or 0 to send every page whole.
+    pub dictionary_bytes: u64 = 0
     /// The least time between two self-checks, or 0 for none.
     pub check_ms: u64 = 0
     /// A directory for a copy of the cache, or empty.
@@ -60,6 +62,8 @@ pub struct Object {
     pub stale_until_ms: u64
     /// Until then it may still stand in for a site that fails, if that is later.
     pub kept_until_ms: u64 = 0
+    /// What browsers call it when they have it as a dictionary, or empty.
+    pub digest: str = ""
     /// Who keeps it in memory: see `hold_object`.
     pub holds: Atomic<u64>
 }

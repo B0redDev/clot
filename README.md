@@ -9,6 +9,7 @@
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
 - **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page.
 - **Pages that survive a crash.** With a directory for them, Clot starts with the pages it had. 40,000 of them, 1.6 GB, are back in two seconds.
+- **Only what is new in a page.** To a browser that already has a page of your site, Clot can send the next one as the difference: 5 KB instead of 50.
 - **Several origins.** Requests are shared out among those that answer their checks.
 - **It checks itself.** Clot can compare the pages it serves with your site's, and tells you when visitors share one that they should not.
 - **Metrics and an access log.** For Prometheus and as JSON, without addresses, queries or cookies.
@@ -70,6 +71,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--access-log FILE` | | A line for each answer; `-` is the standard output |
 | `--cache-dir DIR` | | [Keep the pages over a restart](#keep-the-pages-over-a-restart), in a directory of their own |
 | `--self-check TIME` | | [Compare a page with your site](#let-it-check-itself) this often, such as `10s` |
+| `--dictionary-mb N` | `0` | [Send only what is new in a page](#send-only-what-is-new-in-a-page), with this much memory for pages that visitors still have |
 | `--config FILE` | | All of these in a file, and [rules](#rules). A flag counts more than the file |
 | `--check` | | Only says whether there is a mistake in the flags, the file or the certificate |
 
@@ -119,6 +121,22 @@ clot_origin_seconds_bucket{le="0.25"} 512
 - It has no address, query or cookie. A path can still name somebody, such as `/users/mario`. `"cut":true` means that the client left before the end.
 - Lines come within a second, and those of two threads can swap places. If the disk can't keep up some are lost and `clot_access_lost_total` counts them: visitors never wait for the log.
 - To rotate it, move the file away and send `kill -HUP`.
+
+### Send only what is new in a page
+
+The pages of a site share most of their HTML. With `--dictionary-mb 64` a browser that has one keeps it as a dictionary ([RFC 9842](https://www.rfc-editor.org/rfc/rfc9842.html)) and gets the next page as the difference from it. Real articles of a news site, compressed:
+
+| From | To an article | Whole | Difference |
+|---|---|---|---|
+| Another article | 214 KB of HTML | 55 KB | 4 to 6 KB |
+| A list of articles | 208 KB of HTML | 55 KB | 29 KB |
+
+- It starts with the second page of a visit. The first one is sent whole, and so is a page that is not in the cache yet.
+- **Chrome and Edge** from 130 do it, over HTTPS. **Firefox** from 161 does if your site sends a `max-age`. Safari doesn't, and gets pages as before.
+- A page without `Cache-Control` or `Expires` gets `Cache-Control: max-age=0, stale-while-revalidate=...`, because browsers want to know how long they may use it. They still ask for it at each visit, but a script that loads your pages with `fetch` may get one from the browser's cache. Send your own `Cache-Control` if that matters.
+- What stands in front of Clot must let `Accept-Encoding`, `Available-Dictionary` and `Use-As-Dictionary` through and leave the pages as they are. On Cloudflare turn on [Shared Dictionaries](https://developers.cloudflare.com/speed/optimization/content/shared-dictionaries/).
+- A difference takes about a millisecond to work out. Clot spends at most a third of its time on them: above that, pages are sent whole.
+- `clot_dictionary_answers_total` and `clot_dictionary_spared_bytes_total` tell you what you gain.
 
 ### Let it check itself
 
@@ -315,6 +333,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/policy.blood` | What may be cached, for how long and for whom |
 | `src/store.blood` | The cache: 64 shards, SIEVE eviction, who waits for which fetch |
 | `src/disk.blood` | The copy of the cache on disk |
+| `src/dict.blood` | Pages as the difference from another |
 | `src/check.blood` | The self-check |
 | `src/rules.blood` | The configuration file, and what its rules do to a request |
 | `src/origin.blood` | Requests to the origin and its responses |

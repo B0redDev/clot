@@ -4,7 +4,10 @@
 Arguments, if any, choose the checks: those with one of them in their name.
 """
 
+import base64
 import fcntl
+import gzip
+import hashlib
 import json
 import os
 import random
@@ -2336,6 +2339,130 @@ def self_check():
         eq(clot.proc.wait(3), 0, "exit code during a check")
 
 
+def undiff(body, old):
+    """What a browser makes of a `dcz` answer when it has the page `old`."""
+    eq(body[:8], bytes.fromhex("5e2a4d1820000000"), "frame before the hash")
+    eq(body[8:40], hashlib.sha256(old).digest(), "hash of the dictionary")
+    try:
+        from compression import zstd
+    except ImportError:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "old").write_bytes(old)
+            return subprocess.run(["zstd", "-dc", f"--patch-from={folder}/old"], input=body[40:], capture_output=True, check=True).stdout
+    return zstd.decompress(body[40:], zstd_dict=zstd.ZstdDict(old, is_raw=True).as_prefix)
+
+
+def has(old, encodings="gzip, deflate, br, zstd, dcb, dcz"):
+    """The headers of a browser that has the page `old`."""
+    return [f"Accept-Encoding: {encodings}", f"Available-Dictionary: :{base64.b64encode(hashlib.sha256(old).digest()).decode()}:"]
+
+
+def dictionaries():
+    frame = "".join(f"<li><a href='/section/{n * 7919 % 10_007}'>{n * 104_729 % 1_299_709:x}</a>" for n in range(2_000))
+    html = "Content-Type: text/html; charset=utf-8"
+
+    def page(path, text, *headers):
+        """Puts a page on the site and in the cache."""
+        body = f"<html>{frame}<p>{text}</p></html>"
+        origin.overrides[path] = {"page": [body], "h": [html, *headers]}
+        get(path)
+        return body.encode()
+
+    def diff(path, old):
+        time.sleep(0.01)
+        return get(path, has(old))
+
+    with tempfile.TemporaryDirectory() as folder, Ruled("dictionary-mb 4\ndefault-ttl 100\n", "--cache-dir", folder):
+        one, two = page("/dict/1", "one", 'ETag: "abc"'), page("/dict/2", "two" * 50, 'ETag: "abc"', "Cache-Control: max-age=60")
+        plain = get("/dict/1")
+        cached(plain, "HIT", "a browser without a page")
+        eq(plain.body, one, "the page")
+        eq(plain.headers["use-as-dictionary"], 'match="/*", match-dest=("document")', "mark")
+        eq(plain.headers["cache-control"], "max-age=0, stale-while-revalidate=3700", "how long it may be a dictionary")
+        eq(get("/dict/2").headers["cache-control"], "max-age=60", "what the site says about it")
+        r = diff("/dict/2", one)
+        cached(r, "HIT", "a browser with a page")
+        eq(undiff(r.body, one), two, "the page it makes")
+        assert len(r.body) < len(two) / 50, f"{len(r.body)} bytes for a page of {len(two)}"
+        eq((r.headers["content-encoding"], r.headers["etag"], r.headers["content-length"]), ("dcz", 'W/"abc"', str(len(r.body))), "headers")
+        assert "Available-Dictionary" in r.headers["vary"] and "accept-ranges" not in r.headers, r.headers
+        eq(undiff(diff("/dict/1", one).body, one), one, "the page that it has")
+        eq(count("/dict/2"), 1, "requests to the site")
+
+        # answers that must stay whole
+        for headers, what in (
+            (has(b"some other page"), "a page that Clot does not have"),
+            (has(one, "gzip, br"), "a browser that does not take dcz"),
+            (has(one, "dcz;q=0"), "a browser that refuses dcz"),
+            (["Accept-Encoding: dcz", "Available-Dictionary: :::"], "a hash that is none"),
+            (["Accept-Encoding: dcz", "Available-Dictionary: x"], "another hash that is none"),
+        ):
+            time.sleep(0.01)
+            r = get("/dict/2", headers)
+            eq((r.body, "content-encoding" in r.headers), (two, False), what)
+        time.sleep(0.01)
+        r = get("/dict/2", [*has(one), "Range: bytes=0-9"])
+        eq((r.status, r.body), (206, two[:10]), "a range")
+        time.sleep(0.01)
+        eq(get("/dict/2", [*has(one), 'If-None-Match: W/"abc"']).status, 304, "a page that has not changed")
+        time.sleep(0.01)
+        eq(get("/dict/2", has(one), "HEAD").headers["content-length"], str(len(two)), "HEAD")
+
+        # compressed by the site
+        packed = gzip.compress(two)
+        origin.overrides["/dict/gz"] = {"page64": [base64.b64encode(packed).decode()], "h": [html, "Content-Encoding: gzip"]}
+        eq(get("/dict/gz", ["Accept-Encoding: gzip"]).body, packed, "a compressed page")
+        r = diff("/dict/gz", one)
+        eq(r.headers["content-encoding"], "dcz", "a compressed page for who has another")
+        eq(undiff(r.body, one), two, "the page it makes")
+
+        # what is no page, or not for keeping, is no dictionary
+        origin.overrides["/dict/js"] = {"page": [frame], "h": ["Content-Type: text/javascript"]}
+        origin.overrides["/dict/ask"] = {"page": [frame], "h": [html, "Cache-Control: no-cache"]}
+        for path in "/dict/js", "/dict/ask":
+            get(path)
+            r = diff(path, one)
+            eq(("use-as-dictionary" in r.headers, r.body), (False, frame.encode()), path)
+
+        # a page that has changed since, and one that was purged: visitors still have the old one
+        purge_method("/dict/1")
+        fresh = page("/dict/1", "one, but newer")
+        eq(undiff(diff("/dict/1", one).body, one), fresh, "the new page for who has the old one")
+        # until there are 4 MB of newer ones
+        for n in range(80):
+            page("/dict/many", f"{n}")
+            purge_method("/dict/many")
+        r = diff("/dict/2", one)
+        eq((r.headers.get("content-encoding"), r.body), (None, two), "after many others")
+        eq(undiff(diff("/dict/2", fresh).body, fresh), two, "a page still in the cache")
+        eq(undiff(diff("/dict/2", page("/dict/new", "new")).body, page("/dict/new", "new")), two, "a page after many others")
+
+        # one at a time: the others get it whole rather than late
+        replies = pipelined(["/dict/2"] * 20, has(fresh))
+        assert any("content-encoding" not in r.headers for r in replies), "twenty differences in one turn"
+        for r in replies:
+            eq(undiff(r.body, fresh) if "content-encoding" in r.headers else r.body, two, "one of twenty")
+
+        metrics = get("/metrics", port=clot.admin).body.decode()
+        assert int(re.search(r"clot_dictionary_answers_total (\d+)", metrics)[1]) >= 7, metrics
+        assert int(re.search(r"clot_dictionary_spared_bytes_total (\d+)", metrics)[1]) > 6 * len(one), metrics
+        # it comes back from the disk
+        time.sleep(0.5)
+        clot.proc.terminate()
+        clot.proc.wait()
+        clot.start()
+        eventually(lambda: "pages back" in clot.said(), "word of the pages")
+        r = diff("/dict/2", fresh)
+        cached(r, "STALE", "after a restart")
+        eq(undiff(r.body, fresh), two, "the page it makes after a restart")
+
+
+def pipelined(targets, headers):
+    with Client() as c:
+        c.send(b"".join(request(t, "GET", headers) for t in targets))
+        return [c.response() for _ in targets]
+
+
 def main():
     global origin, clot, down, cert, key
     signal.signal(signal.SIGALRM, out_of_time)
@@ -2407,6 +2534,7 @@ def main():
             ("an access log that nobody reads", unread_access_log),
             ("old pages for a failing site", old_pages_for_a_failing_site),
             ("several origins", several_origins),
+            ("dictionaries: only what is new in a page", dictionaries),
             ("self-check: pages that visitors must not share", self_check),
             ("disk: pages are back after a crash", disk_after_a_crash),
             ("disk: purge-all", disk_and_purge_all),

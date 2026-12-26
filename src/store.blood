@@ -63,6 +63,8 @@ pub struct Store {
     shards: Vec<std.sync.CachePadded<Mutex<StoreShard>>>
     key: std.crypto.SipKey
     skip_ms: u64
+    /// The pages that visitors may have.
+    pub shelf: Shelf
     /// Whether there is a log on disk.
     logged: bool
     /// 1 after a `purge_all` that the log does not have yet.
@@ -114,19 +116,20 @@ pub fn Store.open(s: Settings) -> Store needs { std.sys.Random } fails { std.sys
             gone: std.SecureMap.with_key(key),
         })))
     }
-    Store { shards, key, skip_ms: s.skip_ms, logged, wiped: Atomic.new<u32>(0), on_disk: Atomic.new<u64>(0), loose: Shared.new_atomic<i64>(0) }
+    Store { shards, key, skip_ms: s.skip_ms, shelf: Shelf.open(key, s.dictionary_bytes), logged, wiped: Atomic.new<u32>(0), on_disk: Atomic.new<u64>(0), loose: Shared.new_atomic<i64>(0) }
 }
 
 pub fn Store.close(move st: Store) {
-    let Store { shards, loose, .. } = move st
+    let Store { shards, loose, shelf, .. } = move st
     shards.drain_with { move p =>
         let StoreShard { slab, changes, .. } = Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
         store_drop_changes(loose, move changes)
         slab.drain_with { move e =>
             let StoreEntry { variants, .. } = move e
-            store_release(loose, move variants)
+            store_drop(loose, move variants)
         }
     }
+    shelf.close()
     loose.release_atomic()
 }
 
@@ -137,7 +140,7 @@ pub fn Store.find(st: Store, key: [u8], asked: Asked, rx: [u8], head: http.Reque
         store_expire(mut sh, i, now_ms, mut dead)
         store_answer(mut sh, i, asked, rx, head, waiter, now_ms)
     }
-    store_release(st.loose, move dead)
+    store_release(st, move dead)
     found
 }
 
@@ -146,7 +149,7 @@ pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> 
     let size = store_size(object, key.len())
     let skip_until = now_ms.saturating_add(st.skip_ms)
     let dead: Vec<Shared<Object>> = Vec.new_linear()
-    store_weigh(st.loose, object, STORE_KEPT, true)
+    store_keep(st, object)
     let waiters: Vec<Waiter> = st.shards[store_shard(st, key)].value.with { mut sh =>
         let i = store_lookup(sh, key)
         let kept = i != STORE_NIL && !sh.slab[i].purged && store_put(mut sh, i, object, size, skip_until, mut dead)
@@ -155,7 +158,7 @@ pub fn Store.fill(st: Store, key: [u8], object: Shared<Object>, now_ms: u64) -> 
         if !kept { dead.push_linear(object.share()) }
         if i == STORE_NIL { [] } else { store_finish(mut sh, i, 0) }
     }
-    store_release(st.loose, move dead)
+    store_release(st, move dead)
     waiters
 }
 
@@ -180,7 +183,7 @@ pub fn Store.skip(st: Store, key: [u8], refresh: bool, brief: bool, now_ms: u64)
             store_finish(mut sh, i, 0)
         }
     }
-    store_release(st.loose, move dead)
+    store_release(st, move dead)
     waiters
 }
 
@@ -224,7 +227,7 @@ pub fn Store.purge(st: Store, key: [u8]) -> bool {
         let i = store_lookup(sh, key)
         if i == STORE_NIL { false } else { store_purge_entry(mut sh, i, mut dead) }
     }
-    store_release(st.loose, move dead)
+    store_release(st, move dead)
     had
 }
 
@@ -241,7 +244,7 @@ pub fn Store.purge_all(st: Store) {
             sh.waiting = 0
             store_loaded(mut sh)
         }
-        store_release(st.loose, move dead)
+        store_release(st, move dead)
         store_drop_changes(st.loose, move changes)
     }
     // Last: whoever sees it finds only newer pages in the shards.
@@ -280,7 +283,7 @@ pub fn Store.restore(st: Store, key: [u8], object: Shared<Object>) -> bool {
             }
         }
         let i = if known == STORE_NIL { store_entry(mut sh, key) } else { known }
-        store_weigh(st.loose, object, STORE_KEPT, true)
+        store_keep(st, object)
         // The oldest of its variants, and the entry the first to be thrown out: what came before it is newer.
         sh.slab[i].variants.push_linear(object.share())
         let j = sh.slab[i].variants.len() - 1
@@ -357,7 +360,7 @@ pub fn Store.resize(st: Store, max_bytes: u64) {
             sh.max_bytes = max_bytes / STORE_SHARDS
             store_make_room(mut sh, 0, mut dead)
         }
-        store_release(st.loose, move dead)
+        store_release(st, move dead)
     }
 }
 
@@ -377,8 +380,18 @@ priv fn store_shard(st: Store, key: [u8]) -> u64 {
     (st.key.hash13(key) >> 32) % STORE_SHARDS
 }
 
-/// For what the cache no longer has.
-priv fn store_release(loose: Shared<Atomic<i64>>, move dead: Vec<Shared<Object>>) {
+/// For what the cache takes in, and `store_release` for what it no longer has.
+priv fn store_keep(st: Store, object: Shared<Object>) {
+    store_weigh(st.loose, object, STORE_KEPT, true)
+    st.shelf.add(object)
+}
+
+priv fn store_release(st: Store, move dead: Vec<Shared<Object>>) {
+    for o in dead.view_linear() { st.shelf.retire(o) }
+    store_drop(st.loose, move dead)
+}
+
+priv fn store_drop(loose: Shared<Atomic<i64>>, move dead: Vec<Shared<Object>>) {
     dead.drain_with { move o =>
         store_weigh(loose, o, STORE_KEPT, false)
         o.release()

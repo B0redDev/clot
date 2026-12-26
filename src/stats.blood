@@ -22,6 +22,9 @@ pub struct Tally {
     pub misses: u64
     pub passes: u64
     pub errors: u64
+    /// Pages sent as their difference from another, and the bytes that spared.
+    pub shaped: u64
+    pub spared: u64
     /// Answers by the first digit of their status. Place 0 is for clients that left before their answer was whole.
     pub answers: [u64; 6]
     pub bytes: u64
@@ -49,7 +52,7 @@ priv fn stats_join(mut t: Timing, more: Timing) {
 
 pub fn Tally.new() -> Tally {
     Tally {
-        hits: 0, stale: 0, misses: 0, passes: 0, errors: 0, answers: [0; 6], bytes: 0,
+        hits: 0, stale: 0, misses: 0, passes: 0, errors: 0, shaped: 0, spared: 0, answers: [0; 6], bytes: 0,
         times: [Timing.new(); 4], origin: Timing.new(), clients: 0, fetches: 0,
     }
 }
@@ -60,6 +63,8 @@ pub fn Tally.join(mut t: Tally, more: Tally) {
     t.misses += more.misses
     t.passes += more.passes
     t.errors += more.errors
+    t.shaped += more.shaped
+    t.spared += more.spared
     for i in 0u64..6 { t.answers[i] += more.answers[i] }
     t.bytes += more.bytes
     for i in 0u64..4 { stats_join(mut t.times[i], more.times[i]) }
@@ -129,6 +134,8 @@ pub fn stats_metrics(mut out: std.bytes.Bytes, t: Tally, a: Around) {
     for (name, kind, help, n) in [
         ("clot_errors_total", "counter", "What went wrong with the site or for lack of room", t.errors),
         ("clot_sent_bytes_total", "counter", "Bytes sent to clients", t.bytes),
+        ("clot_dictionary_answers_total", "counter", "Pages sent as their difference from one the visitor had", t.shaped),
+        ("clot_dictionary_spared_bytes_total", "counter", "Bytes that spared", t.spared),
         ("clot_clients", "gauge", "Requests and connections of clients that are open", t.clients),
         ("clot_fetches", "gauge", "Requests to the site under way", t.fetches),
         ("clot_cache_objects", "gauge", "Pages in the cache, each copy of its own", a.cache.objects),

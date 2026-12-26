@@ -15,7 +15,7 @@ from collections import Counter
 from pathlib import Path
 
 import e2e
-from e2e import FRESH, H2, Client, Clot, admin, cpu_seconds, eq, make_certificate, noise, request, url
+from e2e import FRESH, H2, Client, Clot, admin, cpu_seconds, eq, has, make_certificate, noise, request, undiff, url
 from origin import Origin
 
 SECONDS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
@@ -29,6 +29,9 @@ unset Cookie
 drop-query utm_*
 if status 404 then ttl 1
 """
+
+FRAME = "".join(f"<li>{n * 104_729 % 1_299_709:x}" for n in range(9_000))
+BROWSED = {f"/browse/{n}": f"{FRAME}<p>{str(n) * 100}</p>".encode() for n in range(40)}
 
 done, slowest, wrong = Counter(), Counter(), Counter()
 
@@ -89,6 +92,30 @@ def reader(seed):
             done["rules"] += 1
         except Exception as e:
             wrong[f"rules: {type(e).__name__} {e}"[:150]] += 1
+
+
+def browser(seed):
+    """Goes from page to page with the last one as a dictionary, while pages change, are purged and forgotten."""
+    rng = random.Random(seed)
+    old = b"none"
+    while not over():
+        path = f"/browse/{rng.randrange(40)}"
+        try:
+            with Client(clot.port) as client:
+                client.send(request(path, headers=has(old)))
+                status, headers, body = client.response()
+            eq(status, 200, "status")
+            if headers.get("content-encoding") == "dcz":
+                body = undiff(body, old)
+                done["dictionaries"] += 1
+            start, _, turn = body.partition(b"<b>")
+            assert start == BROWSED[path] and turn.strip(b"0123456789") == b"</b>", "wrong bytes"
+            done["browser"] += 1
+            old = body
+            if rng.random() < 0.02:
+                e2e.purge_method(path)
+        except Exception as e:
+            wrong[f"browser: {type(e).__name__} {e}"[:150]] += 1
 
 
 def rereader(path):
@@ -176,10 +203,12 @@ with tempfile.TemporaryDirectory() as folder:
     e2e.cert, e2e.key = make_certificate(folder)
     origin = Origin()
     origin.start()
+    for path, page in BROWSED.items():
+        origin.overrides[path] = {"page": [page.decode() + "<b>{n}</b>"], "h": ["Content-Type: text/html", "Cache-Control: max-age=2"]}
     rules = Path(folder, "rules")
     rules.write_text(RULES)
     e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--config", str(rules),
-                          "--access-log", f"{folder}/access.log", "--cache-dir", folder, "--self-check", "1", tls=True)
+                          "--access-log", f"{folder}/access.log", "--cache-dir", folder, "--self-check", "1", "--dictionary-mb", "4", tls=True)
     try:
         clot.start()
         before, peak = descriptors(), 0
@@ -187,6 +216,7 @@ with tempfile.TemporaryDirectory() as folder:
         threads = [threading.Thread(target=polite, args=(i,), daemon=True) for i in range(6)]
         threads += [threading.Thread(target=impolite, args=(i,), daemon=True) for i in range(12)]
         threads += [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(4)]
+        threads += [threading.Thread(target=browser, args=(i,), daemon=True) for i in range(3)]
         threads += [threading.Thread(target=rereader, args=(rules,), daemon=True)]
         for t in threads:
             t.start()
@@ -207,9 +237,9 @@ with tempfile.TemporaryDirectory() as folder:
         print(admin("/stats", "GET").body.decode().strip())
         lines = [json.loads(line) for line in Path(folder, "access.log").read_text().splitlines()]
         print(f"access log: {len(lines)} lines, {sum('cut' in line for line in lines)} of them cut")
-        assert len(lines) >= sum(done.values()), "answers are missing from the access log"
+        assert len(lines) >= sum(done.values()) - done["dictionaries"], "answers are missing from the access log"
         assert not wrong, dict(wrong)
-        assert len(done) == 4, "a protocol or the rules got no reply"
+        assert len(done) == 6, "a protocol, the rules or the dictionaries got no reply"
         assert idle < 0.05, "busy at rest"
         # up to 32 kept origin connections for each worker
         assert after <= before + 32 * int(WORKERS), "descriptors were not given back"

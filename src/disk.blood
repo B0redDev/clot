@@ -261,6 +261,7 @@ pub fn disk_page(mut out: std.bytes.Bytes, key: [u8], o: Object, skew: i64) {
     }
     disk_text(mut out, o.etag)
     disk_text(mut out, o.last_modified)
+    disk_text(mut out, o.digest)
     out.push_u64_le(o.vary.len())
     for v in o.vary {
         disk_text(mut out, v.name)
@@ -348,6 +349,7 @@ priv fn disk_object(d: [u8], mut at: u64, now: u64, skew: i64) -> Option<Object>
     if times[0] > now + 1_000 || std.num.max(times[1], times[2]) <= now { return .None }
     let etag = disk_str(d, mut at)?
     let last_modified = disk_str(d, mut at)?
+    let digest = disk_str(d, mut at)?
     let vary: Vec<VaryOn> = []
     for _ in 0..disk_number(d, mut at)? { vary.push(VaryOn { name: disk_str(d, mut at)?, value: disk_str(d, mut at)? }) }
     let head = std.bytes.Bytes.new()
@@ -355,7 +357,7 @@ priv fn disk_object(d: [u8], mut at: u64, now: u64, skew: i64) -> Option<Object>
     let body = std.bytes.Bytes.new()
     body.push_bytes(disk_piece(d, mut at)?)
     .Some(Object {
-        status: status.to_u16(), head, body, etag, last_modified, vary,
+        status: status.to_u16(), head, body, etag, last_modified, digest, vary,
         born_ms: times[0], fresh_until_ms: 0, stale_until_ms: times[1], kept_until_ms: times[2], holds: Atomic.new<u64>(0),
     })
 }

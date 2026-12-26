@@ -35,6 +35,8 @@ priv const WORKER_MIN_RATE: u64 = 32
 /// At the client limit: among how many slots to compare idle clients, and how long one must have been
 /// idle. No longer than `WORKER_ACCEPT_PAUSE_MS`, so that whoever came before a pause can go after it.
 priv const WORKER_SWEEP: u64 = 64
+/// Working out differences takes about a millisecond for 500 KB. Two more go to everybody else.
+priv const WORKER_SHAPE: u64 = 170_000
 priv const WORKER_REST_MS: u64 = 100
 priv const WORKER_IDLE_ORIGINS: u64 = 128
 /// Streams of TLS connections, which take no descriptor.
@@ -367,6 +369,8 @@ priv struct Worker {
     head: std.bytes.Bytes
     /// The request being served as it came, before the rules, when a self-check is due.
     sample: std.bytes.Bytes
+    /// Until then pages go out whole.
+    shape_at_ms: u64
     /// By place in the batch.
     heard: Vec<Heard>
     /// Lent to a gate the same way.
@@ -470,6 +474,7 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
         key: std.bytes.Bytes.with_capacity(256),
         head: std.bytes.Bytes.with_capacity(1024),
         sample: std.bytes.Bytes.new(),
+        shape_at_ms: 0,
         heard,
         inbox: std.bytes.Bytes.with_capacity(WORKER_READ),
         sweep: 0,
@@ -628,6 +633,7 @@ priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys
     servers.drain_with { move x => x.close() }
     hub.site.point(s)
     st.resize(s.max_bytes)
+    st.shelf.limit.store(s.dictionary_bytes, std.sync.Ordering.Relaxed)
     let live = Live { s, rules }
     let same = hub.live.with { mut now =>
         std.mem.swap(mut now, mut live)
@@ -1576,14 +1582,16 @@ priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.
         .Fresh(o) => {
             w.tally.hits += 1
             if !w.sample.is_empty() { worker_probe(hub, mut w, slot, head, o) }
-            let sent = worker_answer(mut w, slot, o, .Hit, .Some(head), keep)
-            o.release()
+            let shape = worker_shape(st, mut w, slot, head, move o)
+            let sent = worker_answer(mut w, slot, shape, .Hit, .Some(head), keep)
+            shape.release()
             worker_settle(mut w, slot, sent, keep)
         },
         .Stale { object, lead } => {
             w.tally.stale += 1
-            let sent = worker_answer(mut w, slot, object, .Stale, .Some(head), keep)
-            object.release()
+            let shape = worker_shape(st, mut w, slot, head, move object)
+            let sent = worker_answer(mut w, slot, shape, .Stale, .Some(head), keep)
+            shape.release()
             // Before settling, which gives up the request bytes the refresh is made from.
             if lead { worker_fetch(st, hub, mut w, slot, head, end, .Refresh) }
             worker_settle(mut w, slot, sent, keep)
@@ -1592,6 +1600,23 @@ priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.
         .Queued => { w.clients[slot].phase = .Waiting { head, end } },
         .Skip => worker_fetch(st, hub, mut w, slot, head, end, .Pass),
     }
+}
+
+/// The page, or its difference from one that the visitor has.
+priv fn worker_shape(st: Store, mut w: Worker, slot: u64, head: http.RequestHead, move o: Shared<Object>) -> Shared<Object> {
+    if w.s.dictionary_bytes == 0 || w.now_ms < w.shape_at_ms || !(head.method is .Get) { return o }
+    let rx: [u8] = w.clients[slot].rx.view_of()[w.clients[slot].at..]
+    let cost: u64 = 0
+    let made: Option<Shared<Object>> = o.with { x =>
+        if x.digest.is_empty() || !(form_of(x, rx, head) is .Whole) { Option<Shared<Object>>.None } else { dict_answer(st.shelf, x, rx, head, mut cost) }
+    }
+    // Work that led to nothing took time, too.
+    if cost != 0 { w.shape_at_ms = w.now_ms + cost / WORKER_SHAPE + 1 }
+    let .Some(shape) = move made else { return o }
+    w.tally.shaped += 1
+    w.tally.spared += o.with { x => x.body.len() } - shape.with { x => x.body.len() }
+    o.release()
+    shape
 }
 
 /// Leaves a page just found for the self-check.
@@ -2294,7 +2319,9 @@ priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys
         let ruled = w.rules.ttl_of(w.ups[u].request.view_of(), w.ups[u].head, status, w.ups[u].reading.fields())
         life_of(status, w.ups[u].reading.fields(), length, w.s, w.wall_s, ruled)
     }
-    let draft = object_of(status, w.ups[u].reading.fields(), std.bytes.Bytes.new(), length, life, w.ups[u].request.view_of(), w.ups[u].head, now, w.rules.names, w.rules.vary)
+    let told = w.rules.vary.clone()
+    if w.s.dictionary_bytes != 0 && life is .Some(l) { told.push(dict_lines(status, w.ups[u].reading.fields(), l.ttl_ms)) }
+    let draft = object_of(status, w.ups[u].reading.fields(), std.bytes.Bytes.new(), length, life, w.ups[u].request.view_of(), w.ups[u].head, now, w.rules.names, told)
     w.ups[u].draft.push(move draft)
     w.ups[u].began_ms = now
     w.tally.origin.add(now - w.ups[u].asked_ms)
@@ -2447,7 +2474,9 @@ priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.
     let bodiless = status == 304 || w.ups[u].head.method is .Head
     let clean = reusable && !bodiless && w.ups[u].phase is .Reading && !worker_signed(w.ups[u])
     let draft = worker_take_draft(mut w, u)
-    let o = Shared.new(if empty { move draft } else { with_length(move draft, move body) })
+    if !empty { draft = with_length(move draft, move body) }
+    if w.s.dictionary_bytes != 0 && !(w.ups[u].kind is .Pass) { draft.digest = dict_digest(draft) }
+    let o = Shared.new(move draft)
     if !(w.ups[u].kind is .Pass) {
         let waiting = st.fill(w.ups[u].key.view_of(), o, now)
         worker_post(hub, mut w, waiting, 0)
