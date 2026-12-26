@@ -340,6 +340,18 @@ test "origin request: a cacheable fetch carries no unkeyed header that could ste
     assert origin_sent(request, b"", false, "") == request
 }
 
+test "origin request: the client's address goes last, on one line, and never with a cacheable fetch" {
+    let rx: str = "GET / HTTP/1.1\r\nHost: h\r\nX-Forwarded-For: 10.0.0.1\r\nA: b\r\nx-forwarded-for:10.0.0.2 \r\n\r\n"
+    let scan: u64 = 0
+    let .Whole { head, .. } = http.next_head(rx, mut scan) else { fail std.NotFound {} }
+    let passed = std.bytes.Bytes.new()
+    write_request(mut passed, rx, head, b"", false, "", "2001:db8::1")
+    assert passed.to_str()? == "GET / HTTP/1.1\r\nHost: h\r\nA: b\r\nX-Forwarded-For: 10.0.0.1, 10.0.0.2, 2001:db8::1\r\n\r\n"
+    let kept = std.bytes.Bytes.new()
+    write_request(mut kept, rx, head, b"", true, "", "2001:db8::1")
+    assert kept.to_str()? == "GET / HTTP/1.1\r\nHost: h\r\nA: b\r\n\r\n"
+}
+
 test "origin request: a cacheable fetch spells Host as the key does" {
     let request = "GET /P HTTP/1.1\r\nHost: NEWS.Example:8080\r\n\r\n"
     assert origin_sent(request, b"", true, "") == "GET /P HTTP/1.1\r\nHost: news.example:8080\r\n\r\n"

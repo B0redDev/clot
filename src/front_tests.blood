@@ -564,7 +564,7 @@ priv fn front_test_bomb(mut out: std.bytes.Bytes, stream: u32, first: bool, time
     front_test_frame(mut out, 1, 5, stream, block.view_of())
 }
 
-test "request heads count towards the 1 MiB, and none is larger than 16 KiB" {
+test "request heads count towards the 1 MiB, and none is larger than 32 KiB" {
     let site = front_test_site()?
     defer front_test_leave(move site)
     let p = front_test_pair(site, "h2", 65_536)?
@@ -591,7 +591,7 @@ test "request heads count towards the 1 MiB, and none is larger than 16 KiB" {
 
     let q = front_test_pair(site, "h2", 65_536)?
     let long = front_test_hello()
-    front_test_bomb(mut long, 1, true, 4)
+    front_test_bomb(mut long, 1, true, 8)
     assert front_test_say(mut q, long.view_of())
     front_test_hear(mut q)
     assert front_test_events(mut q.f) == "" && front_test_frames(q.got.view_of()).contains("rst 1:11 ")

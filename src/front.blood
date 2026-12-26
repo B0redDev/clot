@@ -21,7 +21,7 @@ priv const FRONT_HEAD_COST: u64 = 1_024
 priv const FRONT_H2: http.H2Config = http.H2Config {
     mode: .Streaming,
     max_streams: 128,
-    max_header_list: 16_384,
+    max_header_list: 32_768,
     max_header_fields: 256,
     max_send_header_list: 262_144,
     // The 1,024 lines an origin may send, and what Clot adds.

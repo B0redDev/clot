@@ -87,8 +87,9 @@ pub fn write_key(mut key: std.bytes.Bytes, rx: [u8], head: http.RequestHead, hos
 }
 
 /// `None`: must not be stored. `length` is the body's, when the head already tells it; a longer one
-/// must be watched for while it arrives. `wall_s` is unix seconds.
-pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall_s: u64) -> Option<Life> {
+/// must be watched for while it arrives. `wall_s` is unix seconds. `ruled`: how many seconds the rules give it,
+/// whatever it says itself, unless it says that it is for one visitor.
+pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall_s: u64, ruled: Option<u64> = .None) -> Option<Life> {
     if !(status == 200 || status == 203 || status == 204 || status == 300 || status == 301 || status == 302
         || status == 307 || status == 308 || status == 404 || status == 410) {
         return .None
@@ -122,7 +123,9 @@ pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall
             if n > age { age = n }
         }
     }
-    let secs: Option<u64> = if control.shared.is_some() {
+    let secs: Option<u64> = if ruled.is_some() {
+        ruled
+    } else if control.shared.is_some() {
         control.shared
     } else if control.max_age.is_some() {
         control.max_age
@@ -143,8 +146,9 @@ pub fn life_of(status: u16, fields: [u8], length: Option<u64>, s: Settings, wall
 
 /// `None` life builds an object that is only sent, never stored. `body` may still be on its way.
 /// `length` becomes `Content-Length`; without it there is none, nor a transfer coding: the sender
-/// frames the body. `rx` and `head` are the client's request.
-pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: Option<u64>, life: Option<Life>, rx: [u8], head: http.RequestHead, now_ms: u64) -> Object {
+/// frames the body. `rx` and `head` are the client's request. `own` are the headers that rules set in it, and
+/// `told` the header line that says what those depend on.
+pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: Option<u64>, life: Option<Life>, rx: [u8], head: http.RequestHead, now_ms: u64, own: Vec<str> = [], told: str = "") -> Object {
     let lines: [u8] = fields
     let out = std.bytes.Bytes.with_capacity(lines.len() + 64)
     policy_status_line(mut out, status)
@@ -196,7 +200,14 @@ pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: 
     // An encoded reply that forgot `Vary` must still not reach a client that cannot decode it.
     if encoded { policy_vary_on(mut vary, "accept-encoding", rx, head, asked) }
     // It reaches the origin and shapes redirects and links, whether or not `Vary` says so.
-    if life.is_some() { policy_vary_on(mut vary, "x-forwarded-proto", rx, head, asked) }
+    if life.is_some() {
+        policy_vary_on(mut vary, "x-forwarded-proto", rx, head, asked)
+        for name in own {
+            // It is in the key.
+            if name != "host" { policy_vary_on(mut vary, name.clone(), rx, head, asked) }
+        }
+    }
+    out.push_str(told)
     if status == 200 && life.is_some() && !ranged { out.push_str("Accept-Ranges: bytes\r\n") }
     if length is .Some(n) && status != 204 && !bodiless { policy_length(mut out, n) }
     let born_ms: u64 = now_ms
@@ -359,7 +370,7 @@ pub fn mark_secure(mut rx: std.bytes.Bytes, at: u64, end: u64) -> u64 {
     let from: u64 = std.bytes.find_byte(rx.view_of(), at, blank, '\n') + 1
     let to: u64 = from
     while policy_line(rx.view_of(), from, blank) is .Some(l) {
-        if policy_is(rx.view_of(), l, "connection") { policy_unlist(mut rx, l.from, l.to) }
+        if policy_is(rx.view_of(), l, "connection") { policy_unlist(mut rx, l.from, l.to, "x-forwarded-proto") }
         if !policy_is(rx.view_of(), l, "x-forwarded-proto") {
             rx.copy_within(to, from, l.next - from)
             to += l.next - from
@@ -375,8 +386,8 @@ pub fn mark_secure(mut rx: std.bytes.Bytes, at: u64, end: u64) -> u64 {
     to + line + 2 - at
 }
 
-/// Blanks `X-Forwarded-Proto` out of the `Connection` list `rx[from..to]`: named there, it would not be forwarded.
-priv fn policy_unlist(mut rx: std.bytes.Bytes, from: u64, to: u64) {
+/// Blanks header `name` out of the `Connection` list `rx[from..to]`: named there, it would not be forwarded.
+priv fn policy_unlist(mut rx: std.bytes.Bytes, from: u64, to: u64, name: str) {
     let at: u64 = from
     while at < to {
         let comma: u64 = std.bytes.find_byte(rx.view_of(), at, to, ',')
@@ -384,7 +395,7 @@ priv fn policy_unlist(mut rx: std.bytes.Bytes, from: u64, to: u64) {
         let b: u64 = comma
         at = comma + 1
         policy_trim(rx.view_of(), mut a, mut b)
-        if std.bytes.eq_ignore_ascii_case(rx.view_of(), a, b, "x-forwarded-proto") {
+        if std.bytes.eq_ignore_ascii_case(rx.view_of(), a, b, name) {
             for i in a..b { rx.set(i, ' ') }
         }
     }

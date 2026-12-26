@@ -1,0 +1,531 @@
+/// The rules file: which requests skip the cache, what they tell the origin and how long its answers last.
+///
+/// Conditions read the request as the visitor sent it, whatever the rules before them did, so only two things
+/// depend on the order: the last `set` of a header and the last `ttl` win, and `pass` ends the reading.
+namespace clot
+
+priv const RULES_NONE: u64 = std.u64.MAX
+priv const RULES_MOST: u64 = 1_024
+priv const RULES_ABOUT: str = "a condition is about path, host, method, header, cookie, query or status"
+priv const RULES_DO: str = "an action is pass, set, unset, drop-query, ttl or ttl-from"
+
+/// `line` counts from 1.
+pub struct BadRule {
+    pub line: u64
+    pub text: str
+}
+
+@derive(Copy, Eq)
+priv enum RuleAbout { Path, Host, Method, Header, Cookie, Query, Status }
+
+@derive(Copy, Eq)
+priv enum RuleAct { Pass, Set, Unset, DropQuery, Ttl, TtlFrom }
+
+/// Holds when one of `globs` fits, or with `not` when none does.
+priv struct RuleWhen {
+    about: RuleAbout
+    not: bool
+    /// Of the header.
+    name: str
+    globs: Vec<str>
+}
+
+priv struct Rule {
+    when: Vec<RuleWhen>
+    act: RuleAct
+    /// The header it is about.
+    name: str
+    /// For `set`.
+    value: str
+    /// For `drop-query`.
+    globs: Vec<str>
+    /// For `ttl`.
+    secs: u64
+}
+
+pub struct Rules {
+    /// Read when a request comes, and when its answer does.
+    priv asking: Vec<Rule>
+    priv answering: Vec<Rule>
+    /// The headers that `set` rules decide, sorted. Nobody else can send them, and each value has its own copy
+    /// in the cache.
+    pub names: Vec<str>
+    /// The `Vary` line that tells other caches what `set` rules look at, or empty.
+    pub vary: str
+    /// How many bytes they can add to a request.
+    pub growth: u64
+}
+
+pub fn Rules.none() -> Rules { Rules { asking: [], answering: [], names: [], vary: "", growth: 0 } }
+
+/// Whether requests go through them untouched.
+pub fn Rules.idle(r: Rules) -> bool { r.asking.is_empty() }
+
+// ---- the file
+
+pub fn Rules.parse(text: str) -> Rules fails { BadRule } {
+    let r = Rules.none()
+    let seen: Vec<str> = []
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let words = rules_words(raw, line)?
+        if words.is_empty() { continue }
+        let rule = rules_rule(words, line)?
+        if rule.act is .Ttl | .TtlFrom {
+            r.answering.push(move rule)
+        } else {
+            if rule.act is .Set {
+                if !r.names.contains(rule.name) { r.names.push(rule.name.clone()) }
+                // ponytail: counts every value of a header, not the longest; a few bytes more than needed.
+                r.growth += rule.name.len() + rule.value.len() + 4
+                for w in rule.when {
+                    let from: str = match w.about {
+                        .Header => w.name.clone(),
+                        .Cookie => "cookie",
+                        _ => "",
+                    }
+                    if !from.is_empty() && !seen.contains(from) { seen.push(move from) }
+                }
+            }
+            r.asking.push(move rule)
+        }
+        if r.asking.len() + r.answering.len() > RULES_MOST { fail BadRule { line, text: "more than $RULES_MOST rules" } }
+    }
+    r.names.sort()
+    if !seen.is_empty() { r.vary = "Vary: ${std.text.join(seen, ", ")}\r\n" }
+    r
+}
+
+/// The words of a line, up to a `#` that starts one. Quotes keep spaces in a word.
+priv fn rules_words(line: str, number: u64) -> Vec<str> fails { BadRule } {
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '#' {
+            break
+        } else if c == '"' {
+            let end = std.bytes.find_byte(line, i + 1, line.len(), '"')
+            if end == line.len() { fail BadRule { line: number, text: "a quote is left open" } }
+            words.push(line[i + 1..end].clone())
+            i = end + 1
+        } else {
+            let from = i
+            while i < line.len() && !(line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
+            words.push(line[from..i].clone())
+        }
+    }
+    words
+}
+
+priv fn rules_rule(words: Vec<str>, line: u64) -> Rule fails { BadRule } {
+    let when: Vec<RuleWhen> = []
+    let at: u64 = 0
+    if words[0] == "if" {
+        let more = true
+        while more {
+            at += 1
+            let from = at
+            while at < words.len() && words[at] != "and" && words[at] != "then" { at += 1 }
+            if at == words.len() { fail BadRule { line, text: "an if needs a then" } }
+            when.push(rules_when(words.slice(from, at), line)?)
+            more = words[at] == "and"
+        }
+        at += 1
+    }
+    if at == words.len() { fail BadRule { line, text: RULES_DO } }
+    let rule = rules_act(words[at], words.slice(at + 1, words.len()), line)?
+    let answering = rule.act is .Ttl | .TtlFrom
+    for w in when {
+        if answering && w.about is .Method | .Header | .Cookie {
+            fail BadRule { line, text: "how long an answer lasts can only depend on path, host, query and status: every visitor gets the same copy" }
+        }
+        if !answering && w.about is .Status { fail BadRule { line, text: "only ttl and ttl-from can depend on the status" } }
+    }
+    rule.when = move when
+    rule
+}
+
+priv fn rules_when(words: Vec<str>, line: u64) -> RuleWhen fails { BadRule } {
+    let at: u64 = 0
+    let not = words.len() > 0 && words[0] == "not"
+    if not { at = 1 }
+    if at == words.len() { fail BadRule { line, text: RULES_ABOUT } }
+    let kind: str = words[at].clone()
+    at += 1
+    let about: RuleAbout = if kind == "path" {
+        .Path
+    } else if kind == "host" {
+        .Host
+    } else if kind == "method" {
+        .Method
+    } else if kind == "header" {
+        .Header
+    } else if kind == "cookie" {
+        .Cookie
+    } else if kind == "query" {
+        .Query
+    } else if kind == "status" {
+        .Status
+    } else {
+        fail BadRule { line, text: "$RULES_ABOUT, not $kind" }
+    }
+    let name: str = ""
+    if about is .Header && at < words.len() {
+        name = rules_name(words[at], line)?
+        at += 1
+    }
+    if at == words.len() { fail BadRule { line, text: "$kind needs something to compare with" } }
+    RuleWhen { about, not, name, globs: words.slice(at, words.len()) }
+}
+
+priv fn rules_act(what: str, args: Vec<str>, line: u64) -> Rule fails { BadRule } {
+    let rule = Rule { when: [], act: .Pass, name: "", value: "", globs: [], secs: 0 }
+    let wants: u64 = 1
+    if what == "pass" {
+        wants = 0
+    } else if what == "set" {
+        rule.act = .Set
+        wants = 2
+    } else if what == "unset" {
+        rule.act = .Unset
+    } else if what == "drop-query" {
+        rule.act = .DropQuery
+        wants = std.num.max(args.len(), 1)
+    } else if what == "ttl" {
+        rule.act = .Ttl
+    } else if what == "ttl-from" {
+        rule.act = .TtlFrom
+    } else {
+        fail BadRule { line, text: "$RULES_DO, not $what" }
+    }
+    if args.len() != wants { fail BadRule { line, text: "$what wants ${rules_wants(rule.act)}" } }
+    match rule.act {
+        .Pass => (),
+        .DropQuery => rule.globs = args.clone(),
+        .Ttl => {
+            let .Some(secs) = rules_seconds(args[0]) else { fail BadRule { line, text: "ttl wants a time like 90, 15m or 2h, not ${args[0]}" } }
+            rule.secs = secs
+        },
+        .TtlFrom => rule.name = rules_name(args[0], line)?,
+        .Unset => {
+            rule.name = rules_name(args[0], line)?
+            if rule.name == "content-length" || origin_hop(rule.name) { fail BadRule { line, text: "${rule.name} belongs to the connection: no rule can touch it" } }
+        },
+        .Set => {
+            rule.name = rules_name(args[0], line)?
+            // Such a header would be missing from the requests that fill the cache.
+            if rule.name == "content-length" || (rule.name != "host" && origin_dropped(rule.name, true)) {
+                fail BadRule { line, text: "${rule.name} cannot be set: Clot decides what it says" }
+            }
+            rule.value = args[1].clone()
+            let clean = !rule.value.is_empty() && rule.value.trim() == rule.value
+            for i in 0..rule.value.len() {
+                if rule.value.byte(i) < ' ' || rule.value.byte(i) > '~' { clean = false }
+            }
+            if !clean { fail BadRule { line, text: "the value of ${rule.name} must be plain text" } }
+        },
+    }
+    rule
+}
+
+priv fn rules_wants(act: RuleAct) -> str {
+    match act {
+        .Pass => "nothing after it",
+        .Set => "a header and its value, in quotes if it has spaces",
+        .Unset | .TtlFrom => "the name of a header",
+        .DropQuery => "the names of parameters",
+        .Ttl => "one time",
+    }
+}
+
+/// Lowercase.
+priv fn rules_name(name: str, line: u64) -> str fails { BadRule } {
+    if !policy_token(name, 0, name.len()) { fail BadRule { line, text: "$name is not the name of a header" } }
+    std.text.ascii_lower_str(name)
+}
+
+/// A number of seconds, or of the unit after it. A fraction is cut off.
+priv fn rules_seconds(d: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let n: u64 = std.bytes.parse_u64(d, 10, mut at) ?? return .None
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        while at < d.len() && std.text.is_ascii_digit(d[at]) { at += 1 }
+    }
+    let unit: u64 = 1
+    if at + 1 == d.len() {
+        unit = match d[at] {
+            's' => 1,
+            'm' => 60,
+            'h' => 3_600,
+            'd' => 86_400,
+            'w' => 604_800,
+            _ => return .None,
+        }
+    } else if at != d.len() {
+        return .None
+    }
+    .Some(std.num.min(n.saturating_mul(unit), POLICY_MAX_SECS))
+}
+
+// ---- a request
+
+/// Rewrites the head at `rx[at..at + end]`, which `head` describes, as the rules say. Answers its new `end` and
+/// whether the request must skip the cache. Parse it again, allowing `names.len()` more lines and `growth` more
+/// bytes. `spare` is only room to work in.
+pub fn Rules.apply(r: Rules, mut rx: std.bytes.Bytes, at: u64, end: u64, head: http.RequestHead, mut spare: std.bytes.Bytes) -> (u64, bool) {
+    // Which rule gives each of `names` its value, and which others there are to do.
+    let chosen: Vec<u64> = []
+    for _ in r.names { chosen.push(RULES_NONE) }
+    let todo: Vec<u64> = []
+    let pass = false
+    let seen: [u8] = rx.view_of()[at..at + end]
+    for i in 0..r.asking.len() {
+        if !rules_hold(r.asking[i].when, seen, head, 0) { continue }
+        match r.asking[i].act {
+            .Pass => {
+                pass = true
+                break
+            },
+            .Set => chosen[rules_place(r.names, r.asking[i].name)] = i,
+            .Unset => {
+                let k = rules_place(r.names, r.asking[i].name)
+                if k != RULES_NONE { chosen[k] = RULES_NONE }
+                todo.push(i)
+            },
+            _ => todo.push(i),
+        }
+    }
+    if r.names.is_empty() && todo.is_empty() { return (end, pass) }
+    spare.clear()
+    rules_request_line(r, todo, seen, head, mut spare)
+    let from: u64 = std.bytes.find_byte(seen, 0, end, '\n') + 1
+    while policy_line(seen, from, end - 2) is .Some(l) {
+        let name: [u8] = seen[l.name_from..l.name_to]
+        if !rules_gone(r, chosen, todo, name) {
+            let start = spare.len()
+            spare.push_bytes(seen[from..l.next])
+            if policy_is(seen, l, "connection") {
+                for own in r.names { policy_unlist(mut spare, start + l.from - from, start + l.to - from, own) }
+            }
+        }
+        from = l.next
+    }
+    for k in 0..chosen.len() {
+        if chosen[k] == RULES_NONE { continue }
+        spare.push_str(r.names[k])
+        spare.push_str(": ")
+        spare.push_str(r.asking[chosen[k]].value)
+        spare.push_str("\r\n")
+    }
+    spare.push_str("\r\n")
+    let to = spare.len()
+    let rest = rx.len() - at - end
+    if to > end { rx.resize(rx.len() + to - end, 0) }
+    rx.copy_within(at + to, at + end, rest)
+    rx.truncate(at + to + rest)
+    rx.copy_from_slice(at, spare.view_of(), 0, to)
+    (to, pass)
+}
+
+/// The place of `name` in `names`, or `RULES_NONE`.
+priv fn rules_place(names: Vec<str>, name: [u8]) -> u64 {
+    for k in 0..names.len() {
+        if rules_same(names[k], name) { return k }
+    }
+    RULES_NONE
+}
+
+/// Many sites read `X_Plus` and `X-Plus` as one header.
+priv fn rules_same(own: str, name: [u8]) -> bool {
+    if own.len() != name.len() { return false }
+    for i in 0..name.len() {
+        let c = if name[i] == '_' { '-' } else { std.text.ascii_lower(name[i]) }
+        if (if own.byte(i) == '_' { '-' } else { own.byte(i) }) != c { return false }
+    }
+    true
+}
+
+/// Whether the visitor's header `name` stays out: unset, or for the rules alone to set.
+priv fn rules_gone(r: Rules, chosen: Vec<u64>, todo: Vec<u64>, name: [u8]) -> bool {
+    let k = rules_place(r.names, name)
+    // Without a Host there is no request: the visitor's stays until a rule has another.
+    if k != RULES_NONE && !(r.names[k] == "host" && chosen[k] == RULES_NONE) { return true }
+    for i in todo {
+        if r.asking[i].act is .Unset && rules_same(r.asking[i].name, name) { return true }
+    }
+    false
+}
+
+/// The first line, without the parameters that `drop-query` rules name.
+priv fn rules_request_line(r: Rules, todo: Vec<u64>, seen: [u8], head: http.RequestHead, mut out: std.bytes.Bytes) {
+    let line_end: u64 = std.bytes.find_byte(seen, 0, seen.len(), '\n') + 1
+    let query: u64 = head.target.off.to_u64() + head.path_len.to_u64()
+    let end: u64 = head.target.off.to_u64() + head.target.len.to_u64()
+    let drops = false
+    for i in todo {
+        if r.asking[i].act is .DropQuery { drops = true }
+    }
+    if !drops || query >= end {
+        out.push_bytes(seen[0..line_end])
+        return
+    }
+    out.push_bytes(seen[0..query])
+    let first = true
+    let at = query + 1
+    while at < end {
+        let amp = std.bytes.find_byte(seen, at, end, '&')
+        let item: [u8] = seen[at..amp]
+        let kept = !item.is_empty()
+        for i in todo {
+            if r.asking[i].act is .DropQuery && rules_item(r.asking[i].globs, item) { kept = false }
+        }
+        if kept {
+            out.push_byte(if first { '?' } else { '&' })
+            out.push_bytes(item)
+            first = false
+        }
+        at = amp + 1
+    }
+    out.push_bytes(seen[end..line_end])
+}
+
+// ---- an answer
+
+/// How many seconds the rules let an answer last, if they say. `rx` and `head` are the request as the site got it.
+pub fn Rules.ttl_of(r: Rules, rx: [u8], head: http.RequestHead, status: u16, fields: [u8]) -> Option<u64> {
+    let secs: Option<u64> = .None
+    for rule in r.answering {
+        if !rules_hold(rule.when, rx, head, status) { continue }
+        if rule.act is .Ttl {
+            secs = .Some(rule.secs)
+            continue
+        }
+        let at: u64 = 0
+        while policy_line(fields, at, fields.len()) is .Some(l) {
+            at = l.next
+            // One that cannot be read says nothing.
+            if policy_is(fields, l, rule.name) && rules_seconds(fields[l.from..l.to]) is .Some(n) { secs = .Some(n) }
+        }
+    }
+    secs
+}
+
+// ---- conditions
+
+priv fn rules_hold(when: Vec<RuleWhen>, rx: [u8], head: http.RequestHead, status: u16) -> bool {
+    for w in when {
+        if rules_fits(w, rx, head, status) == w.not { return false }
+    }
+    true
+}
+
+priv fn rules_fits(w: RuleWhen, rx: [u8], head: http.RequestHead, status: u16) -> bool {
+    match w.about {
+        .Path => rules_any(w.globs, http.path_bytes(rx, head), false),
+        .Method => rules_any(w.globs, http.method_name(head.method), true),
+        .Status => {
+            let digits = std.bytes.Bytes.new()
+            digits.push_u64(status.to_u64())
+            rules_any(w.globs, digits.view_of(), false)
+        },
+        .Host => {
+            let host = http.header(rx, head, "host") ?? return false
+            rules_any(w.globs, rx[host.off.to_u64()..host.off.to_u64() + host.len.to_u64()], true)
+        },
+        .Query => {
+            let from: u64 = head.target.off.to_u64() + head.path_len.to_u64()
+            let to: u64 = head.target.off.to_u64() + head.target.len.to_u64()
+            from < to && rules_list(w.globs, rx, from + 1, to, '&')
+        },
+        .Header | .Cookie => {
+            let cookie = w.about is .Cookie
+            let at: u64 = head.headers.off.to_u64()
+            let end: u64 = at + head.headers.len.to_u64()
+            while policy_line(rx, at, end) is .Some(l) {
+                at = l.next
+                if cookie {
+                    if policy_is(rx, l, "cookie") && rules_list(w.globs, rx, l.from, l.to, ';') { return true }
+                } else if policy_is(rx, l, w.name) && rules_any(w.globs, rx[l.from..l.to], true) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Whether one of the items of `rx[from..to]`, with `between` between them, fits.
+priv fn rules_list(globs: Vec<str>, rx: [u8], from: u64, to: u64, between: u8) -> bool {
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(rx, at, to, between)
+        let a = at
+        let b = end
+        at = end + 1
+        policy_trim(rx, mut a, mut b)
+        if a < b && rules_item(globs, rx[a..b]) { return true }
+    }
+    false
+}
+
+/// `item` is `name=value`: a glob with `=` is for all of it, any other for the name.
+priv fn rules_item(globs: Vec<str>, item: [u8]) -> bool {
+    let name: [u8] = item[0..std.bytes.find_byte(item, 0, item.len(), '=')]
+    for glob in globs {
+        if rules_glob(glob, if glob.contains("=") { item } else { name }, false) { return true }
+    }
+    false
+}
+
+priv fn rules_any(globs: Vec<str>, text: [u8], fold: bool) -> bool {
+    for glob in globs {
+        if rules_glob(glob, text, fold) { return true }
+    }
+    false
+}
+
+/// Whether `glob`, where `*` stands for any bytes or none, is all of `text`. `fold` ignores ASCII case.
+priv fn rules_glob(glob: str, text: [u8], fold: bool) -> bool {
+    let g: u64 = 0
+    let t: u64 = 0
+    // Where the last star is, and how much of the text it has taken.
+    let star = RULES_NONE
+    let taken: u64 = 0
+    while t < text.len() {
+        if g < glob.len() && glob.byte(g) == '*' {
+            star = g
+            taken = t
+            g += 1
+            if g == glob.len() { return true }
+        } else if g < glob.len() && rules_letter(glob.byte(g), text[t], fold) {
+            g += 1
+            t += 1
+        } else if star != RULES_NONE {
+            g = star + 1
+            taken = rules_next(text, taken + 1, glob.byte(g), fold)
+            t = taken
+        } else {
+            return false
+        }
+    }
+    while g < glob.len() && glob.byte(g) == '*' { g += 1 }
+    g == glob.len()
+}
+
+/// Where the next `letter` is, or the end. Nearly all the time goes here: browsers have long names.
+priv fn rules_next(text: [u8], from: u64, letter: u8, fold: bool) -> u64 {
+    let low = if fold { std.text.ascii_lower(letter) } else { letter }
+    let high = if fold { std.text.ascii_upper(letter) } else { letter }
+    let t = from
+    while t < text.len() && text[t] != low && text[t] != high { t += 1 }
+    t
+}
+
+priv fn rules_letter(a: u8, b: u8, fold: bool) -> bool {
+    a == b || (fold && std.text.ascii_lower(a) == std.text.ascii_lower(b))
+}

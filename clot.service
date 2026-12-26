@@ -4,16 +4,18 @@
 
 [Unit]
 Description=Clot, a caching HTTP reverse proxy
+# however often it stops, a site is better off with it back
+StartLimitIntervalSec=0
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 EnvironmentFile=/etc/default/clot
 ExecStart=/usr/local/bin/clot $CLOT_ARGS
-# reads a renewed certificate
+# reads a renewed certificate and changed rules
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
-RestartSec=1
+RestartSec=100ms
 # The key must be readable by this user: add the group that owns it.
 DynamicUser=yes
 #SupplementaryGroups=ssl-cert

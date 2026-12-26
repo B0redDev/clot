@@ -1,7 +1,7 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]..."
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT] [--workers N] [--memory-mb N] [--ttl SECONDS] [--grace SECONDS] [--origin-timeout SECONDS] [--ignore-cookie PREFIX]... [--rules FILE]"
 /// As `package.blood` has it.
 priv const MAIN_VERSION: str = "0.1.0"
 /// `run_workers` runs at most this many side by side.
@@ -81,8 +81,8 @@ pub fn main() -> u8 {
 priv fn main_run(s: Settings) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
-    // Without a certificate to renew, a closed terminal stops Clot as it stops others. As a service, a reload must not.
-    if s.tls_listen.is_some() || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
+    // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
+    if s.tls_listen.is_some() || !s.rules.is_empty() || !std.sys.Stdio.is_tty(2) { watched.push(.Hup) }
     let watcher = std.sys.Signals.open(watched) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("clot: cannot watch signals")
@@ -114,6 +114,11 @@ priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) 
         std.sys.Stdio.eprintln("clot: $workers workers need at least $least open files and the limit is $descriptors: raise it (ulimit -n) or lower --workers")
         return 1
     }
+    let rules = Rules.none()
+    if !s.rules.is_empty() && main_rules(s.rules, mut rules) is .Some(wrong) {
+        std.sys.Stdio.eprintln("clot: $wrong")
+        return 2
+    }
     let addrs: Vec<std.sys.SocketAddr> = [s.origin]
     let named = !s.origin_host.is_empty()
     if named {
@@ -134,7 +139,7 @@ priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) 
             return main_give_up(move server, 1)
         },
     }
-    let hub = Hub.open(workers, Site.open(s, move addrs), signal_fd, share - max_fetches, max_fetches, move server)
+    let hub = Hub.open(workers, Site.open(s, move addrs), signal_fd, share - max_fetches, max_fetches, move server, move rules)
     // One more than the pool has threads runs all the same, in the time that the others wait.
     let codes: Vec<u8> = std.tasks.run_workers(if named { workers + 1 } else { workers }, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
@@ -156,6 +161,16 @@ priv fn main_serve(s: Settings, signals: std.sys.SignalWatcher, signal_fd: i32) 
 priv fn main_give_up(move server: Vec<tls.TlsServer>, code: u8) -> u8 {
     server.drain_with { move x => x.close() }
     code
+}
+
+/// Reads the rules file into `rules`, or answers what is wrong with it.
+priv fn main_rules(path: str, mut rules: Rules) -> Option<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Some("cannot read $path"),
+        std.Malformed { .. } => return .Some("$path is not a text file"),
+    }
+    rules = Rules.parse(text) catch { BadRule { line, text: wrong } => return .Some("$path:$line: $wrong") }
+    .None
 }
 
 /// Adds the certificate and its key to `server`, or answers what is wrong with them.
@@ -236,6 +251,8 @@ priv fn main_flag(mut s: Settings, flag: str, value: str) fails { BadFlag } {
         // An empty prefix would match every cookie, sessions included.
         if value.is_empty() { fail BadFlag { text: "--ignore-cookie needs a name prefix" } }
         s.ignored_cookies.push(value.clone())
+    } else if flag == "--rules" {
+        s.rules = value.clone()
     } else {
         fail BadFlag { text: "unknown flag $flag; $MAIN_USAGE" }
     }

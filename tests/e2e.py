@@ -936,6 +936,228 @@ def purging():
     assert stats["hits"] > 0 and stats["misses"] > 0 and stats["objects"] >= 2, stats
 
 
+class Ruled:
+    """A Clot of its own with these rules; `clot` is that one until the end of the block."""
+
+    def __init__(self, rules, *flags, tls=False):
+        self.file = tempfile.NamedTemporaryFile("w", suffix=".rules")
+        self.write(rules)
+        self.server = Clot(origin.port, "--workers", "4", "--rules", self.file.name, *flags, tls=tls)
+
+    def write(self, rules):
+        self.file.seek(0)
+        self.file.truncate()
+        self.file.write(rules)
+        self.file.flush()
+
+    def reload(self, rules, answer):
+        self.write(rules)
+        before = clot.said().count(answer)
+        clot.proc.send_signal(signal.SIGHUP)
+        eventually(lambda: clot.said().count(answer) > before, f"word of the reload: {answer}")
+
+    def __enter__(self):
+        global clot
+        self.outer = clot
+        self.server.start()
+        clot = self.server
+        return self
+
+    def __exit__(self, *_):
+        global clot
+        clot = self.outer
+        self.server.stop()
+        self.file.close()
+
+
+def lines_of(path, name):
+    """What the last request for `path` said in header `name`: a list of one value, or empty."""
+    return [v for k, v in origin.seen[path][-1].items() if k.lower() == name]
+
+
+def purge_method(target, *headers, host=HOST):
+    with Client(clot.admin) as c:
+        c.send(request(target, "PURGE", headers, host=host))
+        return c.response()
+
+
+RULES = """
+if cookie member* then set X-Member yes
+if header User-Agent *phone* then set X-Device phone
+if path /account/* /login then pass
+if query preview=1 then pass
+unset Cookie
+drop-query utm_*
+if host www.clot.test then set Host clot.test
+ttl-from X-Cache-TTL
+if path /long/* then ttl 1h
+if status 404 then ttl 1
+"""
+
+
+def rules_decide_who_shares():
+    with Ruled(RULES):
+        t = url("/ruled", size=100, h=["Cache-Control: max-age=60", "N: {n}"])
+        cached(get(t), "MISS", "a visitor")
+        eq(lines_of("/ruled", "x-member"), [], "X-Member of a visitor")
+        cached(get(t, [COOKIE, "Cookie: _ga=1"]), "HIT", "a visitor with cookies")
+        member = get(t, ["Cookie: a=1; member_id=7"])
+        cached(member, "MISS", "a member")
+        eq(lines_of("/ruled", "x-member"), ["yes"], "X-Member of a member")
+        eq(lines_of("/ruled", "cookie"), [], "cookies of a request for the cache")
+        eq(member.headers["n"], "2", "the member's page")
+        eq(get(t, ["Cookie: member_id=8"]).headers["n"], "2", "another member's page")
+        eq(get(t).headers["n"], "1", "a visitor's page after the member's")
+        for forged in ("X-Member: yes", "x-member: yes", "X_Member: yes"):
+            eq(get(t, [forged]).headers["n"], "1", f"a visitor who says {forged}")
+        # a member cannot hide it from the site either, which would store the visitor's page as the member's
+        third = url("/listed", h=["Cache-Control: max-age=60"])
+        get(third, ["Cookie: member_id=7", "Connection: keep-alive, X-Member"])
+        eq(lines_of("/listed", "x-member"), ["yes"], "X-Member named in Connection")
+        for agent in ("Some Phone 1", "Other PHONE 2"):
+            phone = get(t, [f"User-Agent: {agent}"])
+            eq(phone.headers["n"], "3", f"the page for {agent}")
+        eq(sorted(v.strip() for v in phone.headers["vary"].split(",")), ["cookie", "user-agent"], "Vary")
+
+
+def rules_pass():
+    with Ruled(RULES):
+        for path in ("/account/me", "/login"):
+            t = url(path, h=FRESH)
+            for _ in range(2):
+                r = get(t, [COOKIE, "X-Member: yes", "X_Member: yes"])
+                eq((r.status, r.headers["x-cache"]), (200, "PASS"), path)
+            eq(lines_of(path, "cookie"), ["session=1"], f"cookies of {path}")
+            eq(lines_of(path, "x-member") + lines_of(path, "x_member"), [], f"a forged X-Member on {path}")
+            get(t, ["Cookie: member=1"])
+            eq(lines_of(path, "x-member"), ["yes"], f"X-Member on {path}")
+        eq(get(url("/q", h=FRESH) + "&preview=1").headers["x-cache"], "PASS", "a query that passes")
+        body = b"x" * 100_000
+        r = get(url("/login", echo=1), [COOKIE], "POST", body)
+        eq((r.status, count("/login")), (200, 4), "a POST through the rules")
+        # pipelined: the rewritten heads differ in length from what came
+        with Client() as c:
+            a, b = url("/pipe-a", size=10, h=FRESH), url("/pipe-b", size=2000, h=FRESH)
+            c.send(b"".join(request(t, headers=h) for t, h in
+                            ((a, [COOKIE]), (b + "&utm_x=1", ["Cookie: member=1"]), (a, []), (b, ["Cookie: member=2"]))))
+            got = [c.response() for _ in range(4)]
+        eq([len(r.body) for r in got], [10, 2000, 10, 2000], "pipelined bodies")
+        eq([r.headers["x-cache"] for r in got], ["MISS", "MISS", "HIT", "HIT"], "pipelined states")
+
+
+def rules_times():
+    with Ruled(RULES, "--ttl", "0"):
+        def states(t):
+            return [get(t).headers["x-cache"] for _ in range(2)]
+
+        eq(states(url("/none")), ["MISS", "PASS"], "a page nobody gives a time")
+        eq(states(url("/from", h="X-Cache-TTL: 90s")), ["MISS", "HIT"], "ttl-from")
+        eq(states(url("/junk", h="X-Cache-TTL: soon")), ["MISS", "PASS"], "ttl-from with junk")
+        eq(states(url("/long/a", h="Cache-Control: max-age=0")), ["MISS", "HIT"], "ttl over max-age=0")
+        for private in ("Cache-Control: private", "Cache-Control: no-store", "Set-Cookie: a=1"):
+            got = states(url("/long/" + quote(private), h=private))
+            assert "HIT" not in got, f"ttl made {private} shared: {got}"
+        lost = url("/long/lost", status=404)
+        eq(states(lost), ["MISS", "HIT"], "a 404")
+        time.sleep(1.1)
+        eq(get(lost).headers["x-cache"], "STALE", "a 404 after its second")
+
+
+def rules_keys():
+    with Ruled(RULES):
+        t = url("/keys", h=FRESH)
+        cached(get(t), "MISS", "plain")
+        cached(get(t + "&utm_source=a&utm_medium=b"), "HIT", "with utm parameters")
+        with Client() as c:
+            c.send(request(t, host="WWW.clot.test"))
+            cached(c.response(), "HIT", "with www")
+        cached(get(t + "&other=1"), "MISS", "with another parameter")
+        eq(json.loads(purge_method(t + "&utm_source=z", host="www.clot.test").body), {"purged": True}, "PURGE by another name")
+        cached(get(t), "MISS", "after PURGE")
+        get(t, ["Cookie: member=1"])
+        eq(purge_method(t).status, 200, "PURGE")
+        cached(get(t), "MISS", "a visitor after PURGE")
+        cached(get(t, ["Cookie: member=1"]), "MISS", "a member after PURGE")
+        eq(json.loads(purge_method("/nothing").body), {"purged": False}, "PURGE of nothing")
+        # one byte at a time, then another request on the same connection
+        with Client(clot.admin) as c:
+            for b in request(t, "PURGE"):
+                c.send(bytes([b]))
+            eq(c.response().status, 200, "PURGE in single bytes")
+            c.send(request("/stats"))
+            eq(c.response().status, 200, "stats after PURGE")
+    with Client() as c:
+        c.send(request(t, "PURGE"))
+        assert c.response().status >= 400, "the public port took a PURGE"
+
+
+def rules_over_h2():
+    with Ruled(RULES, tls=True):
+        t = url("/h2-ruled", h=["Cache-Control: max-age=60", "N: {n}"])
+        agent = ["-A", "a phone", "-b", "member=1"]
+        first, second = h2(t, *agent), h2(t, *agent)
+        eq((first.headers["x-cache"], second.headers["x-cache"]), ("MISS", "HIT"), "two members on a phone")
+        eq((lines_of("/h2-ruled", "x-member"), lines_of("/h2-ruled", "x-device")), (["yes"], ["phone"]), "what the site got")
+        eq(h2(t, "-H", "X-Member: yes").headers["n"], "2", "a visitor who forges X-Member")
+        eq(get(t).headers["n"], "2", "a visitor over HTTP/1.1")
+
+
+def rules_reload():
+    with Ruled("ttl 60\n") as ruled:
+        t = url("/reload", h="N: {n}")
+        cached(get(t), "MISS", "before")
+        cached(get(t), "HIT", "before, again")
+        ruled.reload("ttl 60\nttl-from nowhere\n", "using the new")
+        cached(get(t), "HIT", "after a reload that sets no header")
+        ruled.reload("ttl 60\nif nonsense then pass\n", "The old rules stay in use")
+        assert ":2: " in clot.said(), clot.tail()
+        cached(get(t), "HIT", "after rules that are wrong")
+        # a page asked for under the old rules, which comes back under the new ones
+        slow = url("/reload-slow", h="N: {n}", delay=1000)
+        with Client() as c:
+            c.send(request(slow, headers=["X-Member: yes"]))
+            time.sleep(0.2)
+            ruled.reload("ttl 60\nif cookie member then set X-Member yes\nunset cookie\n", "with an empty cache")
+            eq(c.response().status, 200, "the page that was on its way")
+        cached(get(t), "MISS", "after rules that set a header")
+        cached(get(slow), "MISS", "the page made under the old rules")
+        cached(get(slow), "HIT", "the page made under the new rules")
+        wait = [Client() for _ in range(3)]
+        for c in wait:
+            c.send(request(url("/reload-wait", h="N: {n}", delay=700), headers=["Cookie: member=1"]))
+        time.sleep(0.2)
+        ruled.reload("ttl 60\nunset cookie\n", "with an empty cache")
+        eq([c.response().status for c in wait], [200] * 3, "those who wait through a reload")
+        for c in wait:
+            c.sock.close()
+        cached(get(url("/reload-wait", h="N: {n}", delay=700)), "MISS", "a member's page once nobody sets X-Member")
+
+
+def rules_refused():
+    for rules, wrong in (("path /a pass", ":1: an action"), ("\n# fine\nif path /a pass", ":3: an if needs"),
+                         ("set Cookie a=1", "cannot be set"), ("if header X a then ttl 5", "every visitor"),
+                         ('set X-A "a', "quote"), ("ttl soon", "ttl wants")):
+        ruled = Ruled(rules)
+        run = subprocess.run(ruled.server.args, capture_output=True, text=True, timeout=5)
+        eq(run.returncode, 2, f"exit code for {rules!r}")
+        assert wrong in run.stderr, f"{rules!r}: {run.stderr}"
+
+
+def client_address():
+    t = url("/address")
+    get(t, [COOKIE])
+    eq(lines_of("/address", "x-forwarded-for"), ["127.0.0.1"], "X-Forwarded-For")
+    get(t, [COOKIE, "X-Forwarded-For: 10.0.0.1", "x-forwarded-for: 10.0.0.2"])
+    eq(lines_of("/address", "x-forwarded-for"), ["10.0.0.1, 10.0.0.2, 127.0.0.1"], "X-Forwarded-For of a proxy")
+    get(url("/address-cached", h=FRESH))
+    eq(lines_of("/address-cached", "x-forwarded-for"), [], "X-Forwarded-For of a page for everybody")
+
+
+def many_headers():
+    many = [f"X-H{i}: {'v' * 200}" for i in range(110)]
+    eq(get(url("/many"), many).status, 200, "110 headers in 23 KB")
+
+
 def refused(data):
     def check():
         with Client() as c:
@@ -958,7 +1180,7 @@ def bad_requests():
         "Content-Length with Transfer-Encoding": post("Content-Length: 5", chunked, body=b"0\r\n\r\n"),
         "conflicting Content-Length": post("Content-Length: 3", "Content-Length: 5", body=b"abcde"),
         "bad chunk size": post(chunked, body=b"zz\r\nabc\r\n0\r\n\r\n"),
-        "huge header": request("/refused", headers=["X-Big: " + "a" * 20_000]),
+        "huge header": request("/refused", headers=["X-Big: " + "a" * 40_000]),
         "garbage request line": b"NONSENSE\r\n\r\n",
         "missing Host": b"GET /refused HTTP/1.1\r\n\r\n",
     }
@@ -1676,6 +1898,14 @@ def main():
             ("errors are logged, but not all of a flood", errors_are_logged),
             ("closed kept-alive connection is retried", kept_alive_connection_closed),
             ("purge and purge-all", purging),
+            ("rules: who shares a page", rules_decide_who_shares),
+            ("rules: pages that pass", rules_pass),
+            ("rules: how long pages last", rules_times),
+            ("rules: one key, and PURGE", rules_keys),
+            ("rules: read again on SIGHUP", rules_reload),
+            ("rules: a wrong file is refused", rules_refused),
+            ("the site learns the client's address", client_address),
+            ("a request with many headers", many_headers),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],
             ("a 503 or 429 does not turn caching off", momentary_failure_is_not_remembered),
             ("a redirected variant leaves the https page", redirected_variant_keeps_the_page),
@@ -1706,6 +1936,8 @@ def main():
             ("HTTP/2: miss, hit, HEAD, 304, Range, POST", h2_requests),
             ("HTTP/2: 50 parallel requests, one slow", h2_parallel),
             ("HTTP/2: 20 MB and 7 MB bodies", h2_large_bodies),
+            ("HTTP/2: rules", rules_over_h2),
+            ("TLS: the site learns the client's address", client_address),
             ("HTTP/2: an origin that dies midway", h2_origin_dies_midway),
             ("HTTP/2: a stream reset while it leads", h2_reset_while_leading),
             ("HTTP/2: an upload that waits for 100 Continue", h2_expect_continue),

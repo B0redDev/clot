@@ -5,6 +5,7 @@ python3 tests/soak.py [SECONDS] [WORKERS]
 """
 
 import random
+import signal
 import sys
 import tempfile
 import threading
@@ -20,6 +21,13 @@ SECONDS = int(sys.argv[1]) if len(sys.argv) > 1 else 30
 WORKERS = sys.argv[2] if len(sys.argv) > 2 else "4"
 PRIVATE = "Cache-Control: private"
 HELD = 25
+RULES = """
+if cookie member* then set X-Member yes
+if path /echo then pass
+unset Cookie
+drop-query utm_*
+if status 404 then ttl 1
+"""
 
 done, slowest, wrong = Counter(), Counter(), Counter()
 
@@ -63,6 +71,35 @@ def polite(seed):
             client = None
 
 
+def reader(seed):
+    """Pages that differ for members, while the rules change."""
+    rng = random.Random(seed)
+    while not over():
+        member = rng.random() < 0.5
+        headers = [rng.choice(("Cookie: a=1; member=1", "Cookie: member_id=2"))] if member else \
+            [rng.choice(("Cookie: a=1", "X-Member: yes", "X_Member: yes", "Connection: X-Member"))]
+        target = url(f"/who{rng.randrange(20)}", echo=1, h="Cache-Control: max-age=1")
+        try:
+            with Client(clot.port) as client:
+                client.send(request(target + rng.choice(("", "&utm_a=1")), headers=headers))
+                status, _, body = client.response()
+            eq(status, 200, "status")
+            eq(b'"x-member": "yes"' in body.lower(), member, "a member's page")
+            done["rules"] += 1
+        except Exception as e:
+            wrong[f"rules: {type(e).__name__} {e}"[:150]] += 1
+
+
+def rereader(path):
+    turn = 0
+    while not over():
+        turn += 1
+        # every other time a header more or less is set, which empties the cache
+        path.write_text(RULES + f"set X-Turn{turn // 2 % 2} on\n")
+        clot.proc.send_signal(signal.SIGHUP)
+        time.sleep(0.3)
+
+
 def impolite(seed):
     rng = random.Random(seed)
     held = []
@@ -73,6 +110,14 @@ def impolite(seed):
     def garbage(c):
         c.send(rng.randbytes(rng.randrange(1, 300)))
         c.reset()
+
+    def odd_head(c):
+        words = ["Cookie", "Connection", "X-Member", "x_member", "Host", "member", ":", ": ", ";", "=", ",", " ", "\t", "\r\n", "\n", "\r",
+                 "?utm_a", "&", "?", "\xff", "a" * 3000, "Content-Length: 3", "HTTP/1.1"]
+        head = "".join(rng.choices(words, k=rng.randrange(1, 30)))
+        c.send(f"GET /odd?utm_{head[:rng.randrange(20)].split()[0:1]} HTTP/1.1\r\nHost: a\r\n{head}\r\n\r\n".encode("latin-1"))
+        c.sock.settimeout(0.05)
+        c.fill()
 
     def silent(c):
         held.append(c)
@@ -104,7 +149,7 @@ def impolite(seed):
         c.send(request(url("/pipe", h=FRESH)) * 50)
         c.sock.close()
 
-    kinds = [garbage, silent, half_a_request, half_an_upload, stalled_reader, gone_from_a_range,
+    kinds = [garbage, odd_head, odd_head, silent, half_a_request, half_an_upload, stalled_reader, gone_from_a_range,
              gone_from_a_private_page, gone_after_a_pipeline, None]
     while not over():
         try:
@@ -130,13 +175,17 @@ with tempfile.TemporaryDirectory() as folder:
     e2e.cert, e2e.key = make_certificate(folder)
     origin = Origin()
     origin.start()
-    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", tls=True)
+    rules = Path(folder, "rules")
+    rules.write_text(RULES)
+    e2e.clot = clot = Clot(origin.port, "--workers", WORKERS, "--memory-mb", "256", "--origin-timeout", "5", "--rules", str(rules), tls=True)
     try:
         clot.start()
         before, peak = descriptors(), 0
         end = time.monotonic() + SECONDS
         threads = [threading.Thread(target=polite, args=(i,), daemon=True) for i in range(6)]
         threads += [threading.Thread(target=impolite, args=(i,), daemon=True) for i in range(12)]
+        threads += [threading.Thread(target=reader, args=(i,), daemon=True) for i in range(4)]
+        threads += [threading.Thread(target=rereader, args=(rules,), daemon=True)]
         for t in threads:
             t.start()
         while not over():
@@ -155,7 +204,7 @@ with tempfile.TemporaryDirectory() as folder:
         print(f"peak memory {peak} MB; descriptors {before} before, {after} after; CPU at rest {idle:.1%}")
         print(admin("/stats", "GET").body.decode().strip())
         assert not wrong, dict(wrong)
-        assert len(done) == 3, "a protocol got no reply"
+        assert len(done) == 4, "a protocol or the rules got no reply"
         assert idle < 0.05, "busy at rest"
         # up to 32 kept origin connections for each worker
         assert after <= before + 32 * int(WORKERS), "descriptors were not given back"

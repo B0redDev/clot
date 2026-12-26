@@ -13,9 +13,9 @@
 /// turn, so no gate goes away under a function that works on one of its streams.
 namespace clot
 
-priv const WORKER_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16_384, max_headers: 64 }
+priv const WORKER_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 32_768, max_headers: 128 }
 /// For a head that `WORKER_LIMITS` allowed and `mark_secure` then made one line longer.
-priv const WORKER_MARKED_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 16_410, max_headers: 65 }
+priv const WORKER_MARKED_LIMITS: http.ConnLimits = http.ConnLimits { max_head: 32_794, max_headers: 129 }
 priv const WORKER_READ: u64 = 16_384
 /// Clients read before the first of them is answered: the same work side by side stays in the CPU's caches.
 priv const WORKER_BATCH: u64 = 32
@@ -95,9 +95,12 @@ pub struct Hub {
     max_fetches: u64
     /// One, or none without a TLS listener. `worker_renew` replaces it.
     tls: Mutex<Vec<tls.TlsServer>>
+    /// `worker_reread` replaces them, and changes their era before it drops the pages made under the old ones.
+    rules: Mutex<Rules>
+    rules_era: Atomic<u64>
 }
 
-pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>) -> Hub {
+pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64, max_fetches: u64, move tls: Vec<tls.TlsServer>, move rules: Rules) -> Hub {
     let mail: Vec<std.sync.CachePadded<Mutex<Vec<Note>>>> = Vec.new_linear()
     let wakers: Vec<Mutex<Vec<std.sys.Waker>>> = Vec.new_linear()
     let counts: Vec<std.sync.CachePadded<Counters>> = Vec.with_capacity(workers)
@@ -114,12 +117,13 @@ pub fn Hub.open(workers: u64, move site: Site, signal_fd: i32, max_clients: u64,
             errors: Atomic.new<u64>(0),
         }))
     }
-    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls) }
+    Hub { mail, wakers, counts, stop: Atomic.new<u32>(0), telling: Atomic.new<u32>(0), site, signal_fd, max_clients, max_fetches, tls: Mutex.new(move tls), rules: Mutex.new(move rules), rules_era: Atomic.new<u64>(1) }
 }
 
 pub fn Hub.close(move hub: Hub) {
-    let Hub { mail, wakers, site, tls, .. } = move hub
+    let Hub { mail, wakers, site, tls, rules, .. } = move hub
     site.close()
+    let _ = Mutex.into_inner(move rules)
     let servers = Mutex.into_inner(move tls)
     servers.drain_with { move s => s.close() }
     mail.drain_with { move m =>
@@ -171,6 +175,8 @@ priv enum ClientPhase {
 priv struct Client {
     /// -1 for a stream.
     fd: i32
+    /// Its address, or empty.
+    peer: str
     outlet: Outlet
     role: Role
     /// Which connection of this slot: checked against poll tokens.
@@ -180,6 +186,8 @@ priv struct Client {
     linger: bool
     /// Its current request already waited once for a reply that was not for it.
     turned_away: bool
+    /// `Hub.rules_era` of the rules its current request went through.
+    ruled: u64
     /// Part of a request head is here, and its deadline runs.
     partial: bool
     /// Its shares of `Worker.uploading` and `Worker.sending`.
@@ -216,6 +224,7 @@ priv struct Gate {
     fd: i32
     gen: u32
     watch: Watch
+    peer: str
     /// Empty only while the slot is free.
     tls: Vec<Front>
     /// Ciphertext still to be taken: at most part of a record, between turns.
@@ -279,6 +288,8 @@ priv struct Upstream {
     watch: Watch
     /// The connection served another request before this one.
     reused: bool
+    /// `Client.ruled` of the request.
+    ruled: u64
     /// `Site.era` when it was made, and how many addresses it has tried.
     era: u64
     tried: u64
@@ -312,6 +323,9 @@ priv struct Upstream {
 priv struct Worker {
     id: u64
     s: Settings
+    /// A copy of `Hub.rules`, and of which era.
+    rules: Rules
+    rules_era: u64
     poll: std.sys.Poller
     ready: Vec<std.sys.PollEvent>
     timers: http.TimerWheel
@@ -412,6 +426,8 @@ priv fn worker_open(st: Store, hub: Hub, s: Settings, id: u64) -> Worker needs {
     let w = Worker {
         id,
         s: s.clone(),
+        rules: Rules.none(),
+        rules_era: 0,
         poll,
         ready: Vec.with_capacity(512),
         timers: http.TimerWheel.new(),
@@ -494,6 +510,7 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
             true
         } catch { std.sys.IoError { .. } => false }
         if !ok { return false }
+        if hub.rules_era.load(std.sync.Ordering.Acquire) != w.rules_era { worker_take_rules(hub, mut w) }
         worker_clock(mut w)
         let from: u64 = 0
         while from < w.ready.len() {
@@ -505,7 +522,7 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
             }
             from = to
         }
-        if w.signalled { worker_signals(hub, signals, mut w) }
+        if w.signalled { worker_signals(st, hub, signals, mut w) }
         let due_ms = w.now_ms
         while w.timers.pop_due(due_ms) is .Some(t) { worker_due(st, hub, mut w, t) }
         worker_catch_up(st, hub, mut w)
@@ -518,8 +535,9 @@ priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: 
     }
 }
 
-/// SIGHUP renews the certificate, if there is one; any other signal, or one that cannot be read, stops the process.
-priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll } {
+/// SIGHUP reads the certificate and the rules again, if there are any; any other signal, or one that cannot be read,
+/// stops the process.
+priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll } {
     w.signalled = false
     loop {
         let got: Option<std.sys.Signal> = try { provide { std.sys.Signals.Live } { std.sys.Signals.try_recv(signals)? } } catch {
@@ -529,7 +547,10 @@ priv fn worker_signals(hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) 
             },
         }
         match got {
-            .Some(.Hup) => if w.s.tls_listen.is_some() { worker_renew(hub, w.s, mut w.log) },
+            .Some(.Hup) => {
+                if w.s.tls_listen.is_some() { worker_renew(hub, w.s, mut w.log) }
+                if !w.s.rules.is_empty() { worker_reread(st, hub, w.s, mut w.log) }
+            },
             .Some(_) => {
                 worker_stop_all(hub)
                 return
@@ -549,6 +570,30 @@ priv fn worker_renew(hub: Hub, s: Settings, mut log: Log) needs { std.sys.Fs } {
         log.tell("using the new ${s.cert}")
     }
     servers.drain_with { move x => x.close() }
+}
+
+/// Reads the rules again. If they are wrong the old ones stay.
+priv fn worker_reread(st: Store, hub: Hub, s: Settings, mut log: Log) needs { std.sys.Fs } {
+    let rules = Rules.none()
+    if main_rules(s.rules, mut rules) is .Some(wrong) {
+        log.tell("$wrong. The old rules stay in use")
+        return
+    }
+    let same = hub.rules.with { mut old =>
+        std.mem.swap(mut old, mut rules)
+        let _ = hub.rules_era.fetch_add(1, std.sync.Ordering.AcqRel)
+        old.names == rules.names
+    }
+    // A page kept under the old rules does not say which value of a new header it was made for. Those still on
+    // their way are not kept: `Store.purge_all` sees to the ones asked for before it, `worker_judge` to the others.
+    if !same { st.purge_all() }
+    log.tell(if same { "using the new ${s.rules}" } else { "using the new ${s.rules}, with an empty cache because other headers are set" })
+}
+
+priv fn worker_take_rules(hub: Hub, mut w: Worker) {
+    let (rules, era) = hub.rules.with { r => (r.clone(), hub.rules_era.load(std.sync.Ordering.Acquire)) }
+    w.rules = move rules
+    w.rules_era = era
 }
 
 /// Runs what the events of this turn left to do. Queued, not nested, so pipelining cannot grow the stack.
@@ -997,7 +1042,7 @@ priv fn worker_door_fd(w: Worker, door: Door) -> i32 {
     }
 }
 
-priv fn worker_accept(hub: Hub, mut w: Worker, door: Door) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn worker_accept(hub: Hub, mut w: Worker, door: Door) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets } {
     let raw = worker_door_fd(w, door)
     // Bounded: a listener that still has more is reported again next turn.
     for _ in 0..256 {
@@ -1083,9 +1128,10 @@ priv fn worker_accept_again(mut w: Worker, door: Door) needs { std.sys.Poll } {
     }
 }
 
-priv fn worker_add_client(mut w: Worker, fd: i32, door: Door) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_add_client(mut w: Worker, fd: i32, door: Door) needs { std.sys.Net, std.sys.Poll, WorkerSockets } {
     let slot = worker_take_client(mut w, if door is .Admin { .Admin } else { .Plain }, .Socket(fd))
     w.clients[slot].fd = fd
+    w.clients[slot].peer = worker_peer(fd)
     worker_watch_client(mut w, slot, .Read)
 }
 
@@ -1095,12 +1141,14 @@ priv fn worker_take_client(mut w: Worker, role: Role, outlet: Outlet) -> u64 {
     if slot == w.clients.len() {
         w.clients.push(Client {
             fd: -1,
+            peer: "",
             outlet,
             role,
             gen: 0,
             turn: 0,
             linger: false,
             turned_away: false,
+            ruled: 0,
             partial: false,
             uploaded: 0,
             owed: 0,
@@ -1143,6 +1191,16 @@ pub struct WorkerLinger {
 /// What `std.sys.Net` lacks.
 pub shareable extern service WorkerSockets {
     fn set_linger(fd: i32, level: i32, name: i32, value: WorkerLinger, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn peer(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// The IP address at the other end, or empty when it is gone already.
+priv fn worker_peer(fd: i32) -> str needs { WorkerSockets } {
+    let addr = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let _ = WorkerSockets.peer(fd, mut addr, mut len) ?? return ""
+    let known = std.os.sockaddr_decode(addr, len.len) ?? return ""
+    known.ip().text()
 }
 
 /// Closes the connections in `Worker.cut` with a reset: the peer gets an error, not an end.
@@ -1274,6 +1332,7 @@ priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.
             return
         }
         let scan = w.clients[slot].scan
+        if w.clients[slot].role is .Admin { worker_name_purge(mut w.clients[slot]) }
         // A front marks its HTTP/2 requests itself.
         let limits = if worker_stream_id(w.clients[slot]) != 0 { WORKER_MARKED_LIMITS } else { WORKER_LIMITS }
         let step = http.next_head(w.clients[slot].rx.view_of()[at..], mut scan, limits)
@@ -1292,6 +1351,11 @@ priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.
             .Refused { status, .. } => worker_refuse(mut w, slot, status),
         }
     }
+}
+
+/// The HTTP library refuses `PURGE`, which most sites know how to send. `QUERY` is as long and means nothing here.
+priv fn worker_name_purge(mut c: Client) {
+    if std.bytes.starts_with(c.rx.view_of()[c.at..], "PURGE ") { c.rx.copy_from_str(c.at, "QUERY", 0, 5) }
 }
 
 /// A deadline that may come before the one the wheel has.
@@ -1327,9 +1391,39 @@ priv fn worker_secure(mut c: Client, end: u64) -> http.HeadStep {
     http.next_head(c.rx.view_of()[c.at..], mut scan, WORKER_MARKED_LIMITS)
 }
 
+/// Puts a request through the rules, before anything else looks at it.
 priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+    w.clients[slot].ruled = w.rules_era
+    if w.rules.idle() {
+        worker_go(st, hub, mut w, slot, head, end, false)
+        return
+    }
+    let (step, pass) = worker_rule(mut w, slot, head, end)
+    match step {
+        .Whole { head: ruled, end: to } => worker_go(st, hub, mut w, slot, http.RequestHead { keep_alive: head.keep_alive, ..ruled }, to, pass),
+        .Refused { status, .. } => worker_refuse(mut w, slot, status),
+        .More => worker_refuse(mut w, slot, 400),
+    }
+}
+
+/// Rewrites a head as the rules say and parses it again. Also answers whether the request must skip the cache.
+priv fn worker_rule(mut w: Worker, slot: u64, head: http.RequestHead, end: u64) -> (http.HeadStep, bool) {
+    let at = w.clients[slot].at
+    let (to, pass) = w.rules.apply(mut w.clients[slot].rx, at, end, head, mut w.head)
+    w.clients[slot].next = at + to
+    let limits = http.ConnLimits {
+        max_head: WORKER_MARKED_LIMITS.max_head + w.rules.growth,
+        max_headers: WORKER_MARKED_LIMITS.max_headers + w.rules.names.len(),
+    }
+    let scan: u64 = 0
+    (http.next_head(w.clients[slot].rx.view_of()[at..], mut scan, limits), pass)
+}
+
+/// `pass`: a rule keeps it away from the cache.
+priv fn worker_go(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, pass: bool) needs { std.sys.Net, std.sys.Poll } {
     let at = w.clients[slot].at
     let asked = asked_of(w.clients[slot].rx.view_of()[at..], head, w.s)
+    if pass && asked.route is .Cached { asked.route = .Direct }
     match asked.route {
         .Cached => worker_lookup(st, hub, mut w, slot, head, end, asked),
         .Refused(status) => worker_refuse(mut w, slot, status),
@@ -1803,6 +1897,7 @@ priv fn worker_take_origin(mut w: Worker, era: u64, head: http.RequestHead) -> u
             phase: .Free,
             watch: .Off,
             reused: false,
+            ruled: 0,
             era: 0,
             tried: 0,
             kind: .Pass,
@@ -1833,6 +1928,7 @@ priv fn worker_prepare(mut up: Upstream, c: Client, key: [u8], head: http.Reques
     let cacheable = !(kind is .Pass)
     up.kind = kind
     up.from = worker_source(kind)
+    up.ruled = c.ruled
     up.request.clear()
     up.request.push_bytes(rx)
     // The cache is always filled by a GET, whatever the client asked.
@@ -1840,7 +1936,7 @@ priv fn worker_prepare(mut up: Upstream, c: Client, key: [u8], head: http.Reques
     up.key.clear()
     if cacheable { up.key.push_bytes(key) }
     up.tx.clear()
-    write_request(mut up.tx, rx, head, c.body.view_of(), cacheable, accepted_encoding(rx, head))
+    write_request(mut up.tx, rx, head, c.body.view_of(), cacheable, accepted_encoding(rx, head), c.peer)
     worker_rewind(mut up, max_object)
 }
 
@@ -2028,13 +2124,20 @@ priv fn worker_behind(w: Worker, u: u64) -> bool {
 priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
     let now = w.now_ms
     let pass = w.ups[u].kind is .Pass
+    // The rules it went through may have set a header that these know nothing about.
+    let outdated = w.ups[u].ruled != hub.rules_era.load(std.sync.Ordering.Acquire)
     let status = w.ups[u].reading.status()
     let length: Option<u64> = match w.ups[u].reading.framing() {
         .Sized(n) => .Some(n),
         .Empty | .Chunked | .UntilClose => .None,
     }
-    let life: Option<Life> = if pass { .None } else { life_of(status, w.ups[u].reading.fields(), length, w.s, w.wall_s) }
-    let draft = object_of(status, w.ups[u].reading.fields(), std.bytes.Bytes.new(), length, life, w.ups[u].request.view_of(), w.ups[u].head, now)
+    let life: Option<Life> = if pass || outdated {
+        .None
+    } else {
+        let ruled = w.rules.ttl_of(w.ups[u].request.view_of(), w.ups[u].head, status, w.ups[u].reading.fields())
+        life_of(status, w.ups[u].reading.fields(), length, w.s, w.wall_s, ruled)
+    }
+    let draft = object_of(status, w.ups[u].reading.fields(), std.bytes.Bytes.new(), length, life, w.ups[u].request.view_of(), w.ups[u].head, now, w.rules.names, w.rules.vary)
     w.ups[u].draft.push(move draft)
     w.ups[u].began_ms = now
     // Answered: it will not be sent again.
@@ -2042,7 +2145,7 @@ priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys
     if pass || life.is_some() { return }
     let failed = status >= 500 || status == 408 || status == 429
     // The origin disliked this one request, not the page.
-    let turned_away = !failed && !worker_about_page(status)
+    let turned_away = !failed && (outdated || !worker_about_page(status))
     worker_uncache(st, hub, mut w, u, if failed { status } else if turned_away { WORKER_TURNED_AWAY } else { 0 }, false)
 }
 
@@ -2303,7 +2406,7 @@ priv fn worker_mark(mut gates: Gates, g: u64) {
     gates.marked.push(g)
 }
 
-priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets } {
     let seed: [u8; 32] = [0; 32]
     let fresh = std.sys.Random.bytes(32) ?? []
     if fresh.len() != 32 {
@@ -2318,6 +2421,7 @@ priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, s
             fd: -1,
             gen: 0,
             watch: .Off,
+            peer: "",
             tls: Vec.new_linear(),
             rx: std.bytes.Bytes.new(),
             streams: [],
@@ -2333,6 +2437,7 @@ priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, s
         })
     }
     w.gates.all[g].fd = fd
+    w.gates.all[g].peer = worker_peer(fd)
     let sip = w.gates.sip
     w.gates.all[g].tls.push_linear(hub.tls.with { servers => Front.new(servers[0], seed, sip) })
     std.crypto.Wipe.wipe_in_place(mut seed)
@@ -2492,6 +2597,7 @@ priv fn worker_open_stream(hub: Hub, mut w: Worker, g: u64, id: u32) {
     }
     let slot = worker_take_client(mut w, .Stream, .Stream { gate: g, id })
     w.clients[slot].watch = .Read
+    w.clients[slot].peer = w.gates.all[g].peer.clone()
     w.gates.all[g].streams.push(slot)
     w.gates.streams += 1
 }
@@ -2648,10 +2754,28 @@ priv fn worker_admin(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.R
     let keep = worker_keeps(w, head) && !bodied
     // Nobody reads a body here.
     w.clients[slot].linger = bodied
-    let o = Shared.new(worker_admin_reply(st, hub, w, slot, head))
+    let o = Shared.new(if head.method is .Query { worker_purge(st, mut w, slot, head) } else { worker_admin_reply(st, hub, w, slot, head) })
     let sent = worker_answer(mut w, slot, o, .Pass, .Some(head), keep)
     o.release()
     worker_settle(mut w, slot, sent, keep)
+}
+
+/// `PURGE /page` with the `Host` a visitor would send. The rules see it as they see a visitor's, so that both have
+/// the same key.
+priv fn worker_purge(st: Store, mut w: Worker, slot: u64, head: http.RequestHead) -> Object {
+    let rx = std.bytes.Bytes.new()
+    let from = w.clients[slot].at
+    let end = head.headers.off.to_u64() + head.headers.len.to_u64() + 2
+    rx.push_bytes(w.clients[slot].rx.view_of()[from..from + end])
+    let _ = w.rules.apply(mut rx, 0, end, http.RequestHead { method: .Get, ..head }, mut w.head)
+    let scan: u64 = 0
+    let .Whole { head: ruled, .. } = http.next_head(rx.view_of(), mut scan, http.ConnLimits { max_head: 65_536, max_headers: 1_024 }) else {
+        return error_object(400, w.now_ms)
+    }
+    let host = http.header(rx.view_of(), ruled, "host") ?? return error_object(400, w.now_ms)
+    let key = std.bytes.Bytes.new()
+    write_key(mut key, rx.view_of(), ruled, host)
+    worker_said(if st.purge(key.view_of()) { "{\"purged\":true}" } else { "{\"purged\":false}" }, w.now_ms)
 }
 
 priv fn worker_admin_reply(st: Store, hub: Hub, w: Worker, slot: u64, head: http.RequestHead) -> Object {
@@ -2676,12 +2800,18 @@ priv fn worker_admin_reply(st: Store, hub: Hub, w: Worker, slot: u64, head: http
     } else {
         return error_object(404, w.now_ms)
     }
-    out.push_byte('\n')
+    worker_said(out.view_of(), w.now_ms)
+}
+
+priv fn worker_said(json: [u8], now_ms: u64) -> Object {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(json)
+    body.push_byte('\n')
     let lines = std.bytes.Bytes.new()
     lines.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ")
-    lines.push_u64(out.len())
+    lines.push_u64(body.len())
     lines.push_str("\r\n")
-    worker_object(move lines, move out, w.now_ms)
+    worker_object(move lines, move body, now_ms)
 }
 
 /// An object that is only sent.

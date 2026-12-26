@@ -11,8 +11,9 @@ priv const ORIGIN_OVERRIDES: [str; 5] = ["forwarded", "proxy", "x-host", "x-real
 priv const ORIGIN_OVERRIDE_PREFIXES: [str; 3] = ["x-original-", "x-rewrite-", "x-http-method"]
 
 /// The request to send upstream. `cacheable`: always GET, no `Range`, no conditionals, no `Cookie`/`Authorization`,
-/// `Accept-Encoding` set to `accepted` (left out when empty). Otherwise the request as it came.
-pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, body: [u8], cacheable: bool, accepted: str) {
+/// `Accept-Encoding` set to `accepted` (left out when empty). Otherwise the request as it came, with the client's
+/// address `peer`, if known, at the end of `X-Forwarded-For`.
+pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, body: [u8], cacheable: bool, accepted: str, peer: str = "") {
     tx.push_str(if cacheable { "GET" } else { http.method_name(head.method) })
     tx.push_byte(' ')
     tx.push_bytes(http.path_bytes(rx, head))
@@ -33,12 +34,16 @@ pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, 
     let start = head.headers.off.to_u64()
     let lines: [u8] = rx[start..start + head.headers.len.to_u64()]
     let framed = false
+    let via = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < lines.len() {
         let end = http.line_end_of(lines, at, lines.len())
         let name: [u8] = lines[at..http.token_end(lines, at, end)]
         if origin_same(name, "content-length") {
             framed = true
+        } else if !cacheable && !peer.is_empty() && origin_same(name, "x-forwarded-for") {
+            via.push_bytes(std.bytes.trim_ascii(lines[std.num.min(at + name.len() + 1, end)..end]))
+            via.push_str(", ")
         } else if !origin_dropped(name, cacheable) && !origin_connection_lists(lines, name) {
             tx.push_bytes(lines[at..end + 2])
         }
@@ -54,6 +59,12 @@ pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, 
         tx.push_str("\r\n")
         return
     }
+    if !peer.is_empty() {
+        tx.push_str("X-Forwarded-For: ")
+        tx.push_bytes(via.view_of())
+        tx.push_str(peer)
+        tx.push_str("\r\n")
+    }
     if framed || head.chunked || body.len() > 0 || head.method is .Post | .Put | .Patch {
         tx.push_str("Content-Length: ")
         tx.push_u64(body.len())
@@ -64,11 +75,16 @@ pub fn write_request(mut tx: std.bytes.Bytes, rx: [u8], head: http.RequestHead, 
 }
 
 priv fn origin_dropped(name: [u8], cacheable: bool) -> bool {
-    if origin_starts(name, "proxy-") { return true }
-    for hop in ORIGIN_HOP { if origin_same(name, hop) { return true } }
+    if origin_hop(name) { return true }
     if !cacheable { return false }
     for personal in ORIGIN_PERSONAL { if origin_same(name, personal) { return true } }
     origin_unkeyed(name)
+}
+
+priv fn origin_hop(name: [u8]) -> bool {
+    if origin_starts(name, "proxy-") { return true }
+    for hop in ORIGIN_HOP { if origin_same(name, hop) { return true } }
+    false
 }
 
 /// Headers the cache key ignores but an origin may build its answer from. CGI reads `_` as `-`.

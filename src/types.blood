@@ -24,6 +24,8 @@ pub struct Settings {
     pub idle_ms: u64 = 60_000
     /// A cookie whose name starts with one of these never reaches the cache decision.
     pub ignored_cookies: Vec<str>
+    /// The rules file, or empty.
+    pub rules: str = ""
 }
 
 /// One request header a response varies on, with the value it was made for.

@@ -1,0 +1,141 @@
+namespace clot
+
+/// The request `rx` after the rules, and whether it passes.
+priv fn rules_test_apply(rules: str, rx: str, before: str = "", after: str = "") -> (str, bool) fails { BadRule, std.NotFound, std.Malformed } {
+    let r = Rules.parse(rules)?
+    let b = policy_test_bytes("$before$rx$after")
+    let (end, pass) = r.apply(mut b, before.len(), rx.len(), policy_test_head(rx)?, mut std.bytes.Bytes.new())
+    let all = b.to_str()?
+    assert all.starts_with(before) && all.ends_with(after)
+    assert before.len() + end + after.len() == all.len()
+    (all[before.len()..before.len() + end].clone(), pass)
+}
+
+priv fn rules_test_wrong(rules: str) -> str {
+    try {
+        let _ = Rules.parse(rules)?
+        "fine"
+    } catch { BadRule { line, text } => "$line: $text" }
+}
+
+priv fn rules_test_ttl(rules: str, target: str, status: u16, fields: str) -> Option<u64> fails { BadRule, std.NotFound } {
+    let rx: str = "GET $target HTTP/1.1\r\nHost: a.example\r\n\r\n"
+    Rules.parse(rules)?.ttl_of(rx, policy_test_head(rx)?, status, fields)
+}
+
+test "rules: a star stands for anything, and the rest must be all there" {
+    assert rules_glob("/a/*", b"/a/", false) && rules_glob("/a/*", b"/a/b/c", false) && !rules_glob("/a/*", b"/a", false)
+    assert rules_glob("*.html", b"/x.html.html", false) && !rules_glob("*.html", b"/x.html?", false)
+    assert rules_glob("*android*mobile*", b"Linux; ANDROID 9; Mobile Safari", true) && !rules_glob("*android*mobile*", b"mobile android", true)
+    assert rules_glob("", b"", false) && !rules_glob("", b"a", false) && rules_glob("**", b"", false)
+    assert !rules_glob("/A", b"/a", false) && rules_glob("a*b*c", b"aXbXbc", false)
+    assert rules_glob("*ab", b"aab", false) && rules_glob("*aab*", b"aaab", false) && rules_glob("*AB*b", b"xaBab", true)
+    assert !rules_glob("*ab", b"aba", false) && !rules_glob("*a*a", b"a", false) && !rules_glob("*b", b"", false)
+}
+
+test "rules: only a rule can set the headers that rules set" {
+    let rules = "if cookie plus then set X-Plus 1"
+    let (free, _) = rules_test_apply(rules, "GET / HTTP/1.1\r\nHost: a\r\nX-Plus: 1\r\nx_plus: 1\r\nA: b\r\n\r\n")?
+    assert free == "GET / HTTP/1.1\r\nHost: a\r\nA: b\r\n\r\n"
+    let (paid, _) = rules_test_apply(rules, "GET / HTTP/1.1\r\nHost: a\r\nCookie: x=1; plus=2\r\nConnection: close, X-Plus\r\n\r\n")?
+    assert paid == "GET / HTTP/1.1\r\nHost: a\r\nCookie: x=1; plus=2\r\nConnection: close,       \r\nx-plus: 1\r\n\r\n"
+}
+
+test "rules: they read what the visitor sent, and the last set wins" {
+    let rules = "set X-Device desktop\nunset User-Agent\nif header user-agent *Pad* then set x-device tablet\nif header x-device * then pass"
+    let (out, pass) = rules_test_apply(rules, "GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: my ipad\r\n\r\n")?
+    assert out == "GET / HTTP/1.1\r\nHost: a\r\nx-device: tablet\r\n\r\n" && !pass
+}
+
+test "rules: pass ends the reading" {
+    let rules = "set X-A 1\nif path /in/* and not method POST then pass\nunset Cookie\nset X-A 2"
+    let (kept, pass) = rules_test_apply(rules, "GET /in/x?y HTTP/1.1\r\nHost: a\r\nCookie: s=1\r\n\r\n")?
+    assert pass && kept == "GET /in/x?y HTTP/1.1\r\nHost: a\r\nCookie: s=1\r\nx-a: 1\r\n\r\n"
+    let (bare, on) = rules_test_apply(rules, "POST /in/x HTTP/1.1\r\nHost: a\r\nCookie: s=1\r\n\r\n")?
+    assert !on && bare == "POST /in/x HTTP/1.1\r\nHost: a\r\nx-a: 2\r\n\r\n"
+}
+
+test "rules: drop-query leaves the other parameters as they were" {
+    let rules = "drop-query utm_* page=1"
+    let cases: [(str, str); 7] = [
+        ("/?utm_a=1", "/"),
+        ("/p?a=1&utm_b=2&c", "/p?a=1&c"),
+        ("/p?utm_b=2&c=utm_x", "/p?c=utm_x"),
+        ("/p?page=1&page=12", "/p?page=12"),
+        ("/p?&&a&", "/p?a"),
+        ("/p?", "/p"),
+        ("/utm_x", "/utm_x"),
+    ]
+    for (from, to) in cases {
+        let (out, _) = rules_test_apply(rules, "GET $from HTTP/1.1\r\nHost: a\r\n\r\n")?
+        assert out == "GET $to HTTP/1.1\r\nHost: a\r\n\r\n"
+    }
+}
+
+test "rules: the Host stays until a rule has another" {
+    let rules = "if host www.* then set Host a.example"
+    let (moved, _) = rules_test_apply(rules, "GET / HTTP/1.1\r\nHost: WWW.a.example\r\n\r\n")?
+    assert moved == "GET / HTTP/1.1\r\nhost: a.example\r\n\r\n"
+    let (same, _) = rules_test_apply(rules, "GET / HTTP/1.1\r\nHost: b.example\r\n\r\n")?
+    assert same == "GET / HTTP/1.1\r\nHost: b.example\r\n\r\n"
+}
+
+test "rules: what is around the head stays, whether it grows or shrinks" {
+    let (long, _) = rules_test_apply("set X-A \"a long value\"", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "before", "after")?
+    assert long == "GET / HTTP/1.1\r\nHost: a\r\nx-a: a long value\r\n\r\n"
+    let (short, _) = rules_test_apply("unset Cookie", "GET / HTTP/1.1\r\nCookie: a=1\r\nHost: a\r\n\r\n", "before", "after")?
+    assert short == "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+}
+
+test "rules: the last time that says something wins" {
+    let rules = "ttl-from X-TTL\nif path / then ttl 10m\nif status 404 5* then ttl 15"
+    assert rules_test_ttl(rules, "/a", 200, "")? is .None
+    assert rules_test_ttl(rules, "/a", 200, "x-ttl: 1.5h\r\n")? == .Some(3_600)
+    assert rules_test_ttl(rules, "/a", 200, "X-TTL: 90\r\n")? == .Some(90)
+    assert rules_test_ttl(rules, "/a", 200, "X-TTL: 9x\r\n")? is .None
+    assert rules_test_ttl(rules, "/?q", 200, "X-TTL: 90\r\n")? == .Some(600)
+    assert rules_test_ttl(rules, "/", 404, "")? == .Some(15)
+    assert rules_test_ttl("ttl 99999999999999999w", "/", 200, "")? == .Some(2_147_483_648)
+}
+
+test "rules: a time does not make a private answer public" {
+    let s = policy_test_settings()
+    assert life_of(200, "Cache-Control: max-age=0\r\n", .Some(1), s, 0, .Some(60)).is_some()
+    assert life_of(200, "Cache-Control: max-age=60\r\n", .Some(1), s, 0, .Some(0)).is_none()
+    for own in ["Cache-Control: private\r\n", "Cache-Control: no-store\r\n", "Set-Cookie: a=1\r\n", "Vary: *\r\n"] {
+        assert life_of(200, own, .Some(1), s, 0, .Some(60)).is_none()
+    }
+}
+
+test "rules: each value of a header they set has its own copy, and other caches are told why" {
+    let r = Rules.parse("if header User-Agent *phone* and cookie beta then set X-Device phone\nset X-Site a")?
+    assert r.vary == "Vary: user-agent, cookie\r\n" && r.names == ["x-device", "x-site"]
+    let phone: str = "GET /p HTTP/1.1\r\nHost: a\r\nx-device: phone\r\n\r\n"
+    let life = Life { ttl_ms: 1_000, grace_ms: 0, age_ms: 0 }
+    let o = object_of(200, "", policy_test_bytes("x"), .Some(1), .Some(life), phone, policy_test_head(phone)?, 0, r.names, r.vary)
+    assert policy_test_matches(o, phone)? && !policy_test_matches(o, policy_test_get(""))?
+    assert o.head.to_str()?.contains("Vary: user-agent, cookie\r\n")
+}
+
+test "rules: comments, quotes and empty lines" {
+    let (out, _) = rules_test_apply("# all of it\n\n  set X-A \"b # c\" # why\r\n", "GET / HTTP/1.1\r\nHost: a\r\n\r\n")?
+    assert out == "GET / HTTP/1.1\r\nHost: a\r\nx-a: b # c\r\n\r\n"
+}
+
+test "rules: a wrong line is told by its number" {
+    assert rules_test_wrong("pass\nif path /a pass") == "2: an if needs a then"
+    assert rules_test_wrong("if path then pass").starts_with("1: path needs")
+    assert rules_test_wrong("if then pass").starts_with("1: a condition")
+    assert rules_test_wrong("if path /a then").starts_with("1: an action")
+    assert rules_test_wrong("if color red then pass").ends_with("not color")
+    assert rules_test_wrong("set X-A \"b").ends_with("left open")
+    assert rules_test_wrong("set X-A b c").starts_with("1: set wants")
+    assert rules_test_wrong("drop-query").starts_with("1: drop-query wants")
+    assert rules_test_wrong("if status 404 then pass").ends_with("on the status")
+    for shared in ["cookie a", "header a b", "method GET"] { assert rules_test_wrong("if $shared then ttl 5").contains("every visitor") }
+    for own in ["Cookie", "Connection", "Content-Length", "Range", "X-Forwarded-For", "X_A", "Transfer-Encoding"] {
+        assert rules_test_wrong("set $own 1").ends_with("Clot decides what it says")
+    }
+    for wire in ["Host", "Content-Length", "Connection"] { assert rules_test_wrong("unset $wire").contains("belongs to the connection") }
+    for bad in ["\" a\"", "\"\"", "è"] { assert rules_test_wrong("set X-A $bad").ends_with("plain text") }
+}

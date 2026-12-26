@@ -9,6 +9,7 @@
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
 - **Stale while it refreshes.** An expired page is still served at once while one request renews it, and it stays if the origin fails.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
+- **Rules of your own.** A small file says which pages skip the cache, which cookies don't matter, who gets another copy and how long pages last.
 - **Standard rules.** `Cache-Control`, `Expires`, `Age`, `Vary`, `ETag`, `Last-Modified`, `stale-while-revalidate`, and byte ranges, so videos can seek.
 - **Streaming.** A response reaches the visitor while it still arrives from your site, whatever its size. Those up to 8 MB can be cached.
 - **HTTPS.** TLS 1.3 with HTTP/2 and HTTP/1.1. Clot talks plain HTTP/1.1 to your site.
@@ -59,6 +60,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--grace SECONDS` | `10` | How long an expired page may still be served |
 | `--origin-timeout SECONDS` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
+| `--rules FILE` | | See [Rules](#rules) |
 
 The other addresses are always `ip:port`: write `127.0.0.1:8080`, not `localhost:8080`.
 
@@ -69,6 +71,51 @@ curl -X POST localhost:6082/purge-all
 ```
 
 `X-Host` is exactly what the browser sends, port included. `{"purged":false}` means that no such page was in the cache.
+
+A site that already sends `PURGE` requests can send them to `--admin`. These go through the rules as a visitor's request does, so any address of a page removes all its copies:
+
+```sh
+curl -X PURGE -H 'Host: example.com' localhost:6082/news
+```
+
+### Rules
+
+With `--rules FILE` you say what is special about your site, one rule a line:
+
+```
+# phones get other pages than computers
+set X-Device desktop
+if header User-Agent *iphone* *android*mobile* then set X-Device phone
+
+# these always come from the site, with their cookies
+if path /admin/* /account/* /login then pass
+if method POST then pass
+
+# cookies change nothing on all the others
+unset Cookie
+drop-query utm_* fbclid
+
+# how long pages last, whatever they say themselves
+if path /static/* then ttl 52w
+if status 404 then ttl 15
+```
+
+| Action | |
+|---|---|
+| `pass` | Asks the site and keeps nothing. The rules after it are not read |
+| `set HEADER VALUE` | Tells the site something. Each value has its own copy of a page |
+| `unset HEADER` | Takes a header away before the cache and the site see it |
+| `drop-query NAME...` | Takes parameters out of the address, for the cache and for the site |
+| `ttl TIME` | How long a page lasts: `90`, `15m`, `2h`, `7d`, `52w`. `0` keeps nothing |
+| `ttl-from HEADER` | The same, read from a header of the site's answer |
+
+After `if` come conditions joined by `and`, each with `not` before it if you want the opposite: `path`, `host`, `method`, `header NAME`, `cookie` and `query`. `ttl` and `ttl-from` depend only on `path`, `host`, `query` and `status`. A condition takes several values and one is enough. `*` stands for anything. `cookie` and `query` compare the name, or `name=value` if you write an `=`. Upper and lower case differ in paths, cookies and parameters.
+
+- Conditions look at what the visitor sent, not at what earlier rules did. Of several `set` of one header, or of several times, the last one counts.
+- **Visitors can't send a header that a rule sets**: Clot takes theirs away, so your site can trust it.
+- `ttl` never keeps an answer with `private`, `no-store`, `no-cache` or `Set-Cookie`.
+- **`unset Cookie` makes everybody see the same page.** Put a `pass` before it for every page that knows its visitor.
+- After you change the file, tell Clot with `kill -HUP`. If a line is wrong it says which, and keeps the old rules. The cache stays, unless other headers are set than before.
 
 ### HTTPS
 
@@ -92,7 +139,8 @@ Open <https://localhost:8443>. The browser warns you, because nobody signed this
 
 - **A page that says nothing about caching is kept for 120 seconds and shown to everybody.** Clot knows that a page is personal from a cookie or `Authorization` in the request, or from `Set-Cookie` in the response. If your site knows its users in another way, such as their IP address, send `Cache-Control: private` or start Clot with `--ttl 0`.
 - **Any cookie you didn't list turns the cache off for that visitor.** If you use analytics, add its cookies, for example `--ignore-cookie _ga`. Never list a session cookie.
-- **Your site sees Clot's IP address, not the visitor's.**
+- **Your site sees Clot's IP address.** The visitor's is the last one in `X-Forwarded-For`, or the one before if another proxy stands in front of Clot. Pages for the cache don't carry it: they are for everybody.
+- **If Clot stops, so does your site.** `clot.service` starts it again at once, with an empty cache. For a site that must not stop, put two of them behind a load balancer that checks them.
 
 ### When something goes wrong
 
@@ -174,6 +222,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 |---|---|
 | `src/policy.blood` | What may be cached, for how long and for whom |
 | `src/store.blood` | The cache: 64 shards, SIEVE eviction, who waits for which fetch |
+| `src/rules.blood` | The rules file, and what it does to a request |
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
 | `src/front.blood` | TLS and HTTP/2, without a socket |
