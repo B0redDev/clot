@@ -26,6 +26,8 @@ priv const DISK_LEAD: u64 = 16
 priv const DISK_PAGE: u8 = 1
 priv const DISK_PURGE: u8 = 2
 priv const DISK_PURGE_ALL: u8 = 3
+/// Its key is a tag: older pages with it are forgotten.
+priv const DISK_PURGE_TAG: u8 = 4
 
 priv struct DiskFile {
     path: str
@@ -63,6 +65,11 @@ pub fn disk_wrong(dir: str) -> Option<str> needs { std.sys.Fs } {
 /// Runs until the hub says stop.
 pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe } {
     if dir.is_empty() { return }
+    if !disk_claim(hub, dir) {
+        // `worker_retire` leaves the memory to this thread.
+        if hub.retiring.load(std.sync.Ordering.SeqCst) != 0 { st.purge_all() }
+        return
+    }
     let log = Log.new()
     let d = Disk.open(dir)
     let trial = "$dir/trial"
@@ -75,7 +82,7 @@ pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.St
     let from = clock_ms()
     let pages: u64 = 0
     let at = d.files.len()
-    while at > 0 && hub.stop.load(std.sync.Ordering.SeqCst) == 0 {
+    while at > 0 && disk_wanted(hub) {
         at -= 1
         // One that is gone by now was too old, or the disk failed.
         let path: str = if at < d.files.len() { d.files[at].path.clone() } else { "" }
@@ -86,7 +93,7 @@ pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.St
     }
     st.loaded()
     if pages > 0 { log.tell("pages back from $dir: $pages") }
-    while hub.stop.load(std.sync.Ordering.SeqCst) == 0 {
+    while disk_wanted(hub) {
         std.sys.Clock.sleep(std.time.millis(DISK_NAP_MS))
         d.step(st, hub, mut log)
         log.write(hub.telling)
@@ -96,12 +103,43 @@ pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.St
         }
     }
     std.sys.Fs.remove(trial) ?? ()
+    if hub.retiring.load(std.sync.Ordering.SeqCst) == 0 {
+        d.close()
+        return
+    }
+    // The newer Clot waits for the directory: write what is left, let go, and only then empty the memory, which the
+    // log must not hear of.
+    d.step(st, hub, mut log)
     d.close()
+    let held: Vec<std.sys.Fs.Lock> = hub.lock.with { mut l => std.mem.replace(mut l, Vec.new_linear()) }
+    held.drain_with { move x => x.release() }
+    st.purge_all()
 }
 
-/// What changed last, once the workers are gone.
+priv fn disk_wanted(hub: Hub) -> bool {
+    hub.stop.load(std.sync.Ordering.SeqCst) == 0 && hub.retiring.load(std.sync.Ordering.SeqCst) == 0
+}
+
+/// Waits for an older Clot to let go of `dir`, if one has it. `false`: stopped before that.
+priv fn disk_claim(hub: Hub, dir: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    while disk_wanted(hub) {
+        let mine = hub.lock.with { l => l.len_linear() > 0 }
+        if mine { return true }
+        let got: Vec<std.sys.Fs.Lock> = Vec.new_linear()
+        let ok = main_lock(dir, mut got)
+        hub.lock.with { mut l => std.mem.swap(mut l, mut got) }
+        got.drain_with { move x => x.release() }
+        if ok { return true }
+        std.sys.Clock.sleep(std.time.millis(DISK_NAP_MS))
+    }
+    false
+}
+
+/// What changed last, once the workers are gone. A retiring Clot has written it already.
 pub fn end_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Fs } {
-    if dir.is_empty() { return }
+    if dir.is_empty() || hub.retiring.load(std.sync.Ordering.SeqCst) != 0 { return }
+    // Never had the directory: an older Clot still writes there.
+    if (hub.lock.with { l => l.len_linear() == 0 }) { return }
     let d = Disk.open(dir)
     d.step(st, hub, mut Log.new())
     d.close()
@@ -155,13 +193,15 @@ pub fn Disk.step(mut d: Disk, st: Store, hub: Hub, mut log: Log) needs { std.sys
         d.write(head, now, mut log)
         d.empty()
     }
+    // Taken before the changes: the pages these purge are written before them.
+    let tags = st.purged_tags()
     for n in 0..STORE_SHARDS {
         let changes = st.changes(n)
         changes.drain_with { move c =>
             let Change { key, object } = move c
             match move object {
                 .Some(o) => {
-                    o.with { x => disk_page(mut d.out, key.view_of(), x, skew) }
+                    o.with { x => o.with_body { body => disk_page(mut d.out, key.view_of(), x, body.view_of(), skew) } }
                     let_go_object(st.loose, o)
                     o.release()
                 },
@@ -170,6 +210,7 @@ pub fn Disk.step(mut d: Disk, st: Store, hub: Hub, mut log: Log) needs { std.sys
         }
         if d.out.len() >= DISK_PIECE { d.write(head, now, mut log) }
     }
+    for t in tags { disk_purge(mut d.out, DISK_PURGE_TAG, t.view_of()) }
     d.write(head, now, mut log)
     let most = 2 * hub.live.with { l => l.s.max_bytes }
     while d.files.len() > 1 && d.bytes() > most {
@@ -250,7 +291,8 @@ pub fn disk_purge(mut out: std.bytes.Bytes, kind: u8, key: [u8]) {
     disk_seal(mut out, from)
 }
 
-pub fn disk_page(mut out: std.bytes.Bytes, key: [u8], o: Object, skew: i64) {
+/// `body` apart from `o`: a page that shares it does not have it in its object.
+pub fn disk_page(mut out: std.bytes.Bytes, key: [u8], o: Object, body: [u8], skew: i64) {
     let from = out.len()
     out.resize(from + DISK_LEAD, 0)
     out.push_byte(DISK_PAGE)
@@ -268,7 +310,7 @@ pub fn disk_page(mut out: std.bytes.Bytes, key: [u8], o: Object, skew: i64) {
         disk_text(mut out, v.value)
     }
     disk_text(mut out, o.head.view_of())
-    disk_text(mut out, o.body.view_of())
+    disk_text(mut out, body)
     disk_seal(mut out, from)
 }
 
@@ -296,12 +338,16 @@ priv fn disk_load(st: Store, head: str, path: str, mut pages: u64) -> bool needs
 priv fn disk_take(st: Store, r: [u8], now: u64, skew: i64) -> bool fails { BadPage } {
     let at: u64 = 1
     let key: [u8] = disk_piece(r, mut at)?
+    if r[0] == DISK_PURGE_TAG {
+        st.forget_tag(key)
+        return false
+    }
     if r[0] == DISK_PURGE {
         st.forget(key)
         return false
     }
     let .Some(o) = disk_object(r, mut at, now, skew)? else { return false }
-    let page = Shared.new(move o)
+    let page = Page.new(move o)
     let taken = st.restore(key, page)
     page.release()
     taken

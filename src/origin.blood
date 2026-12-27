@@ -2,6 +2,8 @@
 namespace clot
 
 priv const ORIGIN_HEAD_MAX: u64 = 65_536
+/// The bytes of `Link` lines one reply's early hints may bring.
+priv const ORIGIN_HINTS_MAX: u64 = 8_192
 priv const ORIGIN_HOP: [str; 8] = ["connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "expect", "host"]
 priv const ORIGIN_PERSONAL: [str; 9] = [
     "cookie", "authorization", "range", "if-match", "if-none-match", "if-modified-since",
@@ -157,6 +159,9 @@ pub struct Reading {
     priv body: std.bytes.Bytes
     priv decoder: http.ChunkedDecoder
     priv reusable: bool
+    /// `Link` lines of 103 responses not yet taken, and how many more bytes of them it keeps.
+    priv early: std.bytes.Bytes
+    priv hint_room: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -184,6 +189,8 @@ pub fn Reading.new(head_request: bool, max_body: u64) -> Reading {
         body: std.bytes.Bytes.new(),
         decoder: http.ChunkedDecoder.new(),
         reusable: false,
+        early: std.bytes.Bytes.new(),
+        hint_room: ORIGIN_HINTS_MAX,
     }
 }
 
@@ -235,6 +242,15 @@ pub fn Reading.ended(mut r: Reading) -> Progress {
     if r.behind { return .More }
     if r.phase is .UntilClose { r.phase = .Done }
     if r.phase is .Done { .Done } else { .Bad }
+}
+
+/// Appends a 103 with the `Link` lines that interim responses brought since the last call; nothing without any.
+pub fn Reading.take_hints(mut r: Reading, mut out: std.bytes.Bytes) {
+    if r.early.is_empty() { return }
+    out.push_str("HTTP/1.1 103 Early Hints\r\n")
+    out.push_bytes(r.early.view_of())
+    out.push_str("\r\n")
+    r.early.clear()
 }
 
 /// The final reply head, as soon as it is whole.
@@ -306,7 +322,8 @@ priv fn origin_chunks(mut r: Reading, mut rx: std.bytes.Bytes) -> bool {
     }
 }
 
-/// Reads the final response head once it is whole, skipping 1xx ones, and picks the framing.
+/// Reads the final response head once it is whole, skipping 1xx ones but for the hints of a 103, and picks
+/// the framing.
 priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
     loop {
         let from = r.scan
@@ -326,6 +343,7 @@ priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
             return
         }
         if head.status < 200 {
+            if head.status == 103 { origin_hints(mut r, rx.view_of()[head.head_start..head.head_end]) }
             rx.consume(end)
             r.scan = 0
             continue
@@ -360,6 +378,20 @@ priv fn origin_head(mut r: Reading, mut rx: std.bytes.Bytes) {
         }
         rx.consume(end)
         return
+    }
+}
+
+/// Keeps the `Link` lines of a 103: nothing else of an interim response is the client's business.
+priv fn origin_hints(mut r: Reading, lines: [u8]) {
+    if origin_connection_lists(lines, "link") { return }
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = http.line_end_of(lines, at, lines.len())
+        if origin_same(lines[at..http.token_end(lines, at, end)], "link") && end + 2 - at <= r.hint_room {
+            r.early.push_bytes(lines[at..end + 2])
+            r.hint_room -= end + 2 - at
+        }
+        at = end + 2
     }
 }
 

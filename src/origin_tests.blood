@@ -71,6 +71,22 @@ test "origin reply: interim responses are skipped" {
     assert origin_every(wire, false, 100) == "200 true\nContent-Length: 2\r\n\nhi"
 }
 
+test "origin reply: only the Link lines of a 103 are hints, taken once and kept out of the final head" {
+    let r = Reading.new(false, 100)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 100 Continue\r\nLink: </no>\r\n\r\nHTTP/1.1 103 Early Hints\r\nSet-Cookie: a=1\r\nlink: </a>; rel=preload\r\nKeep-Alive: 5\r\n\r\n")
+    rx.push_str("HTTP/1.1 103 Early Hints\r\nLink: </b>\r\n\r\n")
+    assert r.feed(mut rx) == .More
+    let out = std.bytes.Bytes.new()
+    r.take_hints(mut out)
+    r.take_hints(mut out)
+    assert std.bytes.eq(out.view_of(), "HTTP/1.1 103 Early Hints\r\nlink: </a>; rel=preload\r\nLink: </b>\r\n\r\n")
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+    assert origin_fed(mut r, mut rx) == .Done
+    let reply = r.take()
+    assert std.bytes.eq(reply.fields.view_of(), "Content-Length: 2\r\n")
+}
+
 test "origin reply: conflicting framing is refused" {
     assert origin_every("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", false, 100) == "bad"
     assert origin_every("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", false, 100) == "bad"

@@ -13,6 +13,7 @@ import os
 import random
 import re
 import resource
+import shlex
 import signal
 import socket
 import ssl
@@ -1356,13 +1357,15 @@ def admin_token():
             get(t)
             for wrong in ([], ["Authorization: Bearer wrong"], ["Authorization: Bearer correct horse batter"], ["Authorization: Bearer "],
                           ["Authorization: Basic correct horse battery"], ["Authorization: correct horse battery"]):
-                for path, method in (("/stats", "GET"), ("/metrics", "GET"), ("/purge-all", "POST"), ("/nothing", "GET")):
+                for path, method in (("/stats", "GET"), ("/metrics", "GET"), ("/advice", "GET"), ("/purge-all", "POST"),
+                                     ("/purge-tag", "POST"), ("/nothing", "GET")):
                     eq(admin(path, method, wrong).status, 401, f"{path} with {wrong}")
                 eq(purge_method(t, *wrong).status, 401, f"PURGE with {wrong}")
             cached(get(t), "HIT", "a page that nobody was allowed to purge")
             right = "Authorization: bearer correct horse battery"
             eq(metrics([right])["clot_cache_objects"], 1, "objects")
             eq(json.loads(purge_method(t, right).body), {"purged": True}, "PURGE with the token")
+            eq(json.loads(admin("/purge-tag", headers=[right, "X-Tag: none"]).body), {"purged": 0}, "purge-tag with the token")
             token.write_text("another one, just as long")
             clot.proc.send_signal(signal.SIGHUP)
             eventually(lambda: admin("/stats", "GET", [right]).status == 401, "the old token refused")
@@ -1838,11 +1841,15 @@ def wrong_protocol_on_the_tls_port():
     eq(count("/refused"), 0, "requests forwarded to the origin")
 
 
-def curl(*args, stdin=None):
-    """Runs curl, which knows the certificate and where HOST is."""
+def curl_line(*args):
+    """A curl command that knows the certificate and where HOST is."""
     port = clot.front[0]
-    return subprocess.run(["curl", "-sSg", "--http2", "--max-time", "10", "--cacert", cert, "-H", f"Host: {HOST}",
-                           "--resolve", f"{HOST}:{port}:127.0.0.1", *args], stdin=stdin, capture_output=True)
+    return ["curl", "-sSg", "--http2", "--max-time", "10", "--cacert", cert, "-H", f"Host: {HOST}",
+            "--resolve", f"{HOST}:{port}:127.0.0.1", *args]
+
+
+def curl(*args, stdin=None):
+    return subprocess.run(curl_line(*args), stdin=stdin, capture_output=True)
 
 
 def h2_url(target):
@@ -1943,8 +1950,8 @@ class H2:
 
     DATA, HEADERS, RST_STREAM, SETTINGS, PING, GOAWAY = 0, 1, 3, 4, 6, 7
 
-    def __init__(self):
-        self.client = Client(alpn="h2")
+    def __init__(self, port=None):
+        self.client = Client(port, tls=True, alpn="h2")
         eq(self.client.sock.selected_alpn_protocol(), "h2", "ALPN")
         self.client.send(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
         self.frame(self.SETTINGS)
@@ -1968,25 +1975,89 @@ class H2:
                 block += bytes([len(text)]) + text.encode()
         self.frame(self.HEADERS, 0x5 if method == "GET" else 0x4, stream, block)  # END_HEADERS, with END_STREAM
 
-    def data(self, stream, size):
-        """Reads `size` bytes of the stream; more than 65,535 in all would need WINDOW_UPDATE."""
-        out = b""
-        while len(out) < size:
+    def data(self, stream, size, end=False):
+        """Reads `size` bytes of the stream, with `end` on to its END_STREAM; more than 65,535 in all would need
+        WINDOW_UPDATE."""
+        out, ended = b"", False
+        while len(out) < size or end and not ended:
             head = self.client.take(9)
             length = int.from_bytes(head[:3])
             kind, flags, on = struct.unpack(">BBI", head[3:])
             payload = self.client.take(length)
             if kind in (self.SETTINGS, self.PING) and not flags & 1:
                 self.frame(kind, 1, 0, payload if kind == self.PING else b"")
-            assert kind != self.GOAWAY, f"GOAWAY {payload!r}"
+            if kind == self.GOAWAY:  # without an error, and with this stream still to be answered, it may go on
+                last, error = struct.unpack(">II", payload[:8])
+                assert not error and last >= stream, f"GOAWAY {payload!r}"
             if on == stream:
                 assert kind != self.RST_STREAM, f"stream {stream} was reset: {payload!r}"
                 out += payload if kind == self.DATA else b""
+                ended = kind in (self.DATA, self.HEADERS) and bool(flags & 1)
         eq(len(out), size, "bytes that could have arrived")
         return out
 
     def reset(self, stream):
         self.frame(self.RST_STREAM, 0, stream, struct.pack(">I", 8))  # CANCEL
+
+
+EARLY = "</style.css>; rel=preload; as=style"
+
+
+def hinted(path):
+    """A page whose origin sends a 103 first, and the rest once `path` is released."""
+    return url(path, early=[f"Link: {EARLY}", "Set-Cookie: interim=1"], h=FRESH)
+
+
+def unhinted(path, port, version="1.1"):
+    """The first head that the client gets is the final one."""
+    origin.release(path)
+    with Client(port) as c:
+        c.send(request(hinted(path)).replace(b"HTTP/1.1", f"HTTP/{version}".encode(), 1))
+        cached(c.response(), "MISS", path)
+
+
+def early_hints():
+    # off unless asked for
+    unhinted("/unhinted-plain", clot.port)
+    unhinted("/unhinted-tls", None)
+    origin.release("/unhinted-h2")
+    eq(curl("-i", h2_url(hinted("/unhinted-h2"))).stdout[:10], b"HTTP/2 200", "HTTP/2 without --early-hints")
+    with Ruled("ttl 60\n", "--early-hints", "on", tls=True):
+        for name, port in (("plain", clot.port), ("tls", None)):
+            path = f"/hinted-{name}"
+            with Client(port) as c:
+                c.send(request(hinted(path)))
+                # the origin holds the final head: this one cannot have waited for it
+                eq(c.head(), (103, {"link": EARLY}), f"{name}: early head")
+                origin.release(path)
+                first = c.response()
+                c.send(request(hinted(path)))
+                for r, state in ((first, "MISS"), (c.response(), "HIT")):
+                    cached(r, state, f"{name}: final head")
+                    got = r.headers.get("set-cookie"), r.headers.get("link"), r.body
+                    eq(got, (None, None, f"{path} 1\n".encode()), f"{name} {state}")
+            unhinted(f"/hinted-1.0-{name}", port, "1.0")
+
+        path = "/hinted-h2"
+        # curl -v tells of each head as it arrives; unbuffered, so that communicate() misses nothing
+        with subprocess.Popen(curl_line("-v", "-i", h2_url(hinted(path))), bufsize=0, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as asking:
+            early = []
+            for line in asking.stderr:
+                if line.startswith(b"< "):
+                    early.append(line[2:].strip())
+                    if not early[-1]:
+                        break
+            eq(early, [b"HTTP/2 103", f"link: {EARLY}".encode(), b""], "HTTP/2: early head")
+            origin.release(path)
+            out, err = asking.communicate()
+        eq(asking.returncode, 0, "curl")
+        assert b"set-cookie:" not in out + err and b"x-cache: MISS" in out, out
+        assert out.endswith(f"\r\n\r\n{path} 1\n".encode()), out
+        r = h2(hinted(path))
+        cached(r, "HIT", "HTTP/2: stored")
+        got = r.headers.get("set-cookie"), r.headers.get("link"), r.body
+        eq(got, (None, None, f"{path} 1\n".encode()), "HTTP/2 HIT")
 
 
 def h2_expect_continue():
@@ -2043,6 +2114,130 @@ def one_page_for_every_protocol():
             eq(r.body, page.body, f"{name}: body")
         cached(plain(t), "MISS", f"plain HTTP after {first}")
         eq(count(f"/shared{i}"), 2, "origin requests")
+
+
+def hot_upgrade():
+    """SIGUSR2 to clot-run starts the file at the binary's path on the same sockets; the old one ends its requests."""
+    supervisor = str(Path(__file__).resolve().parent.parent / "clot-run")
+    other = Origin()
+    other.start()
+    with tempfile.TemporaryDirectory() as folder:
+        binary, config, cache = Path(folder, "clot"), Path(folder, "clot.conf"), Path(folder, "cache")
+        cache.mkdir()
+
+        def install(content):
+            new = Path(folder, "new")
+            new.write_bytes(content)
+            new.chmod(0o755)
+            os.replace(new, binary)
+
+        server = Clot(origin.port, tls=True, start_new_session=True)
+        server.args = [supervisor, str(binary), "--config", str(config)]
+
+        def configure(port):
+            config.write_text(f"origin 127.0.0.1:{port}\nlisten 127.0.0.1:{server.port}\n"
+                              f"tls-listen 127.0.0.1:{server.front[0]}\ncert {cert}\nkey {key}\n"
+                              f"admin 127.0.0.1:{server.admin}\ncache-dir {cache}\nworkers 2\n")
+
+        def says(words, times=1):
+            eventually(lambda: server.said().count(words) >= times, f"{words!r} from clot-run or Clot", 10)
+
+        def upgrade(word, times=1):
+            server.proc.send_signal(signal.SIGUSR2)
+            says(word, times)
+
+        def fetched(path, site, tls=False):
+            with Client(server.front[0] if tls else server.port, tls=tls) as c:
+                c.send(request(url(path, h="Cache-Control: no-store")))
+                eq(c.response().status, 200, path)
+            return site.hits[path] > 0
+
+        good = Path(BIN).read_bytes()
+        install(good)
+        configure(origin.port)
+        try:
+            server.start()
+            says("clot-run: generation 1 ready")
+            kept = url("/upgrade/kept", h=KEPT)
+            page = get(kept, port=server.port)
+            cached(page, "MISS", "first")
+
+            install(b"#!/bin/sh\nexit 3\n")
+            upgrade("generation 1 keeps serving")
+            cached(get(kept, port=server.port), "HIT", "after a binary that does not start")
+            install(good)
+            config.write_text("nonsense\n")
+            upgrade("generation 1 keeps serving", 2)
+            assert fetched("/upgrade/still", origin, tls=True), "no request after a config that is wrong"
+            cached(get(kept, port=server.port), "HIT", "after a config that is wrong")
+
+            # says which sockets it needs, then does not come up
+            configure(origin.port)
+            real = shlex.quote(str(Path(BIN).resolve())).encode()
+            install(b'#!/bin/sh\n[ "$CLOT_PLAN" = "?" ] && exec ' + real + b' "$@"\nexit 3\n')
+            upgrade("it exited with status 3; generation 1 keeps serving")
+            cached(get(kept, port=server.port), "HIT", "after a Clot that exits while it starts")
+            install(good)
+            purged = url("/upgrade/purged", h=KEPT)
+            cached(get(purged, port=server.port), "MISS", "a page to purge during the upgrade")
+
+            with Client(server.front[0], tls=True) as streaming, Client(server.port) as waiting, \
+                    H2(server.front[0]) as multiplexed:
+                multiplexed.get(1, url("/upgrade/h2", size=20_000, noise=1, gate=2, h="Cache-Control: no-store"))
+                assert multiplexed.data(1, 10_000) == noise(0, 10_000), "HTTP/2: first half differs"
+                streaming.send(request(url("/upgrade/stream", size=100_000, gate=2, h="Cache-Control: no-store")))
+                status, headers = streaming.head()
+                eq(status, 200, "a streamed page")
+                pieces = streaming.body(status, headers)
+                first = read(pieces, 50_000)
+                waiting.send(request(url("/upgrade/waiting", delay=1500, h="Cache-Control: no-store")))
+                eventually(lambda: origin.hits["/upgrade/waiting"], "request that waits for the site")
+
+                configure(other.port)
+                upgrade("clot-run: generation 2 ready")
+                # at once: the purge must reach the new one, and the disk must not bring the page back afterwards
+                headers = [f"X-Host: {HOST}", f"X-Target: {purged}"]
+                eq(get("/purge", headers, "POST", b"", server.admin).status, 200, "purge when generation 2 is ready")
+                eventually(lambda: fetched("/upgrade/new", other), "request to the new config")
+                assert fetched("/upgrade/new-tls", other, tls=True), "TLS still has the old config"
+                time.sleep(0.8)
+                assert "generation 1 drained" not in server.said(), "the old one left with requests in flight"
+                origin.release("/upgrade/stream")
+                eq(len(first + b"".join(pieces)), 100_000, "the streamed page, whole")
+                eq(waiting.response().status, 200, "the page that was on its way")
+                origin.release("/upgrade/h2")
+                rest = multiplexed.data(1, 10_000, end=True)
+                assert rest == noise(10_000, 20_000), "HTTP/2: second half differs"
+            says("clot-run: generation 1 drained")
+
+            says("pages back from")
+            back = get(kept, port=server.port)
+            cached(back, "STALE", "a page from the disk of the old one")
+            eq(back.body, page.body, "body from disk")
+            cached(get(purged, port=server.port), "MISS", "a page purged from the new one, after the disk was read")
+
+            configure(origin.port)
+            upgrade("clot-run: generation 3 ready")
+            eventually(lambda: fetched("/upgrade/third", origin, tls=True), "request to the third generation")
+            says("clot-run: generation 2 drained")
+            says("pages back from", 2)
+            cached(get(kept, port=server.port), "STALE", "a page from the disk of the second one")
+
+            server.proc.send_signal(signal.SIGTERM)
+            eq(server.proc.wait(5), 0, "exit code")
+            for port in server.ports:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                except ConnectionRefusedError:
+                    continue
+                raise AssertionError(f"port {port} is still open after clot-run ended")
+        finally:
+            if server.proc:
+                try:
+                    os.killpg(server.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                server.stop()
 
 
 def sigterm():
@@ -2357,6 +2552,145 @@ def has(old, encodings="gzip, deflate, br, zstd, dcb, dcz"):
     return [f"Accept-Encoding: {encodings}", f"Available-Dictionary: :{base64.b64encode(hashlib.sha256(old).digest()).decode()}:"]
 
 
+def refresh_ahead():
+    """A popular page is fetched again before it expires; one asked for once in its last second is not."""
+    hot, cold = (url(path, h="Cache-Control: max-age=4") for path in ("/ahead/hot", "/ahead/cold"))
+    with Ruled("", "--refresh-ahead", "1s"):
+        filled = time.monotonic()
+        first = get(hot)
+        cached(first, "MISS", "first")
+        cached(get(cold), "MISS", "first of the cold page")
+        for n in 1, 2:
+            cached(get(hot), "HIT", f"hit {n}")
+        eq(count("/ahead/hot"), 1, "requests to the site before the last second")
+        origin.overrides["/ahead/hot"] = {"delay": ["300"]}
+        time.sleep(3.2)
+        r = get(hot)
+        cached(r, "HIT", "a popular page in its last second")
+        eq(r.body, first.body, "body during the refresh")
+        cached(get(cold), "HIT", "a cold page in its last second")
+        eventually(lambda: count("/ahead/hot") == 2, "refresh before expiry", filled + 3.9 - time.monotonic())
+        eventually(lambda: get(hot).body != first.body, "refreshed page")
+        cached(get(hot), "HIT", "the refreshed page")
+        eq((count("/ahead/hot"), count("/ahead/cold")), (2, 1), "requests to the site")
+
+
+def same_body_kept_once():
+    """Variants of a key with the same body take its memory once, and keep their own headers and times."""
+    path, size = "/dedup", 1_000_000
+    fields = ["Vary: User-Agent", "N: {n}"]
+    t = url(path, size=size, noise=1, h=[*fields, "Cache-Control: max-age=2, stale-while-revalidate=30"])
+    old, new = noise(0, size), noise(1, size + 1)
+
+    def variant(agent, *headers):
+        return get(t, [f"User-Agent: {agent}", *headers])
+
+    def held():
+        return json.loads(admin("/stats", "GET").body)["bytes"]
+
+    with Ruled(""):
+        cached(variant("a"), "MISS", "first variant")
+        one = held()
+        assert one >= size, f"{one} bytes for a page of {size}"
+        origin.overrides[path] = {"h": [*fields, "Cache-Control: max-age=60"]}
+        cached(variant("b"), "MISS", "second variant")
+        assert held() - one < 10_000, f"{held() - one} more bytes for the same body"
+        for agent, n in ("a", "1"), ("b", "2"):
+            r = variant(agent)
+            eq((r.headers["n"], r.body == old), (n, True), f"variant {agent}")
+            ranged(variant(agent, "Range: bytes=500000-500999"), 500_000, 500_999, size, f"range of variant {agent}")
+        r = variant("b", f"Range: bytes={size}-")
+        eq((r.status, r.headers.get("content-range")), (416, f"bytes */{size}"), "a range past the end of the second variant")
+        # only the first has expired, and what replaces it differs in every part
+        time.sleep(2.2)
+        origin.overrides[path] = {"noise": [""], "page64": [base64.b64encode(new).decode()], "h": [*fields, "Cache-Control: max-age=60"]}
+        cached(variant("b"), "HIT", "the variant that lasts longer")
+        r = variant("a")
+        cached(r, "STALE", "the variant that expired")
+        eq(r.body, old, "its old body")
+        eventually(lambda: variant("a").body == new, "replaced variant")
+        r = variant("b")
+        eq((r.headers["n"], r.body == old), ("2", True), "the other variant after the replacement")
+        ranged(variant("b", "Range: bytes=0-999"), 0, 999, size, "range of the variant that stayed")
+        assert held() - one > size - 10_000, f"{held()} bytes for two bodies of {size}"
+        eq(purge_method(t).status, 200, "purge")
+        eq(held(), 0, "bytes after the purge")
+
+
+def purge_by_tag():
+    """POST /purge-tag takes every key whose Surrogate-Key has exactly that word, also after a restart."""
+    def page(path, tags, *fields):
+        return url(path, h=[KEPT, f"Surrogate-Key: {tags}", *fields])
+
+    news, both = page("/tag/news", "news"), page("/tag/both", "home news")
+    vary = page("/tag/vary", "news", "Vary: User-Agent")
+    longer, sport = page("/tag/longer", "news-archive newsroom"), page("/tag/sport", "sport extra")
+    none = url("/tag/none", h=KEPT)
+    asked = [(news, ()), (both, ()), (vary, ["User-Agent: a"]), (vary, ["User-Agent: b"]), (longer, ()), (sport, ()), (none, ())]
+
+    def purge(tag):
+        r = admin("/purge-tag", headers=[f"X-Tag: {tag}"])
+        eq(r.status, 200, f"purge of the tag {tag}")
+        return json.loads(r.body)["purged"]
+
+    with OnDisk() as disk:
+        old = [get(t, headers) for t, headers in asked]
+        eq([purge("new"), purge("news")], [0, 3], "keys purged")
+        for t, headers in asked[4:]:
+            cached(get(t, headers), "HIT", f"a page without the tag: {t}")
+        disk.crash()
+        disk.back()
+        eq(purge("sport"), 1, "keys purged among pages from the disk")
+        for (t, headers), before in zip(asked, old):
+            now = get(t, headers)
+            if t in (longer, none):
+                cached(now, "STALE", f"a page without the tag after the restart: {t}")
+                eq(now.body, before.body, "its body")
+            else:
+                cached(now, "MISS", f"a purged page after the restart: {t}")
+
+
+def advisor():
+    """--advisor suggests a drop-query rule where other values got the same answer, never otherwise, and applies none."""
+    def advice():
+        return json.loads(admin("/advice", "GET").body)
+
+    def fill(path, query, body="<p>the same page</p>", state="MISS", headers=()):
+        origin.overrides[path] = {"page": [body]}
+        target = f"{path}?{query}" if query else path
+        cached(get(target, headers), state, target)
+
+    for v in "abcd":
+        fill("/advice/off", f"utm_source={v}")
+    eq(advice(), {"suggestions": []}, "without the advisor")
+    with Ruled("", "--advisor", "on"):
+        for v in "abc":
+            fill("/advice/page", f"utm_source=visitor-{v}")
+        fill("/advice/page", "utm_source=visitor-a", state="HIT")
+        # neither answers that are not stored nor names that may carry a secret count
+        for v in "abcd":
+            fill("/advice/passed", f"ref={v}", state="PASS", headers=[COOKIE])
+            fill("/advice/secret", f"session_token={v}")
+        eq(advice(), {"suggestions": []}, "two matches")
+        fill("/advice/page", "utm_source=visitor-d")
+        # the whole answer, so no value or address is in it
+        eq(advice(), {"suggestions": [{"rule": "drop-query utm_source", "matches": 3}]}, "three matches")
+        fill("/advice/page", "utm_source=visitor-e")
+        eq(count("/advice/page"), 5, "requests to the site: the rule is not applied")
+
+        for v in "1234":
+            fill("/advice/list", f"page={v}", body=f"<p>page {v}</p>")
+        for v in "abcd":
+            fill("/advice/ref", f"ref={v}")
+            fill("/advice/lang", f"lang={v}")
+        eq({s["rule"] for s in advice()["suggestions"]}, {"drop-query utm_source", "drop-query ref", "drop-query lang"}, "names")
+        # one value that matters, and a page that is another without the name
+        fill("/advice/ref", "ref=e", body="<p>another page</p>")
+        fill("/advice/lang", "", body="<p>the page without it</p>")
+        eq(advice(), {"suggestions": [{"rule": "drop-query utm_source", "matches": 4}]}, "names that made a difference")
+        assert "visitor-" not in clot.said(), "a value in the log"
+
+
 def dictionaries():
     frame = "".join(f"<li><a href='/section/{n * 7919 % 10_007}'>{n * 104_729 % 1_299_709:x}</a>" for n in range(2_000))
     html = "Content-Type: text/html; charset=utf-8"
@@ -2535,6 +2869,10 @@ def main():
             ("old pages for a failing site", old_pages_for_a_failing_site),
             ("several origins", several_origins),
             ("dictionaries: only what is new in a page", dictionaries),
+            ("refresh ahead: popular pages before they expire", refresh_ahead),
+            ("memory: the same body of two variants is kept once", same_body_kept_once),
+            ("purge by tag", purge_by_tag),
+            ("advisor: query names that change nothing", advisor),
             ("self-check: pages that visitors must not share", self_check),
             ("disk: pages are back after a crash", disk_after_a_crash),
             ("disk: purge-all", disk_and_purge_all),
@@ -2563,6 +2901,7 @@ def main():
             ("a site given by name", site_by_name),
             ("OPTIONS on a closed pooled connection is retried", options_on_a_closing_connection),
             *both,
+            ("hot upgrade with clot-run and SIGUSR2", hot_upgrade),
             ("SIGTERM stops the server", sigterm),
         ]
         secure_checks = [
@@ -2583,6 +2922,7 @@ def main():
             ("HTTP/2: an origin that dies midway", h2_origin_dies_midway),
             ("HTTP/2: a stream reset while it leads", h2_reset_while_leading),
             ("HTTP/2: an upload that waits for 100 Continue", h2_expect_continue),
+            ("103 Early Hints over HTTP/1.1, TLS and HTTP/2", early_hints),
             ("one page for HTTP/1.1, TLS and HTTP/2", one_page_for_every_protocol),
             ("TLS: SIGTERM stops the server", sigterm),
         ]

@@ -35,6 +35,12 @@ pub struct Settings {
     pub dictionary_bytes: u64 = 0
     /// The least time between two self-checks, or 0 for none.
     pub check_ms: u64 = 0
+    /// How long before its time a popular page is asked for again, or 0 to wait for the time.
+    pub refresh_ms: u64 = 0
+    /// Whether to watch the traffic for rules that would help, and tell them on `admin`.
+    pub advisor: bool = false
+    /// Whether the origin's preload `Link`s go to the visitor early, in a 103.
+    pub hints: bool = false
     /// A directory for a copy of the cache, or empty.
     pub cache_dir: str = ""
     /// What requests to `admin` must show, or empty.
@@ -66,6 +72,8 @@ pub struct Object {
     pub digest: str = ""
     /// Who keeps it in memory: see `hold_object`.
     pub holds: Atomic<u64>
+    /// Fresh hits of this copy, counted for `--refresh-ahead`.
+    pub popularity: Atomic<u64> = Atomic.new(0)
 }
 
 /// How long a response may be served: `age_ms` is how old it was on arrival.

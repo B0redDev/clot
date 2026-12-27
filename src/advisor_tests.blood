@@ -1,0 +1,23 @@
+namespace clot
+
+test "advisor: suggests a name whose values made no difference, until one does" {
+    let a = Advice.new()
+    for url in ["a/p?x=1&utm=1", "a/p?x=1&utm=2", "a/p?x=1&utm=3", "a/p?x=1&utm=4"] { advisor_test_note(mut a, url, "same") }
+    assert advisor_test_json(a) == "{\"suggestions\":[{\"rule\":\"drop-query utm\",\"matches\":3}]}"
+    // Without the name the answer is another one.
+    advisor_test_note(mut a, "a/p?x=1", "other")
+    assert advisor_test_json(a) == "{\"suggestions\":[]}"
+}
+
+priv fn advisor_test_note(mut a: Advice, url: str, body: str) {
+    let o = error_object(200, 0)
+    o.body.clear()
+    o.body.push_str(body)
+    if advice_look(url, o) is .Some(seen) { a.note(seen) }
+}
+
+priv fn advisor_test_json(a: Advice) -> str {
+    let out = std.bytes.Bytes.new()
+    a.json(mut out)
+    std.bytes.to_str(out.view_of()) ?? ""
+}

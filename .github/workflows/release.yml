@@ -45,7 +45,7 @@ jobs:
         run: |
           name=clot-$VERSION-linux-$ARCH
           mv files "$name"
-          cp README.md clot.service "$name"
+          cp README.md clot.service clot-run "$name"
           tar --owner=0 --group=0 -czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

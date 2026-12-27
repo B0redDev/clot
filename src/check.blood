@@ -28,7 +28,7 @@ pub linear struct Probe {
     pub about: str
     pub own: std.bytes.Bytes
     pub shared: std.bytes.Bytes
-    pub object: Shared<Object>
+    pub object: Page
 }
 
 /// How the checks went.
@@ -94,7 +94,9 @@ priv fn check_page(hub: Hub, at: std.sys.SocketAddr, p: Probe) -> CheckResult ne
         if round + 1 < CHECK_ROUNDS && !own.add(check_ask(hub, at, p.own.view_of()) ?? return .Failed) { return .Failed }
     }
     if check_differ(own, shared) { return .Personal }
-    let kept: Option<CheckSeen> = p.object.with { o => check_seen(o.status, o.head.view_of(), o.body.view_of()) }
+    let kept: Option<CheckSeen> = p.object.with { o =>
+        p.object.with_body { body => check_seen(o.status, o.head.view_of(), body.view_of()) }
+    }
     let .Some(old) = kept else { return .Failed }
     if old.status != shared.status || check_lacks(old.any, shared.every) { .Outdated } else { .Same }
 }

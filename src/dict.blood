@@ -32,7 +32,7 @@ priv struct ShelfState {
 
 priv struct ShelfSlot {
     digest: Vec<u8>
-    page: Vec<Shared<Object>>
+    page: Vec<Page>
     /// How many copies the cache has, and how often it is in `old`.
     kept: u64
     queued: u64
@@ -60,7 +60,7 @@ priv fn shelf_at(st: ShelfState, digest: [u8]) -> u64 {
 }
 
 /// The cache took `o` in. For each of these there is one `retire`.
-pub fn Shelf.add(x: Shelf, o: Shared<Object>) {
+pub fn Shelf.add(x: Shelf, o: Page) {
     o.with { p =>
         if p.digest.is_empty() { return }
         x.state.with { mut st =>
@@ -78,9 +78,9 @@ pub fn Shelf.add(x: Shelf, o: Shared<Object>) {
 }
 
 /// The cache no longer has `o`.
-pub fn Shelf.retire(x: Shelf, o: Shared<Object>) {
+pub fn Shelf.retire(x: Shelf, o: Page) {
     let limit = x.limit.load(std.sync.Ordering.Relaxed)
-    let dead: Vec<Shared<Object>> = Vec.new_linear()
+    let dead: Vec<Page> = Vec.new_linear()
     o.with { p =>
         if p.digest.is_empty() { return }
         x.state.with { mut st =>
@@ -96,7 +96,7 @@ pub fn Shelf.retire(x: Shelf, o: Shared<Object>) {
                 st.slots[j].queued -= 1
                 if st.slots[j].kept > 0 || st.slots[j].queued > 0 { continue }
                 let _ = st.index.remove(st.slots[j].digest)
-                let page: Vec<Shared<Object>> = Vec.new_linear()
+                let page: Vec<Page> = Vec.new_linear()
                 std.mem.swap(mut st.slots[j].page, mut page)
                 page.drain_with { move d => dead.push_linear(move d) }
                 st.free.push(j)
@@ -106,12 +106,15 @@ pub fn Shelf.retire(x: Shelf, o: Shared<Object>) {
     dead.drain_with { move d => d.release() }
 }
 
-priv fn shelf_bytes(st: ShelfState, i: u64) -> u64 { st.slots[i].page[0].with { p => p.body.cap() + p.head.cap() } }
+priv fn shelf_bytes(st: ShelfState, i: u64) -> u64 {
+    let head = st.slots[i].page[0].with { p => p.head.cap() }
+    head + st.slots[i].page[0].with_body { body => body.cap() }
+}
 
-pub fn Shelf.find(x: Shelf, digest: [u8]) -> Option<Shared<Object>> {
+pub fn Shelf.find(x: Shelf, digest: [u8]) -> Option<Page> {
     x.state.with { st =>
         let i = shelf_at(st, digest)
-        if i == DICT_NIL { Option<Shared<Object>>.None } else { Option<Shared<Object>>.Some(st.slots[i].page[0].share()) }
+        if i == DICT_NIL { Option<Page>.None } else { Option<Page>.Some(st.slots[i].page[0].share()) }
     }
 }
 
@@ -136,31 +139,31 @@ pub fn dict_lines(status: u16, fields: [u8], ttl_ms: u64) -> str {
 /// What browsers call a page that is marked: the hash of it without compression. Empty for others.
 pub fn dict_digest(o: Object) -> str {
     if check_header(o.head.view_of(), "use-as-dictionary").len() == 0 { return "" }
-    let page = dict_plain(o)
+    let page = dict_plain(o, o.body.view_of())
     if page.len() < DICT_LEAST { return "" }
     std.enc.base64_str(std.crypto.sha256(page), .Standard)
 }
 
 /// Empty when it cannot be read or is too big.
-priv fn dict_plain(o: Object) -> Vec<u8> {
+priv fn dict_plain(o: Object, body: [u8]) -> Vec<u8> {
     let coding = check_header(o.head.view_of(), "content-encoding")
-    if coding.len() == 0 { return if o.body.len() <= DICT_MOST { std.slice.to_vec(o.body.view_of()) } else { [] } }
+    if coding.len() == 0 { return if body.len() <= DICT_MOST { std.slice.to_vec(body) } else { [] } }
     if !std.bytes.eq_ignore_ascii_case(coding, 0, coding.len(), "gzip") { return [] }
-    std.compress.gzip.decompress(o.body.view_of(), DICT_MOST) ?? []
+    std.compress.gzip.decompress(body, DICT_MOST) ?? []
 }
 
 // ---- answers
 
 /// `o` as its difference from the page that the request says it has. `cost`: how many bytes were read for that.
-pub fn dict_answer(shelf: Shelf, o: Object, rx: [u8], head: http.RequestHead, mut cost: u64) -> Option<Shared<Object>> {
+pub fn dict_answer(shelf: Shelf, o: Page, rx: [u8], head: http.RequestHead, mut cost: u64) -> Option<Page> {
     let said = http.header(rx, head, "available-dictionary") ?? return .None
     let (from, len) = (said.off.to_u64(), said.len.to_u64())
     if len < 3 || rx[from] != ':' || rx[from + len - 1] != ':' || !dict_taken(rx, head) { return .None }
     let digest: [u8] = rx[from + 1..from + len - 1]
     let .Some(held) = shelf.find(digest) else { return .None }
-    let old = held.with { d => dict_plain(d) }
+    let old = held.with { d => held.with_body { body => dict_plain(d, body.view_of()) } }
     held.release()
-    let page = dict_plain(o)
+    let page = o.with { x => o.with_body { body => dict_plain(x, body.view_of()) } }
     if old.is_empty() || page.is_empty() { return .None }
     cost = old.len() + page.len()
     let body = std.bytes.Bytes.new()
@@ -169,8 +172,10 @@ pub fn dict_answer(shelf: Shelf, o: Object, rx: [u8], head: http.RequestHead, mu
     let window: u64 = 17
     while window < 23 && 1u64 << window < old.len() + page.len() { window += 1 }
     body.push_bytes(std.compress.zstd.compress_with_dict_options(page, std.compress.zstd.Dict.raw_content(old), std.compress.zstd.EncodeOptions { window_log: window }))
-    if body.len() >= o.body.len() { return .None }
-    .Some(Shared.new(dict_object(o, move body)))
+    if body.len() >= o.len() { return .None }
+    let made = o.with { x => dict_object(x, body.len()) }
+    made.body = move body
+    .Some(Page.new(move made))
 }
 
 /// Whether the request takes `dcz`.
@@ -190,8 +195,9 @@ priv fn dict_taken(rx: [u8], head: http.RequestHead) -> bool {
     false
 }
 
-/// `o` with another body. Its tag becomes a weak one: the bytes are not the same, the page is.
-priv fn dict_object(o: Object, move body: std.bytes.Bytes) -> Object {
+/// `o` for another body of `length` bytes, which the caller puts in. Its tag becomes a weak one: the bytes are not
+/// the same, the page is.
+priv fn dict_object(o: Object, length: u64) -> Object {
     let stored: [u8] = o.head.view_of()
     let head = std.bytes.Bytes.with_capacity(stored.len() + 32)
     let at = std.bytes.find_byte(stored, 0, stored.len(), '\n') + 1
@@ -207,9 +213,9 @@ priv fn dict_object(o: Object, move body: std.bytes.Bytes) -> Object {
         at = l.next
     }
     head.push_str("Content-Encoding: dcz\r\n")
-    policy_length(mut head, body.len())
+    policy_length(mut head, length)
     Object {
-        status: o.status, head, body, etag: "", last_modified: "", vary: [],
+        status: o.status, head, body: std.bytes.Bytes.new(), etag: "", last_modified: "", vary: [],
         born_ms: o.born_ms, fresh_until_ms: o.fresh_until_ms, stale_until_ms: o.stale_until_ms, holds: Atomic.new<u64>(0),
     }
 }

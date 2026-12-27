@@ -7,7 +7,8 @@
 ## What it does
 
 - **One fetch per page.** Requests for a page that is already being fetched wait for that answer.
-- **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page.
+- **Stale while it refreshes.** An expired page is still served at once while one request renews it. When your site fails, visitors get the last good page. With `--refresh-ahead`, a popular page can be renewed before it expires.
+- **Each body once.** When `Vary` makes several copies of a page and their bodies are identical, memory holds the body once. Each copy keeps its own headers and lifetime.
 - **Pages that survive a crash.** With a directory for them, Clot starts with the pages it had. 40,000 of them, 1.6 GB, are back in two seconds.
 - **Only what is new in a page.** To a browser that already has a page of your site, Clot can send the next one as the difference: 5 KB instead of 50.
 - **Several origins.** Requests are shared out among those that answer their checks.
@@ -66,6 +67,9 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--ttl TIME` | `120` | For pages that don't say how long they last: seconds, or `15m`, `2h`, `7d` |
 | `--grace TIME` | `10` | How long an expired page may still be served while it is renewed |
 | `--keep TIME` | `1h` | How long an expired page may be served when your site fails |
+| `--refresh-ahead TIME` | `0` (off) | Renew a popular page shortly before it expires. A copy with 3 or more hits since it was stored is renewed when it is hit in its last `TIME`, or in the last half of its life if that is shorter. That visitor still gets a `HIT` at once. Nothing is renewed on a timer |
+| `--early-hints on\|off` | `off` | Pass the `Link` lines of your site's `103 Early Hints` on, over HTTP/1.1 and HTTP/2, up to 8 KiB for a response. Only the visitor whose request reaches your site (`MISS` or `PASS`) gets them, never one who waits for another's fetch. Nothing of them is stored |
+| `--advisor on\|off` | `off` | [Suggest parameters to drop](#see-what-it-does) |
 | `--origin-timeout TIME` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
 | `--ignore-cookie PREFIX` | | Cookies that don't make a page private, such as `_ga`. Repeat it for more |
 | `--access-log FILE` | | A line for each answer; `-` is the standard output |
@@ -91,12 +95,21 @@ A site that already sends `PURGE` requests can send them to `--admin`. These go 
 curl -X PURGE -H 'Host: example.com' localhost:6082/news
 ```
 
+To purge pages that belong together, have your site name them in a `Surrogate-Key` header, with spaces between the tags: `Surrogate-Key: article-42 front-page`. Then one request removes all that have a tag:
+
+```sh
+curl -X POST -H 'X-Tag: article-42' localhost:6082/purge-tag
+```
+
+The answer is `{"purged":N}`, the number of pages removed, with all their `Vary` copies. Tags are case-sensitive, and a request takes exactly one, of visible ASCII; otherwise it gets a `400`. A page with that tag that was already on its way from your site isn't stored. Visitors see the header as your site sent it.
+
 ### Keep the pages over a restart
 
 With `--cache-dir` Clot writes each page to disk, too, and reads them back when it starts. It answers from the first moment, while they come in.
 
 - **A page from the disk answers at once, and the first request for it also renews it.** Clot can't know what you purged while it was away.
 - The directory takes up to twice `--memory-mb`. Only one Clot can use it, and it must exist. With `clot.service` that is `CacheDirectory=clot` and `cache-dir /var/cache/clot`.
+- On disk each `Vary` copy has its whole body, even where memory holds it once, so the directory may not have room for every page that is in memory.
 - What changed in the last tenth of a second before a crash may be missing, a purge too. After a power cut, the last half a minute.
 - Another version of Clot, or rules that `set` other headers, start with an empty cache. So does Clot after a crash in its first ten seconds, because the pages may be the cause.
 - If the disk fails, Clot says so, goes on without it and tries again after a minute.
@@ -121,6 +134,18 @@ clot_origin_seconds_bucket{le="0.25"} 512
 - It has no address, query or cookie. A path can still name somebody, such as `/users/mario`. `"cut":true` means that the client left before the end.
 - Lines come within a second, and those of two threads can swap places. If the disk can't keep up some are lost and `clot_access_lost_total` counts them: visitors never wait for the log.
 - To rotate it, move the file away and send `kill -HUP`.
+
+With `--advisor on` Clot looks for query parameters that make no difference: other values, the same answer. `/advice` on the `--admin` port lists the [rules](#rules) it would suggest:
+
+```sh
+curl localhost:6082/advice
+{"suggestions":[{"rule":"drop-query utm_source","matches":3}]}
+```
+
+- **No rule is applied.** It is evidence from the requests seen, not proof: check a suggestion before you add it, as your site may still need the parameter.
+- A suggestion needs at least 3 matches and no answer that speaks against it. An empty list, `{"suggestions":[]}`, means there is none, or the advisor is off.
+- It looks only at `GET` answers with status 200 that go into the cache, up to 1 MiB, with at most 16 parameters and an address of at most 2048 bytes. It remembers 1024 recent kinds of address and 64 parameter names.
+- It keeps only hashes of values, addresses and pages, in memory. Names that look sensitive, such as `token` or `email`, or are longer than 32 characters are ignored. A reload or a restart starts it over.
 
 ### Send only what is new in a page
 
@@ -177,6 +202,30 @@ kill -HUP $(pidof clot)            # read it again, with the certificate
 - With a mistake in it nothing changes, and Clot says on which line it is. With `clot.service`, `systemctl reload clot` fails and `journalctl -u clot` tells you.
 - The cache stays, unless other headers are `set` than before. A smaller `memory-mb` removes what no longer fits.
 - After a new `origin` the old site's pages stay until they expire: use `purge-all` if they are wrong.
+
+To replace the program itself without closing the port, run it under `clot-run`. It is in the release archive, not in the Docker image, needs Linux and Python 3, and you don't need it otherwise. Put the new program in place with `mv`, so the file is never half written, and send `clot-run` a `SIGUSR2`:
+
+```sh
+./clot-run /usr/local/bin/clot --config clot.conf &
+cp /usr/local/bin/clot clot.old    # to go back to
+cp clot /usr/local/bin/clot.new && mv /usr/local/bin/clot.new /usr/local/bin/clot
+kill -USR2 $!                      # the PID of clot-run
+```
+
+- The new one has to read the configuration and the certificate, find the origins and listen before the old one stops. If it can't, `clot-run` says `upgrade failed` and the old one goes on serving. Put the old program back then, or the next restart runs the broken one.
+- The old one takes no new connections and finishes the requests it has, however long they take. HTTP/2 clients get a `GOAWAY`, and idle connections are closed after 5 seconds.
+- The new one starts with new counters and an empty memory. With [`--cache-dir`](#keep-the-pages-over-a-restart) it takes over the directory and reads the pages back, but another version of Clot starts with an empty cache, as after any restart.
+- A new `listen`, `tls-listen`, `admin` or `workers` needs a restart: the upgrade is refused.
+- Send `kill -HUP` to reload the configuration, and `kill` to stop, as before.
+- Only a failed start is undone. If the serving Clot dies later, `clot-run` stops too, with the same exit code: starting it again is up to your service manager, as `clot.service` does.
+
+With systemd, copy `clot-run` to `/usr/local/bin`, change `ExecStart` in `clot.service` and restart once:
+
+```
+ExecStart=/usr/local/bin/clot-run /usr/local/bin/clot --config /etc/clot.conf
+```
+
+Later upgrades are `systemctl kill --kill-who=main -s USR2 clot`, and `journalctl -u clot` says how they went.
 
 ### Rules
 
@@ -335,6 +384,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/disk.blood` | The copy of the cache on disk |
 | `src/dict.blood` | Pages as the difference from another |
 | `src/check.blood` | The self-check |
+| `src/advisor.blood` | Which query parameters make no difference |
 | `src/rules.blood` | The configuration file, and what its rules do to a request |
 | `src/origin.blood` | Requests to the origin and its responses |
 | `src/range.blood` | Byte ranges and "not modified" answers |
@@ -345,6 +395,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/stats.blood` | The counters, and `/metrics` |
 | `src/log.blood` | What went wrong, for stderr |
 | `src/worker.blood` | One event loop per thread |
+| `clot-run` | Upgrades while it runs |
 
 ## License
 

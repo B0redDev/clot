@@ -130,6 +130,18 @@ test "rules: settings stand among them" {
     assert s.ignored_cookies == ["_ga", "_utm", "_x"] && r.idle()
 }
 
+test "rules: the settings that are off until asked for" {
+    let s = policy_test_settings()
+    assert s.refresh_ms == 0 && !s.advisor && !s.hints
+    let _ = Rules.parse("refresh-ahead 1m\nadvisor on\nearly-hints on", mut s)?
+    assert s.refresh_ms == 60_000 && s.advisor && s.hints
+    let _ = Rules.parse("refresh-ahead 0\nadvisor off\nearly-hints off", mut s)?
+    assert s.refresh_ms == 0 && !s.advisor && !s.hints
+    assert rules_test_wrong("advisor yes") == "1: advisor wants on or off, not yes"
+    assert rules_test_wrong("early-hints 1").starts_with("1: early-hints wants")
+    assert rules_test_wrong("refresh-ahead off").starts_with("1: refresh-ahead wants")
+}
+
 test "rules: a wrong line is told by its number" {
     assert rules_test_wrong("pass\nif path /a pass") == "2: an if needs a then"
     assert rules_test_wrong("if path then pass").starts_with("1: path needs")

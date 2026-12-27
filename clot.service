@@ -1,6 +1,10 @@
 # cp clot /usr/local/bin/ && cp clot.service /etc/systemd/system/
 # printf 'origin 127.0.0.1:8000\nlisten 0.0.0.0:80\n' > /etc/clot.conf
 # systemctl enable --now clot
+#
+# To put a new binary in place without turning anybody away, copy clot-run (needs python3) there too and use
+#   ExecStart=/usr/local/bin/clot-run /usr/local/bin/clot --config /etc/clot.conf
+# then: mv clot.new /usr/local/bin/clot && systemctl kill --kill-who=main -s USR2 clot
 
 [Unit]
 Description=Clot, a caching HTTP reverse proxy

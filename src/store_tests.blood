@@ -9,7 +9,7 @@ test "store: a page past its grace only stands in for a site that fails" {
         let asked = asked_of(rx, head, policy_test_settings())
         let me = Waiter { worker: 0, slot: 0, gen: 0 }
         let life = Life { ttl_ms: 100, grace_ms: 50, age_ms: 0, keep_ms: 1_000 }
-        let page = Shared.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
+        let page = Page.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
         assert store_test_word(st.find("k", asked, rx, head, me, 0)) == "lead"
         let _ = st.fill("k", page, 0)
         page.release()
@@ -33,7 +33,7 @@ test "store: a request refused on its own does not bring old pages back" {
         let asked = asked_of(rx, head, policy_test_settings())
         let me = Waiter { worker: 0, slot: 0, gen: 0 }
         let life = Life { ttl_ms: 100, grace_ms: 0, age_ms: 0, keep_ms: 1_000 }
-        let page = Shared.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
+        let page = Page.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, 0))
         assert store_test_word(st.find("k", asked, rx, head, me, 0)) == "lead"
         let _ = st.fill("k", page, 0)
         page.release()
@@ -47,7 +47,7 @@ test "store: a request refused on its own does not bring old pages back" {
     }
 }
 
-priv fn store_test_rescued(move o: Option<Shared<Object>>) -> bool {
+priv fn store_test_rescued(move o: Option<Page>) -> bool {
     if move o is .Some(x) {
         x.release()
         return true
@@ -57,9 +57,9 @@ priv fn store_test_rescued(move o: Option<Shared<Object>>) -> bool {
 
 priv fn store_test_word(move f: Found) -> str {
     match move f {
-        .Fresh(o) => {
-            o.release()
-            "fresh"
+        .Fresh { object, lead } => {
+            object.release()
+            if lead { "fresh and lead" } else { "fresh" }
         },
         .Stale { object, lead } => {
             object.release()
@@ -71,12 +71,13 @@ priv fn store_test_word(move f: Found) -> str {
     }
 }
 
-priv fn store_test_open(shard_bytes: u64) -> Store needs { std.sys.Random } fails { std.sys.IoError } {
+/// `cache_dir`: not empty for a store that takes pages from the disk. Nothing is read or written there.
+priv fn store_test_open(shard_bytes: u64, cache_dir: str = "") -> Store needs { std.sys.Random } fails { std.sys.IoError } {
     let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
-    Store.open(Settings { listen: any, admin: any, workers: 1, max_bytes: shard_bytes * 64, skip_ms: 100, ignored_cookies: [] })?
+    Store.open(Settings { listen: any, admin: any, workers: 1, max_bytes: shard_bytes * 64, skip_ms: 100, ignored_cookies: [], cache_dir: cache_dir.clone() })?
 }
 
-priv fn store_test_drop(move o: Shared<Object>) -> u16 {
+priv fn store_test_drop(move o: Page) -> u16 {
     let status = o.with { x => x.status }
     o.release()
     status
@@ -84,8 +85,8 @@ priv fn store_test_drop(move o: Shared<Object>) -> u16 {
 
 priv fn store_test_kind(move f: Found) -> str {
     match move f {
-        .Fresh(o) => {
-            let tag = store_test_drop(move o)
+        .Fresh { object, .. } => {
+            let tag = store_test_drop(move object)
             "fresh $tag"
         },
         .Stale { object, lead } => {
@@ -119,7 +120,7 @@ priv fn store_test_ask(st: Store, key: str, variant: str, now_ms: u64, slot: u32
 
 /// What `object_of` makes of a reply told apart by `status`, fresh for 100 ms and stale for `grace_ms`
 /// more. A `variant` makes it `Vary: X-V` and `gzip` makes it `Vary: Accept-Encoding`.
-priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzip: bool = false, grace_ms: u64 = 100) -> Shared<Object> {
+priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzip: bool = false, grace_ms: u64 = 100, byte: u8 = 'x') -> Page {
     let rx = store_test_request(variant, gzip)
     let scan: u64 = 0
     match http.next_head(rx, mut scan, http.ConnLimits { max_head: 32_768 }) {
@@ -128,11 +129,11 @@ priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzi
             if variant != "" { fields.push_str("Vary: X-V\r\n") }
             if gzip { fields.push_str("Vary: Accept-Encoding\r\n") }
             let data = std.bytes.Bytes.new()
-            data.resize(body, 'x')
+            data.resize(body, byte)
             let life = Life { ttl_ms: 100, grace_ms, age_ms: 0 }
-            Shared.new(object_of(status, fields, move data, .Some(body), .Some(life), rx, head, now_ms))
+            Page.new(object_of(status, fields, move data, .Some(body), .Some(life), rx, head, now_ms))
         },
-        _ => Shared.new(error_object(500, now_ms)),
+        _ => Page.new(error_object(500, now_ms)),
     }
 }
 
@@ -529,7 +530,190 @@ test "purging the entry under the SIEVE hand moves the hand on" {
     }
 }
 
+/// Looks "k" up with `--refresh-ahead` at `ahead_ms`.
+priv fn store_test_ahead(st: Store, rx: str, head: http.RequestHead, now_ms: u64, ahead_ms: u64) -> str {
+    let asked = asked_of(rx, head, policy_test_settings())
+    store_test_word(st.find("k", asked, rx, head, Waiter { worker: 0, slot: 0, gen: 0 }, now_ms, ahead_ms))
+}
+
+/// Fills "k" with a page fresh for `ttl_ms` from `now_ms`.
+priv fn store_test_ahead_fill(st: Store, rx: str, head: http.RequestHead, now_ms: u64, ttl_ms: u64) {
+    let life = Life { ttl_ms, grace_ms: 0, age_ms: 0 }
+    let page = Page.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, now_ms))
+    let _ = st.fill("k", page, now_ms)
+    page.release()
+}
+
+test "store: a popular page is refreshed once before its time, again only after a pause when that fails" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let st = store_test_open(100_000)?
+        assert store_test_ahead(st, rx, head, 0, 2_000) == "lead"
+        store_test_ahead_fill(st, rx, head, 0, 10_000)
+        assert store_test_ahead(st, rx, head, 1, 2_000) == "fresh"
+        // In the window, but asked for only twice.
+        assert store_test_ahead(st, rx, head, 8_000, 2_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 8_001, 2_000) == "fresh and lead"
+        assert store_test_ahead(st, rx, head, 8_002, 2_000) == "fresh"
+        let _ = st.give_up("k", 8_002)
+        assert store_test_ahead(st, rx, head, 9_001, 2_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 9_002, 2_000) == "fresh and lead"
+        // The new copy has to earn it again.
+        store_test_ahead_fill(st, rx, head, 9_100, 10_000)
+        assert store_test_ahead(st, rx, head, 17_200, 2_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 17_201, 2_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 17_202, 2_000) == "fresh and lead"
+        st.close()
+    }
+}
+
+test "store: no page is refreshed ahead before half its life" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let st = store_test_open(100_000)?
+        assert store_test_ahead(st, rx, head, 0, 1_000) == "lead"
+        store_test_ahead_fill(st, rx, head, 0, 100)
+        assert store_test_ahead(st, rx, head, 1, 1_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 2, 1_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 49, 1_000) == "fresh"
+        assert store_test_ahead(st, rx, head, 50, 1_000) == "fresh and lead"
+        st.close()
+    }
+}
+
 priv fn store_test_loose(st: Store) -> i64 { st.loose.with { sum => sum.load(std.sync.Ordering.SeqCst) } }
+
+/// The copy that would answer for this variant, without asking for it.
+priv fn store_test_take(st: Store, key: str, variant: str, now_ms: u64) -> Option<Page> {
+    let rx = store_test_request(variant, false)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan, http.ConnLimits { max_head: 32_768 }) {
+        .Whole { head, .. } => st.rescue(key, Asked { route: .Cached, host: std.bytes.Span { off: 0, len: 0 }, gzip: false, scheme: .Absent }, rx, head, now_ms),
+        _ => .None,
+    }
+}
+
+/// Its status, and the length and first byte of its body.
+priv fn store_test_held(st: Store, key: str, variant: str, now_ms: u64) -> str {
+    let .Some(o) = store_test_take(st, key, variant, now_ms) else { return "none" }
+    let status = o.with { x => x.status }
+    let (len, first) = (o.len(), o.with_body { b => b.view_of()[0] })
+    o.release()
+    "$status $len $first"
+}
+
+priv fn store_test_fill_of(st: Store, key: str, status: u16, variant: str, byte: u8, now_ms: u64) {
+    let object = store_test_object(status, variant, 5_000, now_ms, false, 100, byte)
+    let _ = st.fill(key, object, now_ms)
+    object.release()
+}
+
+test "variants of a key with the same bytes keep them once, and no other key does" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        store_test_fill_of(st, "a", 201, "1", 'x', 0)
+        let one = st.totals().bytes
+        assert one > 5_000 && one < 10_000
+        assert store_test_ask(st, "a", "2", 0) == "lead"
+        store_test_fill_of(st, "a", 202, "2", 'x', 0)
+        let two = st.totals().bytes
+        assert two < one + 1_000
+        assert store_test_held(st, "a", "1", 0) == "201 5000 120"
+        assert store_test_held(st, "a", "2", 0) == "202 5000 120"
+        // As many bytes, but others.
+        assert store_test_ask(st, "a", "3", 0) == "lead"
+        store_test_fill_of(st, "a", 203, "3", 'y', 0)
+        let three = st.totals().bytes
+        assert three > two + 5_000
+        assert store_test_held(st, "a", "3", 0) == "203 5000 121"
+        assert store_test_ask(st, "b", "1", 0) == "lead"
+        store_test_fill_of(st, "b", 201, "1", 'x', 0)
+        assert st.totals().bytes > three + 5_000
+        st.purge_all()
+        assert st.totals().bytes == 0
+        st.close()
+    }
+}
+
+test "a shared body outlives the variant it came with, when that is replaced or expires" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        store_test_fill_of(st, "a", 201, "1", 'x', 0)
+        assert store_test_ask(st, "a", "2", 0) == "lead"
+        store_test_fill_of(st, "a", 202, "2", 'x', 0)
+        let both = st.totals().bytes
+        assert store_test_ask(st, "a", "1", 150) == "stale 201 lead"
+        store_test_fill_of(st, "a", 301, "1", 'y', 150)
+        // The old bytes are still the second's, and count.
+        assert st.totals().bytes > both + 5_000
+        assert store_test_held(st, "a", "1", 150) == "301 5000 121"
+        assert store_test_held(st, "a", "2", 150) == "202 5000 120"
+        // A third takes them up again.
+        let before = st.totals().bytes
+        assert store_test_ask(st, "a", "3", 150) == "lead"
+        store_test_fill_of(st, "a", 303, "3", 'x', 150)
+        assert st.totals().bytes < before + 1_000
+        // At 250 the second is gone, and the third still has the bytes of the first.
+        assert store_test_ask(st, "a", "3", 250) == "stale 303 lead"
+        assert store_test_held(st, "a", "2", 250) == "none"
+        assert store_test_held(st, "a", "3", 250) == "303 5000 120"
+        assert st.totals().objects == 2 && st.totals().bytes > 10_000
+        assert st.purge("a")
+        assert st.totals().bytes == 0
+        st.close()
+    }
+}
+
+test "answers that hold pages with one body count it once" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000)?
+        assert store_test_ask(st, "a", "1", 0) == "lead"
+        store_test_fill_of(st, "a", 201, "1", 'x', 0)
+        assert store_test_ask(st, "a", "2", 0) == "lead"
+        store_test_fill_of(st, "a", 202, "2", 'x', 0)
+        let .Some(one) = store_test_take(st, "a", "1", 0) else {
+            st.close()
+            fail std.NotFound {}
+        }
+        let .Some(two) = store_test_take(st, "a", "2", 0) else {
+            one.release()
+            st.close()
+            fail std.NotFound {}
+        }
+        let size = one.with_body { b => b.cap() }.to_i64()
+        hold_object(st.loose, one)
+        hold_object(st.loose, two)
+        assert store_test_loose(st) == 0
+        assert st.purge("a")
+        assert is_loose(one) && is_loose(two) && store_test_loose(st) == size
+        let_go_object(st.loose, one)
+        assert store_test_loose(st) == size
+        let_go_object(st.loose, two)
+        assert store_test_loose(st) == 0
+        one.release()
+        two.release()
+        st.close()
+    }
+}
+
+test "pages from the disk share their bytes too" {
+    provide { std.sys.Host } {
+        let st = store_test_open(100_000, "unused")?
+        let one = store_test_object(201, "1", 5_000, 0)
+        let two = store_test_object(202, "2", 5_000, 0)
+        assert st.restore("a", one) && st.restore("a", two)
+        one.release()
+        two.release()
+        assert st.totals().objects == 2 && st.totals().bytes < 10_000
+        assert store_test_held(st, "a", "1", 0) == "201 5000 120"
+        assert store_test_held(st, "a", "2", 0) == "202 5000 120"
+        st.close()
+    }
+}
 
 test "an object the cache has dropped counts once while answers hold it" {
     provide { std.sys.Host } {

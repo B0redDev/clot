@@ -23,6 +23,9 @@ WORKERS = sys.argv[2] if len(sys.argv) > 2 else "4"
 PRIVATE = "Cache-Control: private"
 HELD = 25
 RULES = """
+refresh-ahead 1s
+advisor on
+early-hints on
 if cookie member* then set X-Member yes
 if path /echo then pass
 unset Cookie

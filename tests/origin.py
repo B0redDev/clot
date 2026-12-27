@@ -10,6 +10,7 @@ range=1 (answer a Range of the form bytes=A-B with a 206)
 drop=1 (close the kept-alive connection when the next request arrives)
 cut=1 (stop halfway through the body)  hang=1 (never answer)
 gate=N (body in N pieces: each after the first, or the cut, waits for Origin.release)
+early=Name:Value (repeatable: a 103 with these comes first, and the answer waits for Origin.release)
 GET /_count?path=/x returns how many requests /x got.
 """
 
@@ -109,6 +110,10 @@ class Origin:
                 pass
             return None
         time.sleep(int(param("delay", 0)) / 1000)
+        if early := params.get("early"):
+            conn.sendall("".join(f"{f}\r\n" for f in ["HTTP/1.1 103 Early Hints", *early, ""]).encode("latin-1"))
+            if not self.gate(url.path).acquire(timeout=10):
+                return None
 
         status = int(param("status", 200))
         fields = [h.replace("{n}", str(n)) for h in params.get("h", [])]

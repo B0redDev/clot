@@ -169,7 +169,7 @@ test "fuzz: a page from the disk is the one that went there, and a damaged file 
         born_ms: 5_000, fresh_until_ms: 9_000, stale_until_ms: 8_000, kept_until_ms: 7_000, holds: Atomic.new<u64>(0),
     }
     let file = std.bytes.Bytes.new()
-    disk_page(mut file, key, o, 1_000)
+    disk_page(mut file, key, o, o.body.view_of(), 1_000)
     disk_purge(mut file, DISK_PURGE, key)
     let records = disk_records(file.view_of(), 0)
     assert records.len() == 2

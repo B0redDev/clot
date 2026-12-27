@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Runs Clot so that a new binary takes over without turning anybody away.
+
+    clot-run /path/to/clot [flags of clot]...
+
+It opens the listening sockets and hands them to every Clot it starts. Put a new binary at the same path (with a
+rename, so that it is there whole or not at all) and send SIGUSR2: the new Clot starts beside the old one, and once
+it can serve, the old one stops accepting, finishes what it has going on, and exits. Only then does the new one
+accept: connections that come in between wait in the sockets. If the new one does not come up, the old one goes on.
+SIGHUP, SIGTERM and SIGINT are passed on. Linux only.
+"""
+
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+# Seconds for a new Clot to say which sockets it needs, and then to be able to serve.
+PATIENCE = 60
+# Seconds for Clots told to stop, or to stop accepting.
+GOODBYE = 10
+ENVIRONMENT = {
+    name: value
+    for name, value in os.environ.items()
+    if name not in ("CLOT_PLAN", "CLOT_SOCKETS", "CLOT_CONTROL", "CLOT_NEXT")
+}
+
+
+def say(text):
+    print(f"clot-run: {text}", file=sys.stderr, flush=True)
+
+
+class Failed(Exception):
+    def __init__(self, reason, status=1):
+        super().__init__(reason)
+        self.status = status
+
+
+def exit_status(code):
+    """As a shell has it."""
+    return code if code >= 0 else 128 - code
+
+
+def deaf_to_upgrades():
+    # `systemctl kill` may send SIGUSR2 to the whole unit, not only to clot-run.
+    signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+
+
+def plan(command):
+    """The sockets this Clot needs, in its own words."""
+    try:
+        done = subprocess.run(
+            command, env=dict(ENVIRONMENT, CLOT_PLAN="?"), stdout=subprocess.PIPE, timeout=PATIENCE,
+            preexec_fn=deaf_to_upgrades,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failed(f"cannot run {command[0]}: {error}")
+    said = done.stdout.decode(errors="replace").strip()
+    if done.returncode != 0 or not said.startswith("workers="):
+        status = exit_status(done.returncode)
+        raise Failed(f"{command[0]} did not say which sockets it needs (exit status {status})", status or 2)
+    return said
+
+
+def listen(address, shared):
+    host, _, port = address.rpartition(":")
+    try:
+        family, kind, protocol, _, where = socket.getaddrinfo(
+            host.strip("[]"), int(port), type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST
+        )[0]
+        made = socket.socket(family, kind, protocol)
+        made.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if shared:
+            made.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        made.bind(where)
+        made.listen(4096)
+        made.setblocking(False)
+    except OSError as error:
+        raise Failed(f"cannot serve on {address}: {error.strerror}")
+    return made
+
+
+def open_sockets(line):
+    """In the order Clot takes them: one per worker for each public address, then `admin`."""
+    wanted = dict(part.split("=", 1) for part in line.split())
+    made = []
+    for name in ("listen", "tls"):
+        if wanted[name] != "-":
+            made += [listen(wanted[name], True) for _ in range(int(wanted["workers"]))]
+    made.append(listen(wanted["admin"], False))
+    return made
+
+
+class Clot:
+    def __init__(self, command, line, sockets, number):
+        self.number = number
+        self.deadline = time.monotonic() + PATIENCE
+        # Clot writes "R" once it can serve, and accepts nothing before it reads "G". It reads "D" when it is to make
+        # way, and writes "A" once it accepts no more. It also makes way if we are gone.
+        self.control, theirs = socket.socketpair()
+        theirs.setblocking(False)
+        passed = [one.fileno() for one in sockets]
+        environment = dict(
+            ENVIRONMENT, CLOT_PLAN=line, CLOT_SOCKETS=",".join(map(str, passed)), CLOT_CONTROL=str(theirs.fileno())
+        )
+        if number > 1:
+            environment["CLOT_NEXT"] = "1"
+        try:
+            self.process = subprocess.Popen(
+                command, env=environment, pass_fds=[*passed, theirs.fileno()], preexec_fn=deaf_to_upgrades
+            )
+        except OSError as error:
+            self.control.close()
+            raise Failed(f"cannot run {command[0]}: {error}")
+        finally:
+            theirs.close()
+
+    def tell(self, word):
+        try:
+            self.control.send(word)
+        except OSError:
+            pass  # It is gone already.
+
+    def hear(self):
+        """One byte, or none when it is gone. Only when that cannot block."""
+        try:
+            return self.control.recv(1)
+        except OSError:
+            return b""
+
+    def reap(self):
+        """Gives it a moment to end, then kills it, and answers its exit status."""
+        try:
+            self.process.wait(1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.control.close()
+        return exit_status(self.process.returncode)
+
+
+def stop(clots):
+    for clot in clots:
+        clot.process.terminate()
+    until = time.monotonic() + GOODBYE
+    for clot in clots:
+        try:
+            clot.process.wait(max(0, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            clot.process.kill()
+            clot.process.wait()
+
+
+def run(command):
+    wake, ring = os.pipe()
+    os.set_blocking(wake, False)
+    os.set_blocking(ring, False)
+    signal.set_wakeup_fd(ring)
+    for one in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGUSR2, signal.SIGCHLD):
+        signal.signal(one, lambda *_: None)
+
+    line = plan(command)
+    sockets = open_sockets(line)
+    serving = None
+    coming = Clot(command, line, sockets, 1)
+    leaving = []
+    # `handover`: `coming` can serve, and `serving` has been told to make way but has not said that it did.
+    upgrade = reload = handover = False
+    while True:
+        timeout = max(0, coming.deadline - time.monotonic()) if coming else None
+        asked = serving if handover else coming
+        ready = select.select([wake, asked.control] if coming else [wake], [], [], timeout)[0]
+        for signum in os.read(wake, 512) if wake in ready else b"":
+            if signum in (signal.SIGINT, signal.SIGTERM):
+                stop([clot for clot in (serving, coming, *leaving) if clot])
+                return exit_status((serving or coming).process.returncode)
+            if signum == signal.SIGHUP:
+                if serving:
+                    serving.process.send_signal(signal.SIGHUP)
+                # One that is starting may have read the files already, and does not watch for signals yet.
+                reload = coming is not None
+            if signum == signal.SIGUSR2:
+                upgrade = True
+
+        go = False
+        if coming and not handover:
+            got = coming.hear() if coming.control in ready else None
+            if got == b"R" and coming.process.poll() is None:
+                if serving:
+                    serving.tell(b"D")
+                    handover = True
+                    coming.deadline = time.monotonic() + GOODBYE
+                else:
+                    go = True
+            elif got is not None or coming.process.poll() is not None or time.monotonic() >= coming.deadline:
+                late = got is None and coming.process.poll() is None
+                if late:
+                    coming.process.kill()
+                status = coming.reap()
+                reason = f"not serving after {PATIENCE} s" if late else f"it exited with status {status}"
+                if not serving:
+                    say(f"{command[0]} did not start: {reason}")
+                    return status
+                say(f"upgrade failed: {reason}; generation {serving.number} keeps serving")
+                coming = None
+
+        if handover:
+            gone = serving.process.poll() is not None
+            got = serving.hear() if gone or serving.control in ready else None
+            if got is not None or gone or time.monotonic() >= coming.deadline:
+                if got == b"A":
+                    leaving.append(serving)
+                else:
+                    # One that is gone or stuck accepts no more once it has ended.
+                    status = serving.reap()
+                    say(f"generation {serving.number} ended with status {status} before it said it stopped accepting")
+                handover = False
+                go = True
+
+        if go:
+            coming.tell(b"G")
+            say(f"generation {coming.number} ready, pid {coming.process.pid}")
+            serving, coming = coming, None
+            if reload:
+                serving.process.send_signal(signal.SIGHUP)
+                reload = False
+
+        if serving and serving.process.poll() is not None and not handover:
+            status = exit_status(serving.process.returncode)
+            say(f"generation {serving.number} exited with status {status}")
+            stop([clot for clot in (coming, *leaving) if clot])
+            return status
+
+        for old in leaving[:]:
+            if old.process.poll() is not None:
+                say(f"generation {old.number} drained, pid {old.process.pid}")
+                old.control.close()
+                leaving.remove(old)
+
+        if upgrade and not coming:
+            upgrade = False
+            try:
+                if plan(command) != line:
+                    raise Failed("listen, tls-listen, admin or workers changed, which needs a restart")
+                coming = Clot(command, line, sockets, serving.number + 1)
+            except Failed as error:
+                say(f"upgrade failed: {error}; generation {serving.number} keeps serving")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) > 1 else 2)
+    try:
+        sys.exit(run(sys.argv[1:]))
+    except Failed as error:
+        say(str(error))
+        sys.exit(error.status)

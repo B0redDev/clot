@@ -163,7 +163,7 @@ pub fn Front.next(mut f: Front) -> Option<FrontEvent> {
 ///
 /// On HTTP/2 a head goes whole or not at all, a 1xx head goes alone, and a stream turned away for want of room
 /// or credit goes before whoever comes later: when `output` drains or credit comes, offer every waiting stream
-/// until none is accepted.
+/// until none is accepted. A 1xx head turned away takes no such turn: drop it.
 pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool) -> Option<u64> {
     if !front_alive(f) { return .None }
     if f.conn.len() == 0 { return front_send_plain(mut f, stream, head, body) }
@@ -173,7 +173,8 @@ pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool)
         let room = front_room(f)
         let crowded = head.len() > 0 && head.len() + FRONT_HEAD_COST > room && front_pending(f) > 0
         if room == 0 || crowded || front_elder(f, i) {
-            front_queue(mut f, i)
+            // A turn held for an interim head, which nobody offers again, would stall the other streams.
+            if !(head.len() > 9 && head[9] == '1') { front_queue(mut f, i) }
             return .Some(0)
         }
     }
@@ -222,6 +223,17 @@ pub fn Front.sent(mut f: Front, n: u64) {
         f.gone = 0
     }
 }
+
+/// HTTP/2: a GOAWAY, so that the peer opens no more streams here. Those it has go on.
+pub fn Front.go_away(mut f: Front) {
+    if !front_alive(f) || f.conn.len() == 0 || f.conn[0].draining() { return }
+    let wire = std.bytes.Bytes.new()
+    f.conn[0].drain(mut wire)
+    front_seal(mut f, wire.view_of(), "")
+}
+
+/// HTTP/2: a GOAWAY went either way, so the connection ends with its last stream.
+pub fn Front.is_leaving(f: Front) -> bool { f.conn.len() > 0 && f.conn[0].draining() }
 
 /// Ends the connection cleanly: GOAWAY and `close_notify` after what is queued.
 pub fn Front.finish(mut f: Front) {

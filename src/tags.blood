@@ -1,0 +1,45 @@
+/// `Surrogate-Key`: the tags a site gives its pages, to purge them together.
+namespace clot
+
+/// The next `name` line of `lines` from `at` on, as where its value is, without the blanks around it.
+pub fn tags_field(lines: [u8], mut at: u64, name: str) -> Option<(u64, u64)> {
+    while at < lines.len() {
+        let from = at
+        let end = std.bytes.find_byte(lines, from, lines.len(), '\n')
+        at = end + 1
+        let colon = from + name.len()
+        if colon >= end || lines[colon] != ':' || !std.bytes.eq_ignore_ascii_case(lines, from, colon, name) { continue }
+        let a = colon + 1
+        let b = end
+        while a < b && tags_blank(lines[a]) { a += 1 }
+        while b > a && tags_blank(lines[b - 1]) { b -= 1 }
+        return .Some((a, b))
+    }
+    .None
+}
+
+priv fn tags_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// Whether `wanted` takes one of the tags in this response head.
+pub fn tags_any(head: [u8], wanted: [u8] -> bool) -> bool {
+    let at: u64 = 0
+    while tags_field(head, mut at, "surrogate-key") is .Some(value) {
+        let (a, b) = value
+        let from = a
+        for i in a..=b {
+            if i == b || tags_blank(head[i]) {
+                if from < i && wanted(head[from..i]) { return true }
+                from = i + 1
+            }
+        }
+    }
+    false
+}
+
+/// Whether `tag` is exactly one tag of visible ASCII.
+pub fn tags_one(tag: [u8]) -> bool {
+    for c in tag {
+        if c <= ' ' || c > '~' { return false }
+    }
+    !tag.is_empty()
+}

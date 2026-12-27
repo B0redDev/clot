@@ -3,8 +3,9 @@ namespace clot
 
 priv const RANGE_CONDITIONS: u8 = http.HDR_IF_NONE_MATCH | http.HDR_IF_MODIFIED_SINCE
 
-/// `o.body` must be complete. Several ranges, other units and anything malformed get the whole object.
-pub fn form_of(o: Object, rx: [u8], head: http.RequestHead) -> Form {
+/// The body must be complete; `length` is its size when it is not `o.body`, as in a `Page`. Several ranges,
+/// other units and anything malformed get the whole object.
+pub fn form_of(o: Object, rx: [u8], head: http.RequestHead, length: Option<u64> = .None) -> Form {
     let mask: u8 = head.header_mask
     if mask & (RANGE_CONDITIONS | http.HDR_RANGE) == 0 || o.status != 200 { return .Whole }
     if mask & RANGE_CONDITIONS != 0 && not_modified(o, rx, head) { return .NotModified }
@@ -26,8 +27,9 @@ pub fn form_of(o: Object, rx: [u8], head: http.RequestHead) -> Form {
     let .Some(r) = range else { return .Whole }
     if condition is .Some(c) && !range_current(o, rx[c.from..c.to]) { return .Whole }
     let asked: str = std.bytes.to_str(rx[r.from..r.to]) ?? ""
-    match http.parse_byte_range(asked, o.body.len()) {
-        .Satisfied(b) => .Part(Span { from: b.start, to: b.end, of: o.body.len() }),
+    let of = length ?? o.body.len()
+    match http.parse_byte_range(asked, of) {
+        .Satisfied(b) => .Part(Span { from: b.start, to: b.end, of }),
         .Unsatisfiable => .Unsatisfiable,
         .None | .Ignore => .Whole,
     }

@@ -1,0 +1,73 @@
+/// A response as the cache and the answers hold it. Variants of one key whose bodies have the same bytes keep
+/// them in memory once.
+namespace clot
+
+pub linear struct Page {
+    /// Its head and its times. Its `body` is empty when `backing` has it.
+    priv object: Shared<Object>
+    /// The object with the body, when `object` is not the one. Never an object that itself lacks the body.
+    priv backing: Option<Shared<Object>>
+    /// Set by the store: the same for the variants of a key that keep one body.
+    pub id: u64
+}
+
+pub fn Page.new(move o: Object) -> Page { Page { object: Shared.new(move o), backing: .None, id: 0 } }
+
+pub fn Page.share(p: Page) -> Page { p.keep(p.id) }
+
+pub fn Page.release(move p: Page) {
+    let Page { object, backing, .. } = move p
+    object.release()
+    match move backing {
+        .Some(b) => b.release(),
+        .None => (),
+    }
+}
+
+/// Another hold on the same page, under `id`.
+pub fn Page.keep(p: Page, id: u64) -> Page {
+    let backing: Option<Shared<Object>> = match p.backing {
+        .Some(b) => .Some(b.share()),
+        .None => .None,
+    }
+    Page { object: p.object.share(), backing, id }
+}
+
+/// What `p` says, with the body that `twin` keeps: the two must have the same bytes.
+pub fn Page.sharing(p: Page, twin: Page) -> Page {
+    let object = p.with { o =>
+        let head = std.bytes.Bytes.with_capacity(o.head.len())
+        head.push_bytes(o.head.view_of())
+        let vary: Vec<VaryOn> = Vec.with_capacity(o.vary.len())
+        for v in o.vary { vary.push(VaryOn { name: v.name.clone(), value: v.value.clone() }) }
+        Object {
+            status: o.status, head, body: std.bytes.Bytes.new(), etag: o.etag.clone(), last_modified: o.last_modified.clone(), vary,
+            born_ms: o.born_ms, fresh_until_ms: o.fresh_until_ms, stale_until_ms: o.stale_until_ms, kept_until_ms: o.kept_until_ms,
+            digest: o.digest.clone(), holds: Atomic.new<u64>(0),
+        }
+    }
+    let backing: Option<Shared<Object>> = match twin.backing {
+        .Some(b) => .Some(b.share()),
+        .None => .Some(twin.object.share()),
+    }
+    Page { object: Shared.new(move object), backing, id: twin.id }
+}
+
+/// Whether the body is in this page's own object.
+pub fn Page.owns(p: Page) -> bool { p.backing.is_none() }
+
+/// All but the body: that may be empty here, so ask `with_body` or `len` for it.
+pub fn Page.with<R: ?Discard>(p: Page, f: (Object) -> R from { f }) -> R { p.object.with { o => f(o) } }
+
+/// The object that has the body, and counts who holds it.
+pub fn Page.with_owner<R: ?Discard>(p: Page, f: (Object) -> R from { f }) -> R {
+    match p.backing {
+        .Some(b) => b.with { o => f(o) },
+        .None => p.object.with { o => f(o) },
+    }
+}
+
+pub fn Page.with_body<R: ?Discard>(p: Page, f: (std.bytes.Bytes) -> R from { f }) -> R { p.with_owner { o => f(o.body) } }
+
+/// Of the body.
+pub fn Page.len(p: Page) -> u64 { p.with_body { body => body.len() } }

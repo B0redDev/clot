@@ -1,0 +1,34 @@
+/// What `clot-run` hands to a Clot it starts, in the environment. See that script.
+namespace clot
+
+pub struct Upgrade {
+    /// Listening sockets: one per worker for `listen`, as many for `tls-listen` if set, then `admin`. Empty: Clot opens its own.
+    pub sockets: Vec<i32>
+    /// To `clot-run`, or -1. Clot writes `R` once it can serve, and accepts connections once it reads `G`. When it reads
+    /// `D`, a newer Clot takes over: it writes `A` once it accepts no more.
+    pub control: i32
+    /// What `sockets` were opened for, or "?": only say what to open.
+    pub plan: str
+    /// An older Clot still serves, and has the cache directory until it is told to stop.
+    pub next: bool
+}
+
+pub fn Upgrade.from_env() -> Upgrade needs { std.sys.Env } {
+    let sockets: Vec<i32> = []
+    for one in (std.sys.Env.var("CLOT_SOCKETS") ?? "").split(",") {
+        if upgrade_fd(one) is .Some(fd) { sockets.push(fd) }
+    }
+    let control: i32 = upgrade_fd(std.sys.Env.var("CLOT_CONTROL") ?? "") ?? -1
+    Upgrade { sockets, control, plan: std.sys.Env.var("CLOT_PLAN") ?? "", next: std.sys.Env.var("CLOT_NEXT").is_some() }
+}
+
+priv fn upgrade_fd(text: str) -> Option<i32> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > 1_048_576 { .None } else { .Some(n.to_i32()) }
+}
+
+/// The sockets these settings need. Another Clot can take them over only if this line is the same.
+pub fn upgrade_plan(s: Settings, workers: u64) -> str {
+    let secure: str = if s.tls_listen is .Some(addr) { addr.text() } else { "-" }
+    "workers=$workers listen=${s.listen.text()} tls=$secure admin=${s.admin.text()}"
+}

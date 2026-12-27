@@ -302,9 +302,10 @@ pub fn not_modified(o: Object, rx: [u8], head: http.RequestHead) -> bool {
     made <= known
 }
 
-/// Writes the whole response head, blank line included. Every `form` but `Whole` needs `o.body`
-/// complete and carries its own length, so it goes with `Length` or `Stream`.
-pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64, keep_alive: bool, form: Form, framed: Framed) {
+/// Writes the whole response head, blank line included. Every `form` but `Whole` needs the body
+/// complete and carries its own length, so it goes with `Length` or `Stream`. `length`: the size of the body when
+/// it is not `o.body`, as in a `Page`.
+pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64, keep_alive: bool, form: Form, framed: Framed, length: Option<u64> = .None) {
     let stored: [u8] = o.head.view_of()
     match form {
         .Whole => tx.push_bytes(stored),
@@ -343,7 +344,7 @@ pub fn write_head(mut tx: std.bytes.Bytes, o: Object, from: Source, now_ms: u64,
         .Unsatisfiable => {
             policy_status_line(mut tx, 416)
             tx.push_str("Content-Range: bytes */")
-            tx.push_u64(o.body.len())
+            tx.push_u64(length ?? o.body.len())
             tx.push_str("\r\n")
             policy_length(mut tx, 0)
         },

@@ -1,16 +1,17 @@
 /// The command line: reads the flags, then runs one worker per thread until a signal.
 namespace clot
 
-priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR] [--self-check TIME] [--dictionary-mb N]"
+priv const MAIN_USAGE: str = "usage: clot --origin HOST:PORT... [--health PATH] [--config FILE [--check]] [--listen IP:PORT] [--tls-listen IP:PORT --cert FILE --key FILE] [--admin IP:PORT [--admin-token-file FILE]] [--workers N] [--memory-mb N] [--ttl TIME] [--grace TIME] [--keep TIME] [--origin-timeout TIME] [--ignore-cookie PREFIX]... [--access-log FILE] [--cache-dir DIR] [--self-check TIME] [--dictionary-mb N] [--refresh-ahead TIME] [--advisor on|off] [--early-hints on|off]"
 /// What a flag or a line of the file can set. The flag for `default-ttl` is `--ttl`, which in the file is a rule.
-priv const MAIN_SETTINGS: [str; 19] = [
+priv const MAIN_SETTINGS: [str; 22] = [
     "origin", "health", "listen", "tls-listen", "cert", "key", "admin", "admin-token-file", "workers", "memory-mb",
     "default-ttl", "grace", "keep", "origin-timeout", "ignore-cookie", "access-log", "cache-dir", "self-check", "dictionary-mb",
+    "refresh-ahead", "advisor", "early-hints",
 ]
 /// The shortest `admin-token-file` taken: shorter ones can be guessed.
 priv const MAIN_TOKEN: u64 = 16
 /// As `package.blood` has it.
-priv const MAIN_VERSION: str = "0.3.0"
+priv const MAIN_VERSION: str = "0.4.0"
 /// `run_workers` runs at most 64 side by side, and `MAIN_HELPERS` more threads do what takes time.
 priv const MAIN_MAX_WORKERS: u64 = 61
 priv const MAIN_HELPERS: u64 = 3
@@ -97,7 +98,7 @@ priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     main_give_up(move server, 0)
 }
 
-priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
@@ -122,13 +123,28 @@ pub fn main_rereads(s: Settings) -> bool {
     s.tls_listen.is_some() || !s.config.is_empty() || !s.access_log.is_empty() || !s.admin_token.is_empty()
 }
 
-priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
     if workers > width {
         std.sys.Stdio.eprintln("clot: --workers $workers is more than the $width threads available")
         return 2
+    }
+    let upgrade = Upgrade.from_env()
+    if !upgrade.plan.is_empty() || !upgrade.sockets.is_empty() {
+        let plan = upgrade_plan(s, workers)
+        // `clot-run` asks which sockets to open before it starts a Clot with them.
+        if upgrade.plan == "?" {
+            std.sys.Stdio.write_out("$plan\n") ?? ()
+            return 0
+        }
+        // The file can change between the two.
+        let sockets = workers * (if s.tls_listen.is_some() { 2 } else { 1 }) + 1
+        if upgrade.plan != plan || upgrade.sockets.len() != sockets {
+            std.sys.Stdio.eprintln("clot: listen, tls-listen, admin or workers are not what clot-run opened sockets for")
+            return 1
+        }
     }
     let descriptors = main_descriptors()
     let share = (descriptors.saturating_sub(MAIN_SPARE_FDS) / workers).saturating_sub(MAIN_WORKER_FDS)
@@ -160,14 +176,15 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
         },
     }
     let lock: Vec<std.sys.Fs.Lock> = Vec.new_linear()
-    if !s.cache_dir.is_empty() && !main_lock(s.cache_dir, mut lock) {
+    // Behind an older Clot, `run_disk` waits until that lets go of the directory.
+    if !s.cache_dir.is_empty() && !main_lock(s.cache_dir, mut lock) && !upgrade.next {
         std.sys.Stdio.eprintln("clot: another Clot uses ${s.cache_dir}")
         lock.drain_with { move x => x.release() }
         st.close()
         return main_give_up(move server, 1)
     }
     let started: i64 = std.sys.Clock.wall().ns / 1_000_000_000
-    let hub = Hub.open(workers, Site.open(s, move origins), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules }, started.to_u64())
+    let hub = Hub.open(workers, Site.open(s, move origins), signal_fd, share - max_fetches, max_fetches, move server, Live { s: s.clone(), rules }, started.to_u64(), move upgrade, move lock)
     // More than the pool has threads run all the same, in the time that the others wait.
     let codes: Vec<u8> = std.tasks.run_workers(workers + MAIN_HELPERS, { id =>
         if id < workers { return run_worker(st, hub, s, signals, id) }
@@ -178,7 +195,6 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
     })
     end_chores(hub)
     end_disk(st, hub, s.cache_dir)
-    lock.drain_with { move x => x.release() }
     hub.close()
     st.close()
     for code in codes {
@@ -192,7 +208,7 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
 }
 
 /// Two that write there would spoil each other's pages.
-priv fn main_lock(dir: str, mut lock: Vec<std.sys.Fs.Lock>) -> bool needs { std.sys.Fs } {
+pub fn main_lock(dir: str, mut lock: Vec<std.sys.Fs.Lock>) -> bool needs { std.sys.Fs } {
     let got: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("$dir/pages") ?? return false
     match move got {
         .Some(x) => {
@@ -325,6 +341,12 @@ priv fn main_set(mut s: Settings, name: str, value: str) fails { BadFlag } {
         s.dictionary_bytes = main_number(name, value, 0, 16_777_216)? * 1_048_576
     } else if name == "self-check" {
         s.check_ms = main_time(name, value, 1, 86_400)? * 1000
+    } else if name == "refresh-ahead" {
+        s.refresh_ms = main_time(name, value, 0, 315_360_000)? * 1000
+    } else if name == "advisor" {
+        s.advisor = main_switch(name, value)?
+    } else if name == "early-hints" {
+        s.hints = main_switch(name, value)?
     } else if name == "cache-dir" {
         s.cache_dir = value.clone()
     } else if name == "keep" {
@@ -382,6 +404,11 @@ priv fn main_addr(flag: str, value: str) -> std.sys.SocketAddr fails { BadFlag }
     std.sys.SocketAddr.parse(value) catch {
         std.Malformed { .. } => fail BadFlag { text: "$flag wants an address like 127.0.0.1:8080, not $value" },
     }
+}
+
+priv fn main_switch(flag: str, value: str) -> bool fails { BadFlag } {
+    if value != "on" && value != "off" { fail BadFlag { text: "$flag wants on or off, not $value" } }
+    value == "on"
 }
 
 /// Seconds, or a number with its unit.

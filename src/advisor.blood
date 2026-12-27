@@ -1,0 +1,242 @@
+/// `advisor on`: which query names seem to make no difference. It compares the replies that fill the cache, and
+/// only ever says so (`GET /advice`): no rule is applied. Of values, URLs and pages it keeps hashes only.
+namespace clot
+
+/// URLs without one of their names, and how many such names each remembers.
+priv const ADVISOR_SLOTS: u64 = 1_024
+priv const ADVISOR_PER_SLOT: u64 = 4
+priv const ADVISOR_NAMES: u64 = 64
+/// Times another value must have got the same answer before a name is suggested.
+priv const ADVISOR_MATCHES: u64 = 3
+priv const ADVISOR_SEGMENTS: u64 = 16
+priv const ADVISOR_KEY: u64 = 2_048
+/// ponytail: hashes each fill on its worker; raise it if bigger pages need advice.
+priv const ADVISOR_BODY: u64 = 1_048_576
+priv const ADVISOR_NAME: u64 = 32
+/// Names containing one of these may carry secrets or say who somebody is: they are left alone.
+priv const ADVISOR_SENSITIVE: [str; 21] = [
+    "token", "auth", "key", "sess", "sid", "pass", "pwd", "secret", "sig", "code", "user", "mail", "account", "jwt",
+    "csrf", "nonce", "otp", "phone", "uid", "login", "expires",
+]
+/// With the body and `Content-Encoding`, what of an answer must not change.
+priv const ADVISOR_HEADERS: [str; 7] = [
+    "content-type:", "content-language:", "content-disposition:", "link:", "refresh:", "x-robots-tag:",
+    "access-control-allow-origin:",
+]
+
+/// One query name of a request: its value, and the rest of the request.
+priv struct AdviceParam {
+    name: str
+    context: u64
+    value: u64
+}
+
+/// What one reply tells.
+pub struct AdviceSeen {
+    /// The whole request.
+    priv full: u64
+    priv payload: u64
+    priv params: Vec<AdviceParam>
+}
+
+priv struct AdviceSample {
+    name: str
+    value: u64
+    payload: u64
+}
+
+priv struct AdviceSlot {
+    context: u64
+    /// The answer to the request without any of the names.
+    plain: Option<u64>
+    samples: Vec<AdviceSample>
+}
+
+priv struct AdviceName {
+    name: str
+    matches: u64
+    /// Once it made a difference.
+    differs: bool
+}
+
+/// Shared by the workers; a reload empties it.
+pub struct Advice {
+    /// None until the first reply to compare.
+    priv slots: Vec<AdviceSlot>
+    priv names: Vec<AdviceName>
+}
+
+pub fn Advice.new() -> Advice { Advice { slots: [], names: [] } }
+
+pub fn Advice.clear(mut a: Advice) {
+    a.slots.clear()
+    a.names.clear()
+}
+
+/// `None`: nothing to learn from this reply. `key` is the cache's, `o` the whole answer to its GET.
+/// Apart from `Advice.note` so that nobody waits while a page is hashed.
+pub fn advice_look(key: [u8], o: Object) -> Option<AdviceSeen> {
+    if o.status != 200 || o.body.is_empty() || o.body.len() > ADVISOR_BODY || key.len() > ADVISOR_KEY { return .None }
+    let query = std.bytes.find_byte(key, 0, key.len(), '?')
+    let items: Vec<(u64, u64)> = []
+    let at = query + 1
+    while at < key.len() {
+        let amp = std.bytes.find_byte(key, at, key.len(), '&')
+        if amp > at {
+            if items.len() == ADVISOR_SEGMENTS { return .None }
+            items.push((at, amp))
+        }
+        at = amp + 1
+    }
+    // What representation it is: answers are only compared within one.
+    let base = std.bytes.Bytes.new()
+    for v in o.vary {
+        base.push_str(v.name)
+        base.push_byte(0)
+        base.push_str(v.value)
+        base.push_byte(0)
+    }
+    let payload = std.hash.Xxh64.new(0)
+    let head = o.head.view_of()
+    let line = std.bytes.find_byte(head, 0, head.len(), '\n') + 1
+    while line < head.len() {
+        let next = std.num.min(std.bytes.find_byte(head, line, head.len(), '\n') + 1, head.len())
+        let text: [u8] = head[line..next]
+        if advice_named(text, "content-encoding:") { base.push_bytes(text) }
+        for name in ADVISOR_HEADERS {
+            if advice_named(text, name) { payload.update(text) }
+        }
+        line = next
+    }
+    payload.update(o.body.view_of())
+    base.push_bytes(key[0..query])
+    let shape = std.bytes.Bytes.new()
+    let full = advice_without(mut shape, base.view_of(), key, items, [])
+    let params: Vec<AdviceParam> = []
+    for (from, to) in items {
+        let eq = std.bytes.find_byte(key, from, to, '=')
+        if eq == to || !advice_name(key[from..eq]) { continue }
+        let name = std.bytes.to_str(key[from..eq]) ?? continue
+        let again = false
+        for p in params {
+            if p.name == name { again = true }
+        }
+        if again { continue }
+        let context = advice_without(mut shape, base.view_of(), key, items, key[from..eq])
+        // All that goes under this name, as a `drop-query` rule takes it.
+        let values = std.hash.Xxh64.new(0)
+        for (a, b) in items {
+            if std.bytes.eq(key[a..std.bytes.find_byte(key, a, b, '=')], key[from..eq]) {
+                values.update(key[a..b])
+                values.update("&")
+            }
+        }
+        params.push(AdviceParam { name, context, value: values.finish() })
+    }
+    .Some(AdviceSeen { full, payload: payload.finish(), params })
+}
+
+pub fn Advice.note(mut a: Advice, seen: AdviceSeen) {
+    if a.slots.is_empty() {
+        for _ in 0..ADVISOR_SLOTS { a.slots.push(AdviceSlot { context: 0, plain: .None, samples: [] }) }
+    }
+    // First as the request that others have one name more than.
+    let i = advice_slot(mut a.slots, seen.full)
+    for s in a.slots[i].samples {
+        if s.payload != seen.payload { advice_count(mut a.names, s.name, false) }
+    }
+    a.slots[i].plain = .Some(seen.payload)
+    for p in seen.params {
+        let i = advice_slot(mut a.slots, p.context)
+        if a.slots[i].plain is .Some(plain) && plain != seen.payload { advice_count(mut a.names, p.name, false) }
+        let j: u64 = 0
+        while j < a.slots[i].samples.len() && a.slots[i].samples[j].name != p.name { j += 1 }
+        if j < a.slots[i].samples.len() {
+            if a.slots[i].samples[j].value != p.value {
+                advice_count(mut a.names, p.name, a.slots[i].samples[j].payload == seen.payload)
+            }
+            a.slots[i].samples[j].value = p.value
+            a.slots[i].samples[j].payload = seen.payload
+        } else if j < ADVISOR_PER_SLOT {
+            a.slots[i].samples.push(AdviceSample { name: p.name.clone(), value: p.value, payload: seen.payload })
+        }
+    }
+}
+
+/// `{"suggestions":[{"rule":"drop-query NAME","matches":N}]}`
+pub fn Advice.json(a: Advice, mut out: std.bytes.Bytes) {
+    out.push_str("{\"suggestions\":[")
+    let first = true
+    for n in a.names {
+        if n.differs || n.matches < ADVISOR_MATCHES { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"rule\":\"drop-query ")
+        out.push_str(n.name)
+        out.push_str("\",\"matches\":")
+        out.push_u64(n.matches)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn advice_named(line: [u8], name: str) -> bool {
+    line.len() >= name.len() && std.bytes.eq_ignore_ascii_case(line, 0, name.len(), name)
+}
+
+/// Short, plain enough to go into JSON and into a rule as it is, and not sensitive.
+priv fn advice_name(name: [u8]) -> bool {
+    if name.is_empty() || name.len() > ADVISOR_NAME { return false }
+    let lower = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name[i])
+        let letter = (c >= 'a' && c <= 'z') || c == '_'
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '.' || c == '-')) { return false }
+        lower.push_byte(c)
+    }
+    let text = std.bytes.to_str(lower.view_of()) ?? return false
+    for word in ADVISOR_SENSITIVE {
+        if text.contains(word) { return false }
+    }
+    true
+}
+
+/// The hash of `base` and of the query segments that are not named `name`.
+priv fn advice_without(mut shape: std.bytes.Bytes, base: [u8], key: [u8], items: Vec<(u64, u64)>, name: [u8]) -> u64 {
+    shape.clear()
+    shape.push_bytes(base)
+    let mark: u8 = '?'
+    for (from, to) in items {
+        if !name.is_empty() && std.bytes.eq(key[from..std.bytes.find_byte(key, from, to, '=')], name) { continue }
+        shape.push_byte(mark)
+        shape.push_bytes(key[from..to])
+        mark = '&'
+    }
+    let h = std.hash.Xxh64.new(0)
+    h.update(shape.view_of())
+    h.finish()
+}
+
+/// The slot of `context`, emptied if another one had it: what is compared is what came lately.
+priv fn advice_slot(mut slots: Vec<AdviceSlot>, context: u64) -> u64 {
+    let i = context % ADVISOR_SLOTS
+    if slots[i].context != context {
+        slots[i].context = context
+        slots[i].plain = .None
+        slots[i].samples.clear()
+    }
+    i
+}
+
+priv fn advice_count(mut names: Vec<AdviceName>, name: str, same: bool) {
+    for i in 0..names.len() {
+        if names[i].name == name {
+            if same { names[i].matches += 1 } else { names[i].differs = true }
+            return
+        }
+    }
+    // ponytail: the first 64 names compared until a reload; rank them if sites have more.
+    if names.len() < ADVISOR_NAMES {
+        names.push(AdviceName { name: name.clone(), matches: if same { 1 } else { 0 }, differs: !same })
+    }
+}
