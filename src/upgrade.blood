@@ -9,8 +9,8 @@ pub struct Upgrade {
     pub control: i32
     /// What `sockets` were opened for, or "?": only say what to open.
     pub plan: str
-    /// An older Clot still serves, and has the cache directory until it is told to stop.
-    pub next: bool
+    /// The lock files of the Clot that still serves, as "device:inode" with commas. Empty: none does.
+    pub held: str
 }
 
 pub fn Upgrade.from_env() -> Upgrade needs { std.sys.Env } {
@@ -19,7 +19,7 @@ pub fn Upgrade.from_env() -> Upgrade needs { std.sys.Env } {
         if upgrade_fd(one) is .Some(fd) { sockets.push(fd) }
     }
     let control: i32 = upgrade_fd(std.sys.Env.var("CLOT_CONTROL") ?? "") ?? -1
-    Upgrade { sockets, control, plan: std.sys.Env.var("CLOT_PLAN") ?? "", next: std.sys.Env.var("CLOT_NEXT").is_some() }
+    Upgrade { sockets, control, plan: std.sys.Env.var("CLOT_PLAN") ?? "", held: std.sys.Env.var("CLOT_HELD") ?? "" }
 }
 
 priv fn upgrade_fd(text: str) -> Option<i32> {
@@ -31,4 +31,11 @@ priv fn upgrade_fd(text: str) -> Option<i32> {
 pub fn upgrade_plan(s: Settings, workers: u64) -> str {
     let secure: str = if s.tls_listen is .Some(addr) { addr.text() } else { "-" }
     "workers=$workers listen=${s.listen.text()} tls=$secure admin=${s.admin.text()}"
+}
+
+/// Whether it is the older Clot that has `dir`, which it lets go of when told to make way. Any other holder may never.
+pub fn upgrade_held(held: str, dir: str) -> bool needs { std.sys.Fs } {
+    // The file `main_lock` locks, by its identity: two generations can name one directory in two ways.
+    let lock: std.sys.Stat = std.sys.Fs.stat("$dir/.pages.lock") ?? return false
+    held.split(",").contains("${lock.dev}:${lock.inode}")
 }

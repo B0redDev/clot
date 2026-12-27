@@ -43,7 +43,7 @@ pub fn Page.sharing(p: Page, twin: Page) -> Page {
         Object {
             status: o.status, head, body: std.bytes.Bytes.new(), etag: o.etag.clone(), last_modified: o.last_modified.clone(), vary,
             born_ms: o.born_ms, fresh_until_ms: o.fresh_until_ms, stale_until_ms: o.stale_until_ms, kept_until_ms: o.kept_until_ms,
-            digest: o.digest.clone(), holds: Atomic.new<u64>(0),
+            arrived_ms: o.arrived_ms, digest: o.digest.clone(), holds: Atomic.new<u64>(0),
         }
     }
     let backing: Option<Shared<Object>> = match twin.backing {

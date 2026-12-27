@@ -67,7 +67,7 @@ Then open <http://localhost:8080>. The `X-Cache` header says what happened: `HIT
 | `--ttl TIME` | `120` | For pages that don't say how long they last: seconds, or `15m`, `2h`, `7d` |
 | `--grace TIME` | `10` | How long an expired page may still be served while it is renewed |
 | `--keep TIME` | `1h` | How long an expired page may be served when your site fails |
-| `--refresh-ahead TIME` | `0` (off) | Renew a popular page shortly before it expires. A copy with 3 or more hits since it was stored is renewed when it is hit in its last `TIME`, or in the last half of its life if that is shorter. That visitor still gets a `HIT` at once. Nothing is renewed on a timer |
+| `--refresh-ahead TIME` | `0` (off) | Renew a popular page shortly before it expires. A copy with 3 or more hits since it was stored is renewed when it is hit in its last `TIME`, or in the last half of the time it had left on arrival if that is shorter. That visitor still gets a `HIT` at once. Nothing is renewed on a timer |
 | `--early-hints on\|off` | `off` | Pass the `Link` lines of your site's `103 Early Hints` on, over HTTP/1.1 and HTTP/2, up to 8 KiB for a response. Only the visitor whose request reaches your site (`MISS` or `PASS`) gets them, never one who waits for another's fetch. Nothing of them is stored |
 | `--advisor on\|off` | `off` | [Suggest parameters to drop](#see-what-it-does) |
 | `--origin-timeout TIME` | `60` | How long your site may stay silent. A page that takes longer than this to arrive is not cached |
@@ -216,6 +216,7 @@ kill -USR2 $!                      # the PID of clot-run
 - The old one takes no new connections and finishes the requests it has, however long they take. HTTP/2 clients get a `GOAWAY`, and idle connections are closed after 5 seconds.
 - The new one starts with new counters and an empty memory. With [`--cache-dir`](#keep-the-pages-over-a-restart) it takes over the directory and reads the pages back, but another version of Clot starts with an empty cache, as after any restart.
 - A new `listen`, `tls-listen`, `admin` or `workers` needs a restart: the upgrade is refused.
+- A new `cache-dir` needs no restart, but if another Clot uses it the upgrade fails.
 - Send `kill -HUP` to reload the configuration, and `kill` to stop, as before.
 - Only a failed start is undone. If the serving Clot dies later, `clot-run` stops too, with the same exit code: starting it again is up to your service manager, as `clot.service` does.
 

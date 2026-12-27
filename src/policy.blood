@@ -222,7 +222,7 @@ pub fn object_of(status: u16, fields: [u8], move body: std.bytes.Bytes, length: 
         stale_until_ms = fresh_until_ms.saturating_add(t.grace_ms)
         kept_until_ms = fresh_until_ms.saturating_add(t.keep_ms)
     }
-    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms, kept_until_ms, holds: Atomic.new<u64>(0) }
+    Object { status, head: out, body, etag, last_modified, vary, born_ms, fresh_until_ms, stale_until_ms, kept_until_ms, arrived_ms: now_ms, holds: Atomic.new<u64>(0) }
 }
 
 /// Gives an object that was made while its body arrived the whole of it, and the length its head lacked.

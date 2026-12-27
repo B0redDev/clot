@@ -2641,16 +2641,16 @@ priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.
     let draft = worker_take_draft(mut w, u)
     if !empty { draft = with_length(move draft, move body) }
     if w.s.dictionary_bytes != 0 && !(w.ups[u].kind is .Pass) { draft.digest = dict_digest(draft) }
-    // Only what fills the cache, and was asked for under the rules that are there now.
-    if w.s.advisor && !(w.ups[u].kind is .Pass) && w.ups[u].head.method is .Get
-        && w.ups[u].ruled == hub.live_era.load(std.sync.Ordering.Acquire)
-        && advice_look(w.ups[u].key.view_of(), draft) is .Some(seen) {
-        hub.advice.with { mut a => a.note(seen) }
-    }
     let o = Page.new(move draft)
     if !(w.ups[u].kind is .Pass) {
-        let waiting = st.fill(w.ups[u].key.view_of(), o, now)
+        let (waiting, kept) = st.fill(w.ups[u].key.view_of(), o, now)
         worker_post(hub, mut w, waiting, 0)
+        // Only what the cache took in, and was asked for under the rules that are there now.
+        if kept && w.s.advisor && w.ups[u].head.method is .Get
+            && w.ups[u].ruled == hub.live_era.load(std.sync.Ordering.Acquire)
+            && o.with({ x => advice_look(w.ups[u].key.view_of(), x) }) is .Some(seen) {
+            hub.advice.with { mut a => a.note(seen) }
+        }
     }
     if w.ups[u].client is .Some(to) {
         let slot = to.slot.to_u64()

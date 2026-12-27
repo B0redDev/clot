@@ -2134,10 +2134,10 @@ def hot_upgrade():
         server = Clot(origin.port, tls=True, start_new_session=True)
         server.args = [supervisor, str(binary), "--config", str(config)]
 
-        def configure(port):
+        def configure(port, cache_dir=cache):
             config.write_text(f"origin 127.0.0.1:{port}\nlisten 127.0.0.1:{server.port}\n"
                               f"tls-listen 127.0.0.1:{server.front[0]}\ncert {cert}\nkey {key}\n"
-                              f"admin 127.0.0.1:{server.admin}\ncache-dir {cache}\nworkers 2\n")
+                              f"admin 127.0.0.1:{server.admin}\ncache-dir {cache_dir}\nworkers 2\n")
 
         def says(words, times=1):
             eventually(lambda: server.said().count(words) >= times, f"{words!r} from clot-run or Clot", 10)
@@ -2178,6 +2178,13 @@ def hot_upgrade():
             upgrade("it exited with status 3; generation 1 keeps serving")
             cached(get(kept, port=server.port), "HIT", "after a Clot that exits while it starts")
             install(good)
+            # a directory that another Clot has, and will not let go of
+            with OnDisk() as stranger:
+                configure(origin.port, stranger.folder.name)
+                upgrade("generation 1 keeps serving", 4)
+                says(f"another Clot uses {stranger.folder.name}")
+                cached(get(kept, port=server.port), "HIT", "after a cache-dir that is taken")
+            configure(origin.port)
             purged = url("/upgrade/purged", h=KEPT)
             cached(get(purged, port=server.port), "MISS", "a page to purge during the upgrade")
 
@@ -2222,6 +2229,99 @@ def hot_upgrade():
             says("clot-run: generation 2 drained")
             says("pages back from", 2)
             cached(get(kept, port=server.port), "STALE", "a page from the disk of the second one")
+
+            server.proc.send_signal(signal.SIGTERM)
+            eq(server.proc.wait(5), 0, "exit code")
+            for port in server.ports:
+                try:
+                    socket.create_connection(("127.0.0.1", port), 1).close()
+                except ConnectionRefusedError:
+                    continue
+                raise AssertionError(f"port {port} is still open after clot-run ended")
+        finally:
+            if server.proc:
+                try:
+                    os.killpg(server.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                server.stop()
+
+
+def upgrade_with_broken_stderr():
+    """Nobody reads the standard error of clot-run any more: upgrades fail and succeed as they would otherwise."""
+    supervisor = str(Path(__file__).resolve().parent.parent / "clot-run")
+    other = Origin()
+    other.start()
+    with tempfile.TemporaryDirectory() as folder:
+        binary, config, failed = Path(folder, "clot"), Path(folder, "clot.conf"), Path(folder, "failed")
+
+        def install(content):
+            new = Path(folder, "new")
+            new.write_bytes(content)
+            new.chmod(0o755)
+            os.replace(new, binary)
+
+        server = Clot(origin.port, start_new_session=True)
+        server.args = [supervisor, str(binary), "--config", str(config)]
+
+        def configure(port):
+            config.write_text(f"origin 127.0.0.1:{port}\nlisten 127.0.0.1:{server.port}\n"
+                              f"admin 127.0.0.1:{server.admin}\nworkers 1\n")
+
+        def fetched(path, site):
+            eq(get(url(path, h="Cache-Control: no-store"), port=server.port).status, 200, path)
+            return site.hits[path] > 0
+
+        def reaped(pid):
+            eventually(lambda: not Path(f"/proc/{pid}").exists(), f"the end of process {pid}", 10)
+
+        good = Path(BIN).read_bytes()
+        install(good)
+        configure(origin.port)
+        out, into = os.pipe()
+        os.set_blocking(out, False)
+        try:
+            try:
+                server.start(stderr=into)
+                os.close(into)
+                said = bytearray()
+
+                def ready():
+                    try:
+                        said.extend(os.read(out, 65536))
+                    except BlockingIOError:
+                        pass
+                    return re.search(rb"clot-run: generation 1 ready, pid (\d+)\n", said)
+
+                eventually(ready, "generation 1", 10)
+                first_pid = int(ready()[1])
+            finally:
+                os.close(out)
+
+            with Client(server.port) as streaming:
+                streaming.send(request(url("/broken/stream", size=100_000, gate=2, h="Cache-Control: no-store")))
+                status, headers = streaming.head()
+                eq(status, 200, "a streamed page")
+                pieces = streaming.body(status, headers)
+                first = read(pieces, 50_000)
+
+                # says which sockets it needs, then does not come up
+                real = shlex.quote(str(Path(BIN).resolve())).encode()
+                install(b'#!/bin/sh\n[ "$CLOT_PLAN" = "?" ] && exec ' + real + b' "$@"\necho $$ > '
+                        + shlex.quote(str(failed)).encode() + b"\nexit 3\n")
+                server.proc.send_signal(signal.SIGUSR2)
+                eventually(lambda: failed.exists() and failed.read_text().endswith("\n"), "the new binary to run", 10)
+                reaped(int(failed.read_text()))
+                assert fetched("/broken/still", origin), "no request after a failed upgrade"
+
+                install(good)
+                configure(other.port)
+                server.proc.send_signal(signal.SIGUSR2)
+                eventually(lambda: fetched("/broken/new", other), "request to generation 2", 10)
+                origin.release("/broken/stream")
+                eq(len(first + b"".join(pieces)), 100_000, "the streamed page, whole")
+            # clot-run has seen generation 1 end: it has had both "ready" and "drained" to say
+            reaped(first_pid)
 
             server.proc.send_signal(signal.SIGTERM)
             eq(server.proc.wait(5), 0, "exit code")
@@ -2617,6 +2717,20 @@ def same_body_kept_once():
         eq(held(), 0, "bytes after the purge")
 
 
+def purge_tag(tag):
+    r = admin("/purge-tag", headers=[f"X-Tag: {tag}"])
+    eq(r.status, 200, f"purge of the tag {tag}")
+    return json.loads(r.body)["purged"]
+
+
+def restart():
+    """Stops `clot` in good order, starts it again and waits for the pages from its disk."""
+    clot.proc.terminate()
+    eq(clot.proc.wait(5), 0, "exit code")
+    clot.start()
+    eventually(lambda: "pages back" in clot.said(), "pages back")
+
+
 def purge_by_tag():
     """POST /purge-tag takes every key whose Surrogate-Key has exactly that word, also after a restart."""
     def page(path, tags, *fields):
@@ -2628,19 +2742,14 @@ def purge_by_tag():
     none = url("/tag/none", h=KEPT)
     asked = [(news, ()), (both, ()), (vary, ["User-Agent: a"]), (vary, ["User-Agent: b"]), (longer, ()), (sport, ()), (none, ())]
 
-    def purge(tag):
-        r = admin("/purge-tag", headers=[f"X-Tag: {tag}"])
-        eq(r.status, 200, f"purge of the tag {tag}")
-        return json.loads(r.body)["purged"]
-
     with OnDisk() as disk:
         old = [get(t, headers) for t, headers in asked]
-        eq([purge("new"), purge("news")], [0, 3], "keys purged")
+        eq([purge_tag("new"), purge_tag("news")], [0, 3], "keys purged")
         for t, headers in asked[4:]:
             cached(get(t, headers), "HIT", f"a page without the tag: {t}")
         disk.crash()
         disk.back()
-        eq(purge("sport"), 1, "keys purged among pages from the disk")
+        eq(purge_tag("sport"), 1, "keys purged among pages from the disk")
         for (t, headers), before in zip(asked, old):
             now = get(t, headers)
             if t in (longer, none):
@@ -2648,6 +2757,43 @@ def purge_by_tag():
                 eq(now.body, before.body, "its body")
             else:
                 cached(now, "MISS", f"a purged page after the restart: {t}")
+
+
+def purge_by_tag_then_fill():
+    """A page fetched right after the purge of its tag is not forgotten with the older ones."""
+    stays, t = url("/tag/stays", h=KEPT), url("/tag/again", h=[KEPT, "Surrogate-Key: news"])
+    with OnDisk():
+        get(stays), get(t)
+        eq(purge_tag("news"), 1, "keys purged")
+        new = get(t)
+        cached(new, "MISS", "after the purge")
+        restart()
+        cached(get(stays), "STALE", "a page without the tag")
+        r = get(t)
+        cached(r, "STALE", "a page fetched after the purge")
+        eq(r.body, new.body, "its body")
+
+
+def purge_by_tag_out_of_memory():
+    """A tag purge of a page that is only on disk does not bring back an older one that did not have the tag."""
+    path = "/tag/moved"
+    stays, t = url("/tag/sentinel", h=KEPT), url(path, size=60_000, h=[KEPT, "Surrogate-Key: article"])
+    with tempfile.TemporaryDirectory() as folder, Ruled("memory-mb 64\n", "--cache-dir", folder) as ruled:
+        get(stays)
+        old = get(t).body
+        origin.overrides[path] = {"h": [KEPT, "Surrogate-Key: article front"]}
+        restart()
+        r = get(t)
+        cached(r, "STALE", "after the first restart")
+        eq(r.body, old, "its body")
+        eventually(lambda: get(t).headers["x-cache"] == "HIT", "refresh")
+        assert get(t).body != old, "the refresh brought the same body"
+        ruled.reload("memory-mb 1\n", "clot: reloaded\n")
+        eq(purge_tag("front"), 0, "keys purged: the page is not in memory")
+        ruled.reload("memory-mb 64\n", "clot: reloaded\n")
+        restart()
+        cached(get(stays), "STALE", "a page without the tag")
+        cached(get(t), "MISS", "a page whose newest copy was purged")
 
 
 def advisor():
@@ -2689,6 +2835,12 @@ def advisor():
         fill("/advice/lang", "", body="<p>the page without it</p>")
         eq(advice(), {"suggestions": [{"rule": "drop-query utm_source", "matches": 4}]}, "names that made a difference")
         assert "visitor-" not in clot.said(), "a value in the log"
+    # 1 MB leaves a shard 16 KB: the cache takes none of these, so there is nothing to compare
+    with Ruled("", "--advisor", "on", "--memory-mb", "1"):
+        for v in "abcd":
+            fill("/advice/big", f"utm_source={v}", body="x" * 45_000)
+        eq(json.loads(admin("/stats", "GET").body)["objects"], 0, "objects")
+        eq(advice(), {"suggestions": []}, "answers too big to store")
 
 
 def dictionaries():
@@ -2872,6 +3024,8 @@ def main():
             ("refresh ahead: popular pages before they expire", refresh_ahead),
             ("memory: the same body of two variants is kept once", same_body_kept_once),
             ("purge by tag", purge_by_tag),
+            ("purge by tag: a page fetched right after", purge_by_tag_then_fill),
+            ("purge by tag: a page that left memory", purge_by_tag_out_of_memory),
             ("advisor: query names that change nothing", advisor),
             ("self-check: pages that visitors must not share", self_check),
             ("disk: pages are back after a crash", disk_after_a_crash),
@@ -2902,6 +3056,7 @@ def main():
             ("OPTIONS on a closed pooled connection is retried", options_on_a_closing_connection),
             *both,
             ("hot upgrade with clot-run and SIGUSR2", hot_upgrade),
+            ("clot-run goes on when its stderr breaks", upgrade_with_broken_stderr),
             ("SIGTERM stops the server", sigterm),
         ]
         secure_checks = [

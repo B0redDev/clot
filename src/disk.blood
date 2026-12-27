@@ -193,24 +193,21 @@ pub fn Disk.step(mut d: Disk, st: Store, hub: Hub, mut log: Log) needs { std.sys
         d.write(head, now, mut log)
         d.empty()
     }
-    // Taken before the changes: the pages these purge are written before them.
-    let tags = st.purged_tags()
     for n in 0..STORE_SHARDS {
         let changes = st.changes(n)
-        changes.drain_with { move c =>
-            let Change { key, object } = move c
+        for c in move changes {
+            let Change { key, object, tag } = move c
             match move object {
                 .Some(o) => {
                     o.with { x => o.with_body { body => disk_page(mut d.out, key.view_of(), x, body.view_of(), skew) } }
                     let_go_object(st.loose, o)
                     o.release()
                 },
-                .None => disk_purge(mut d.out, DISK_PURGE, key.view_of()),
+                .None => disk_purge(mut d.out, if tag { DISK_PURGE_TAG } else { DISK_PURGE }, key.view_of()),
             }
+            if d.out.len() >= DISK_PIECE { d.write(head, now, mut log) }
         }
-        if d.out.len() >= DISK_PIECE { d.write(head, now, mut log) }
     }
-    for t in tags { disk_purge(mut d.out, DISK_PURGE_TAG, t.view_of()) }
     d.write(head, now, mut log)
     let most = 2 * hub.live.with { l => l.s.max_bytes }
     while d.files.len() > 1 && d.bytes() > most {
@@ -346,7 +343,11 @@ priv fn disk_take(st: Store, r: [u8], now: u64, skew: i64) -> bool fails { BadPa
         st.forget(key)
         return false
     }
-    let .Some(o) = disk_object(r, mut at, now, skew)? else { return false }
+    let .Some(o) = disk_object(r, mut at, now, skew)? else {
+        // Past its time, but its tags still count for the older records of its key.
+        st.forget_tagged(key, disk_piece(r, mut at)?)
+        return false
+    }
     let page = Page.new(move o)
     let taken = st.restore(key, page)
     page.release()
@@ -382,28 +383,33 @@ priv fn disk_piece(d: [u8], mut at: u64) -> [u8] from { d } fails { BadPage } {
     d[from..at]
 }
 
-priv fn disk_str(d: [u8], mut at: u64) -> str fails { BadPage } {
-    let text: [u8] = disk_piece(d, mut at)?
+priv fn disk_str(text: [u8]) -> str fails { BadPage } {
     std.text.from_utf8_slice(text) catch { std.Malformed { .. } => fail BadPage {} }
 }
 
-/// `None`: past its time, or from a time that has yet to come.
+/// Reads a page record from right after its key. `None`: past its time, or from a time that has yet to come;
+/// `at` is then at its head, and nothing was built.
 priv fn disk_object(d: [u8], mut at: u64, now: u64, skew: i64) -> Option<Object> fails { BadPage } {
     let status = disk_number(d, mut at)?
     let times: [u64; 3] = [0; 3]
     for i in 0u64..3 { times[i] = std.num.max(disk_number(d, mut at)?.to_i64() - skew, 0).to_u64() }
-    if times[0] > now + 1_000 || std.num.max(times[1], times[2]) <= now { return .None }
-    let etag = disk_str(d, mut at)?
-    let last_modified = disk_str(d, mut at)?
-    let digest = disk_str(d, mut at)?
+    let past = times[0] > now + 1_000 || std.num.max(times[1], times[2]) <= now
+    let etag: [u8] = disk_piece(d, mut at)?
+    let last_modified: [u8] = disk_piece(d, mut at)?
+    let digest: [u8] = disk_piece(d, mut at)?
     let vary: Vec<VaryOn> = []
-    for _ in 0..disk_number(d, mut at)? { vary.push(VaryOn { name: disk_str(d, mut at)?, value: disk_str(d, mut at)? }) }
+    for _ in 0..disk_number(d, mut at)? {
+        let name: [u8] = disk_piece(d, mut at)?
+        let value: [u8] = disk_piece(d, mut at)?
+        if !past { vary.push(VaryOn { name: disk_str(name)?, value: disk_str(value)? }) }
+    }
+    if past { return .None }
     let head = std.bytes.Bytes.new()
     head.push_bytes(disk_piece(d, mut at)?)
     let body = std.bytes.Bytes.new()
     body.push_bytes(disk_piece(d, mut at)?)
     .Some(Object {
-        status: status.to_u16(), head, body, etag, last_modified, digest, vary,
+        status: status.to_u16(), head, body, etag: disk_str(etag)?, last_modified: disk_str(last_modified)?, digest: disk_str(digest)?, vary,
         born_ms: times[0], fresh_until_ms: 0, stale_until_ms: times[1], kept_until_ms: times[2], holds: Atomic.new<u64>(0),
     })
 }

@@ -176,8 +176,8 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
         },
     }
     let lock: Vec<std.sys.Fs.Lock> = Vec.new_linear()
-    // Behind an older Clot, `run_disk` waits until that lets go of the directory.
-    if !s.cache_dir.is_empty() && !main_lock(s.cache_dir, mut lock) && !upgrade.next {
+    // Behind an older Clot that has the directory, `run_disk` waits until that lets go of it.
+    if !s.cache_dir.is_empty() && !main_lock(s.cache_dir, mut lock) && !upgrade_held(upgrade.held, s.cache_dir) {
         std.sys.Stdio.eprintln("clot: another Clot uses ${s.cache_dir}")
         lock.drain_with { move x => x.release() }
         st.close()

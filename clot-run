@@ -25,12 +25,16 @@ GOODBYE = 10
 ENVIRONMENT = {
     name: value
     for name, value in os.environ.items()
-    if name not in ("CLOT_PLAN", "CLOT_SOCKETS", "CLOT_CONTROL", "CLOT_NEXT")
+    if name not in ("CLOT_PLAN", "CLOT_SOCKETS", "CLOT_CONTROL", "CLOT_HELD")
 }
 
 
 def say(text):
-    print(f"clot-run: {text}", file=sys.stderr, flush=True)
+    # Unbuffered: a line that cannot be written must not come back to fail a later flush, or the one at exit.
+    try:
+        os.write(2, f"clot-run: {text}\n".encode(errors="backslashreplace"))
+    except OSError:
+        pass  # Nobody can be told. The Clots go on all the same.
 
 
 class Failed(Exception):
@@ -47,6 +51,23 @@ def exit_status(code):
 def deaf_to_upgrades():
     # `systemctl kill` may send SIGUSR2 to the whole unit, not only to clot-run.
     signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+
+
+def held(pid):
+    """The lock files of `--cache-dir` that process has open: the next generation waits for no other."""
+    found = []
+    try:
+        for name in os.listdir(f"/proc/{pid}/fd"):
+            path = f"/proc/{pid}/fd/{name}"
+            try:
+                if os.readlink(path).endswith("/.pages.lock"):
+                    one = os.stat(path)
+                    found.append(f"{one.st_dev}:{one.st_ino}")
+            except OSError:
+                pass  # Closed since it was listed.
+    except OSError:
+        pass  # It is gone, and holds nothing.
+    return ",".join(found)
 
 
 def plan(command):
@@ -95,7 +116,7 @@ def open_sockets(line):
 
 
 class Clot:
-    def __init__(self, command, line, sockets, number):
+    def __init__(self, command, line, sockets, number, older=None):
         self.number = number
         self.deadline = time.monotonic() + PATIENCE
         # Clot writes "R" once it can serve, and accepts nothing before it reads "G". It reads "D" when it is to make
@@ -106,8 +127,8 @@ class Clot:
         environment = dict(
             ENVIRONMENT, CLOT_PLAN=line, CLOT_SOCKETS=",".join(map(str, passed)), CLOT_CONTROL=str(theirs.fileno())
         )
-        if number > 1:
-            environment["CLOT_NEXT"] = "1"
+        if older:
+            environment["CLOT_HELD"] = held(older.process.pid)
         try:
             self.process = subprocess.Popen(
                 command, env=environment, pass_fds=[*passed, theirs.fileno()], preexec_fn=deaf_to_upgrades
@@ -245,7 +266,7 @@ def run(command):
             try:
                 if plan(command) != line:
                     raise Failed("listen, tls-listen, admin or workers changed, which needs a restart")
-                coming = Clot(command, line, sockets, serving.number + 1)
+                coming = Clot(command, line, sockets, serving.number + 1, serving)
             except Failed as error:
                 say(f"upgrade failed: {error}; generation {serving.number} keeps serving")
 

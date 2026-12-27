@@ -28,6 +28,79 @@ test "tags: a purge takes the keys with that very tag, also from a running fetch
     }
 }
 
+test "tags: behind a page with a purged tag, no older copy of its key comes back from the disk" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\nAccept-Language: it\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let plain: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let plain_head = policy_test_head(plain)?
+        let st = store_test_open(100_000, "unused")?
+        let asked = asked_of(rx, head, policy_test_settings())
+        let me = Waiter { worker: 0, slot: 0, gen: 0 }
+        // Different `Vary` values, so that none of them replaces another.
+        let newer = tag_test_page("Vary: Accept-Language\r\n", rx, head)
+        let tagged = tag_test_page("Vary: Accept-Language\r\nSurrogate-Key: news\r\n", plain, plain_head)
+        let older = tag_test_page("", rx, head)
+        st.forget_tag("news")
+        // As the disk is read: newest first.
+        assert !st.restore("a", tagged)
+        assert !st.restore("a", older)
+        // What is newer than the tagged page stays.
+        assert st.restore("b", newer)
+        assert !st.restore("b", tagged)
+        assert !st.restore("b", older)
+        assert store_test_word(st.find("b", asked, rx, head, me, 0)) == "fresh"
+        // One past its time is never restored, but its tags count all the same.
+        tagged.with { o => st.forget_tagged("c", o.head.view_of()) }
+        assert !st.restore("c", older)
+        assert st.restore("d", older)
+        newer.release()
+        tagged.release()
+        older.release()
+        st.close()
+    }
+}
+
+test "tags: the log has a purged tag after the older pages and before what is fetched again" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 0)
+        let st = Store.open(Settings { listen: any, admin: any, workers: 1, cache_dir: "unused", ignored_cookies: [] })?
+        let asked = asked_of(rx, head, policy_test_settings())
+        let me = Waiter { worker: 0, slot: 0, gen: 0 }
+        let tagged = tag_test_page("Surrogate-Key: news\r\n", rx, head)
+        assert store_test_word(st.find("a", asked, rx, head, me, 0)) == "lead"
+        let _ = st.fill("a", tagged, 0)
+        // Gone from the cache, so the purge does not find it, but its page still waits for the log.
+        st.resize(0)
+        st.resize(1_073_741_824)
+        assert st.purge_tag("news") == 0
+        assert store_test_word(st.find("a", asked, rx, head, me, 0)) == "lead"
+        let _ = st.fill("a", tagged, 0)
+        let log: Vec<str> = []
+        for n in 0..STORE_SHARDS {
+            let changes = st.changes(n)
+            for c in move changes {
+                let Change { key, object, tag } = move c
+                let kind: str = match move object {
+                    .Some(o) => {
+                        let_go_object(st.loose, o)
+                        o.release()
+                        "page"
+                    },
+                    .None => if tag { "tag" } else { "none" },
+                }
+                let name = key.to_str() ?? ""
+                log.push("$kind $name")
+            }
+        }
+        assert std.text.join(log, ",") == "page a,tag news,page a"
+        tagged.release()
+        st.close()
+    }
+}
+
 priv fn tag_test_page(fields: str, rx: str, head: http.RequestHead) -> Page {
     Page.new(object_of(200, fields, policy_test_bytes("x"), .Some(1), .Some(Life { ttl_ms: 100, grace_ms: 0, age_ms: 0 }), rx, head, 0))
 }

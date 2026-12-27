@@ -139,7 +139,7 @@ priv fn store_test_object(status: u16, variant: str, body: u64, now_ms: u64, gzi
 
 priv fn store_test_fill(st: Store, key: str, status: u16, variant: str = "", body: u64 = 10, now_ms: u64 = 0, gzip: bool = false) -> Vec<Waiter> {
     let object = store_test_object(status, variant, body, now_ms, gzip)
-    let waiters = st.fill(key, object, now_ms)
+    let (waiters, _) = st.fill(key, object, now_ms)
     object.release()
     waiters
 }
@@ -536,9 +536,9 @@ priv fn store_test_ahead(st: Store, rx: str, head: http.RequestHead, now_ms: u64
     store_test_word(st.find("k", asked, rx, head, Waiter { worker: 0, slot: 0, gen: 0 }, now_ms, ahead_ms))
 }
 
-/// Fills "k" with a page fresh for `ttl_ms` from `now_ms`.
-priv fn store_test_ahead_fill(st: Store, rx: str, head: http.RequestHead, now_ms: u64, ttl_ms: u64) {
-    let life = Life { ttl_ms, grace_ms: 0, age_ms: 0 }
+/// Fills "k" at `now_ms` with a page fresh for `ttl_ms`, `age_ms` of which had passed when it came.
+priv fn store_test_ahead_fill(st: Store, rx: str, head: http.RequestHead, now_ms: u64, ttl_ms: u64, age_ms: u64 = 0) {
+    let life = Life { ttl_ms, grace_ms: 0, age_ms }
     let page = Page.new(object_of(200, "", policy_test_bytes("old"), .Some(3), .Some(life), rx, head, now_ms))
     let _ = st.fill("k", page, now_ms)
     page.release()
@@ -564,6 +564,28 @@ test "store: a popular page is refreshed once before its time, again only after 
         assert store_test_ahead(st, rx, head, 17_200, 2_000) == "fresh"
         assert store_test_ahead(st, rx, head, 17_201, 2_000) == "fresh"
         assert store_test_ahead(st, rx, head, 17_202, 2_000) == "fresh and lead"
+        st.close()
+    }
+}
+
+test "store: a page that came old is refreshed ahead only past half of what it had left" {
+    provide { std.sys.Random.Fixed } {
+        let rx: str = "GET /k HTTP/1.1\r\nHost: a\r\n\r\n"
+        let head = policy_test_head(rx)?
+        let st = store_test_open(100_000)?
+        assert store_test_ahead(st, rx, head, 100_000, 10_000) == "lead"
+        // `max-age=60` with `Age: 50`: 10 s left, so only the last 5 count, however popular.
+        store_test_ahead_fill(st, rx, head, 100_000, 60_000, 50_000)
+        for now_ms in [100_000u64, 100_001, 100_002, 100_003, 104_999] {
+            assert store_test_ahead(st, rx, head, now_ms, 10_000) == "fresh"
+        }
+        assert store_test_ahead(st, rx, head, 105_000, 10_000) == "fresh and lead"
+        // The origin sends one just as old: the same wait again.
+        store_test_ahead_fill(st, rx, head, 105_100, 60_000, 50_000)
+        for now_ms in [105_100u64, 105_101, 105_102, 110_099] {
+            assert store_test_ahead(st, rx, head, now_ms, 10_000) == "fresh"
+        }
+        assert store_test_ahead(st, rx, head, 110_100, 10_000) == "fresh and lead"
         st.close()
     }
 }

@@ -68,6 +68,8 @@ pub struct Object {
     pub stale_until_ms: u64
     /// Until then it may still stand in for a site that fails, if that is later.
     pub kept_until_ms: u64 = 0
+    /// When it came from the origin; `born_ms` is earlier by the `Age` it came with. For `--refresh-ahead`.
+    pub arrived_ms: u64 = 0
     /// What browsers call it when they have it as a dictionary, or empty.
     pub digest: str = ""
     /// Who keeps it in memory: see `hold_object`.
