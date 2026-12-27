@@ -2042,17 +2042,20 @@ def early_hints():
         # curl -v tells of each head as it arrives; unbuffered, so that communicate() misses nothing
         with subprocess.Popen(curl_line("-v", "-i", h2_url(hinted(path))), bufsize=0, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as asking:
-            early = []
+            said = b""
+            # not every curl ends a 1xx head with a blank line: its last field is what to wait for
             for line in asking.stderr:
-                if line.startswith(b"< "):
-                    early.append(line[2:].strip())
-                    if not early[-1]:
-                        break
-            eq(early, [b"HTTP/2 103", f"link: {EARLY}".encode(), b""], "HTTP/2: early head")
+                said += line
+                if line.strip() == f"< link: {EARLY}".encode():
+                    break
             origin.release(path)
             out, err = asking.communicate()
         eq(asking.returncode, 0, "curl")
-        assert b"set-cookie:" not in out + err and b"x-cache: MISS" in out, out
+        said += err
+        heads = [line[2:].strip() for line in said.splitlines() if line.startswith(b"< ")]
+        early = [line for line in heads[:heads.index(b"HTTP/2 200")] if line]
+        eq(early, [b"HTTP/2 103", f"link: {EARLY}".encode()], "HTTP/2: early head")
+        assert b"set-cookie:" not in out + said and b"x-cache: MISS" in out, out
         assert out.endswith(f"\r\n\r\n{path} 1\n".encode()), out
         r = h2(hinted(path))
         cached(r, "HIT", "HTTP/2: stored")
