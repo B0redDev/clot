@@ -161,3 +161,13 @@ test "rules: a wrong line is told by its number" {
     for wire in ["Host", "Content-Length", "Connection"] { assert rules_test_wrong("unset $wire").contains("belongs to the connection") }
     for bad in ["\" a\"", "\"\"", "è"] { assert rules_test_wrong("set X-A $bad").ends_with("plain text") }
 }
+
+test "rules: a visitor cannot hide from the cache a header that the rules set" {
+    let rules: str = "if cookie member* then set X-Plus yes"
+    let (plus, _) = rules_test_apply(rules, policy_test_get("Cookie: member=1\r\nConnection: X-Plus\r\n"))?
+    let (fake, _) = rules_test_apply(rules, policy_test_get("Connection: X-Plus\r\nX-Plus: yes\r\n"))?
+    let theirs = policy_test_object(plus, 200, "Vary: X-Plus\r\n", "x", policy_test_minute())?
+    let common = policy_test_object(policy_test_get(""), 200, "Vary: X-Plus\r\n", "x", policy_test_minute())?
+    assert policy_test_matches(theirs, plus)? && !policy_test_matches(common, plus)?
+    assert policy_test_matches(common, fake)? && !policy_test_matches(theirs, fake)?
+}

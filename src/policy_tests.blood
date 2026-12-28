@@ -282,6 +282,22 @@ test "policy: what the origin was not sent does not split variants" {
         "Vary: Cookie, X-Lang\r\n", "x", policy_test_minute())?
     assert policy_test_matches(o, policy_test_get("Cookie: _ga=2\r\n"))?
     assert !policy_test_matches(o, policy_test_get("X-Lang: fr\r\n"))?
+    assert policy_test_matches(o, policy_test_get("Connection: close, x-lang\r\nX-Lang: it\r\n"))?
+    assert !policy_test_matches(o, policy_test_get("Connection: close\r\nX-Lang: it\r\n"))?
+    let spoken = policy_test_object(policy_test_get("X-Lang: fr\r\n"), 200, "Vary: X-Lang\r\n", "x", policy_test_minute())?
+    assert !policy_test_matches(spoken, policy_test_get("Connection: X-Lang\r\nX-Lang: it\r\n"))?
+}
+
+test "policy: what a request keeps to its connection does not keep it from its own page" {
+    for (lines, vary) in [
+        ("Cookie:\r\nCookie:aaaa\r\nConnection:X-Set\r\nX-Set:a\r\n", "X-Set"),
+        ("Connection: X-Forwarded-Proto\r\nX-Forwarded-Proto: http\r\n", "X-Forwarded-Proto"),
+        ("TE: trailers\r\nConnection: TE\r\n", "TE"),
+        ("Connection: Accept-Encoding\r\nAccept-Encoding: gzip\r\n", "Accept-Encoding"),
+    ] {
+        let rx = policy_test_get(lines)
+        assert policy_test_matches(policy_test_object(rx, 200, "Vary: $vary\r\n", "x", policy_test_minute())?, rx)?
+    }
 }
 
 test "policy: stored answers vary on X-Forwarded-Proto without being told" {
@@ -293,6 +309,7 @@ test "policy: stored answers vary on X-Forwarded-Proto without being told" {
     let stripped = policy_test_object(policy_test_get("Connection: X-Forwarded-Proto\r\nX-Forwarded-Proto: https\r\n"),
         301, "", "x", policy_test_minute())?
     assert policy_test_matches(stripped, policy_test_get(""))?
+    assert policy_test_matches(stripped, policy_test_get("Connection: X-Forwarded-Proto\r\nX-Forwarded-Proto: https\r\n"))?
     assert !policy_test_matches(stripped, policy_test_get("X-Forwarded-Proto: https\r\n"))?
 }
 

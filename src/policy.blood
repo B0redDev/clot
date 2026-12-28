@@ -267,14 +267,23 @@ pub fn vary_matches(vary: Vec<VaryOn>, asked: Asked, rx: [u8], head: http.Reques
     for v in vary {
         if v.name == "accept-encoding" {
             if asked.gzip == v.value.is_empty() { return false }
-        } else if v.name == "x-forwarded-proto" && !(asked.scheme is .Other) {
-            // As `policy_vary_value` records them.
-            if v.value != (match asked.scheme { .Http => "http\n", .Https => "https\n", _ => "" }) { return false }
-        } else if !policy_vary_same(rx, head, v.name, v.value) {
-            return false
+            continue
         }
+        let same = if v.name == "x-forwarded-proto" && !(asked.scheme is .Other) {
+            // As `policy_vary_value` records them.
+            v.value == (match asked.scheme { .Http => "http\n", .Https => "https\n", _ => "" })
+        } else {
+            policy_vary_same(rx, head, v.name, v.value)
+        }
+        if !same && !(v.value.is_empty() && policy_unsent(rx, head, v.name)) { return false }
     }
     true
+}
+
+/// Whether the origin is not sent header `name` of this request, and so answers it as if it were absent.
+priv fn policy_unsent(rx: [u8], head: http.RequestHead, name: str) -> bool {
+    let from: u64 = head.headers.off.to_u64()
+    policy_hop(rx, policy_connections(rx, from, from + head.headers.len.to_u64()), name)
 }
 
 pub fn not_modified(o: Object, rx: [u8], head: http.RequestHead) -> bool {
