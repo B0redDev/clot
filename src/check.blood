@@ -98,6 +98,11 @@ priv fn check_page(hub: Hub, at: std.sys.SocketAddr, p: Probe) -> CheckResult ne
         p.object.with_body { body => check_seen(o.status, o.head.view_of(), body.view_of()) }
     }
     let .Some(old) = kept else { return .Failed }
+    // One of a few banners can come several times in a row.
+    for _ in 1..CHECK_ROUNDS {
+        if old.status != shared.status || !check_lacks(old.any, shared.every) { break }
+        if !shared.add(check_ask(hub, at, p.shared.view_of()) ?? return .Failed) { return .Failed }
+    }
     if old.status != shared.status || check_lacks(old.any, shared.every) { .Outdated } else { .Same }
 }
 

@@ -2712,6 +2712,7 @@ def self_check():
         eq(look("/check/each", [COOKIE], size=300), ["same"], "a page that is another each time")
         for n in range(3):
             eq(look(f"/check/few/{n}", [COOKIE], page=noisy + "<u>{few}</u>"), ["same"], "a page with one of a few banners")
+        eq(look("/check/streak", [COOKIE], page="<p>a page</p><u>{streak}</u>"), ["same"], "a page with the same banner several times")
         eq(clot.said(), "", "lines about pages that are right")
         eq(look("/check/mine", ["Cookie: session=secret; a=1"], page=noisy + "<p>hello {cookie}"), ["personal"], "a page with a name")
         said = clot.said()

@@ -128,7 +128,9 @@ class Origin:
                 payload = base64.b64decode(param("page64"))
             elif param("page"):
                 payload = param("page").replace("{cookie}", headers.get("cookie", "nobody")).replace("{n}", str(n))
-                payload = payload.replace("{any}", str(random.random())).replace("{few}", f"banner {random.randrange(4)}").encode()
+                payload = payload.replace("{any}", str(random.random())).replace("{few}", f"banner {random.randrange(4)}")
+                # one banner, then another three times in a row, then a third
+                payload = payload.replace("{streak}", f"banner {(n > 1) + (n > 4)}").encode()
             else:
                 line = f"{url.path} {n}\n".encode()
                 size = int(param("size", len(line)))

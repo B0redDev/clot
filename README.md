@@ -178,7 +178,7 @@ The pages of a site share most of their HTML. With `--dictionary-mb 64` a browse
 
 ### Let it check itself
 
-A cache with a wrong rule shows one visitor the page of another, and nothing fails. With `--self-check 10s` Clot takes a page it has just served, at most one every 10 seconds, and asks your site for it twice more: as that visitor asked, with all the cookies and parameters, and as Clot asks for everybody. If your site makes a difference that the cache doesn't, you read:
+A cache with a wrong rule shows one visitor the page of another, and nothing fails. With `--self-check 10s` Clot takes a page it has just served, at most one every 10 seconds, and asks your site for it again: as that visitor asked, with all the cookies and parameters, and as Clot asks for everybody. That takes three requests, and some more when the answers differ, since a page can change by itself, with a token or one of a few banners. If your site makes a difference that the cache doesn't, you read:
 
 ```
 clot: self-check: the site has another example.com/news for a visitor with the cookies session than the one everybody gets
