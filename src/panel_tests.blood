@@ -87,12 +87,12 @@ test "panel: an outage is told as a part of the time on the screen" {
     panel_test_errors(mut h, mut t, mut at_s, 601, 1, 0, 1)
     let g = terminal.new_grid(120, 36)
     panel_overview(h, mut g)
-    assert panel_test_rows(g).contains("Site down 3m 00s of the last 3m 00s")
+    assert panel_test_rows(g).contains("Site out 3m 00s of the last 3m 00s")
     panel_test_errors(mut h, mut t, mut at_s, 60, 0, 1, 0)
     terminal.clear(mut g)
     panel_overview(h, mut g)
     let after = panel_test_rows(g)
-    assert after.contains("Site up") && after.contains("Site down 2m 00s of the last 3m 00s")
+    assert after.contains("Site up") && after.contains("Site out 2m 00s of the last 3m 00s")
 }
 
 test "panel: a restart makes no moment, a silence an empty one, and the oldest go" {

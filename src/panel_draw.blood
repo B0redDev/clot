@@ -68,7 +68,7 @@ pub fn panel_overview(h: History, mut g: terminal.Grid) {
     let below = Pane { x: left, y: end - g.rows / 4 - 1, w: width, h: g.rows / 4 }
     if roomy {
         panel_past(mut g, below, samples, peak)
-        if out > 0 { panel_text_end(mut g, right, end, "━  Site down ${panel_age(out)} of the last ${panel_age(samples.len())}", panel_ink(panel_color(1))) }
+        if out > 0 { panel_text_end(mut g, right, end, "━  Site out ${panel_age(out)} of the last ${panel_age(samples.len())}", panel_ink(panel_color(1))) }
     }
     if !m.answered {
         panel_text(mut g, left, if roomy { below.y / 2 } else { g.rows / 2 }, "Clot does not answer", panel_bold(PANEL_RED))

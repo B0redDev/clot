@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -1445,6 +1446,7 @@ def panel():
                 shown.shows("Visitors")
                 clot.stop()
                 shown.shows("does not answer")
+                shown.seen = ""
                 clot.start()
                 shown.shows("Visitors")
                 token.write_text("a new one, just as long")
@@ -1453,6 +1455,32 @@ def panel():
                 shown.ends(2)
             finally:
                 shown.close()
+
+
+def panel_and_a_trickle():
+    """A byte now and then must not keep the panel from its keys."""
+    with socket.create_server(("127.0.0.1", 0)) as slow:
+        def drip():
+            while True:
+                try:
+                    peer, _ = slow.accept()
+                    with peer:
+                        while True:
+                            peer.sendall(b"H")
+                            time.sleep(0.2)
+                except OSError:
+                    if slow.fileno() < 0:
+                        return
+        threading.Thread(target=drip, daemon=True).start()
+        shown = Panel(f"127.0.0.1:{slow.getsockname()[1]}")
+        try:
+            shown.shows("does not answer")
+            shown.press(b"q")
+            shown.ends(0)
+        finally:
+            shown.close()
+    run = subprocess.run([BIN, "panel", "\x1b[2J"], capture_output=True, text=True, timeout=5)
+    assert run.returncode == 2 and "\x1b" not in run.stderr, run
 
 
 def flags_win():
@@ -3122,6 +3150,7 @@ def main():
             ("disk: at most twice the memory", disk_stays_small),
             ("a token for the admin port", admin_token),
             ("clot panel shows what happens and leaves the terminal as it was", panel),
+            ("clot panel: a trickle, and an address that is not one", panel_and_a_trickle),
             ("the site learns the client's address", client_address),
             ("a request with many headers", many_headers),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],

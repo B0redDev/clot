@@ -5,9 +5,8 @@ priv const PANEL_USAGE: str = "usage: clot panel [ADMIN_IP:PORT] [--admin-token-
 /// As `--admin` is by default.
 priv const PANEL_ADMIN: str = "127.0.0.1:6082"
 priv const PANEL_SECOND: u64 = 1_000_000_000
-priv const PANEL_DIAL: std.os.Timespec = std.os.Timespec { sec: 0, nsec: 500_000_000 }
-/// How long Clot may stay silent before that is what the panel shows.
-priv const PANEL_PATIENCE_MS: i32 = 800
+/// How long a reading may take, from the connection to the last byte: less than the time to the next.
+priv const PANEL_PATIENCE: u64 = 800_000_000
 /// Many times what `/metrics` is.
 priv const PANEL_ANSWER: u64 = 262_144
 
@@ -26,7 +25,7 @@ pub fn panel_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     }
     let wrong = try { panel_run(args)? } catch { BadFlag { text } => text }
     if wrong.is_empty() { return 0 }
-    std.sys.Stdio.eprintln("clot: $wrong")
+    std.sys.Stdio.eprintln("clot: ${terminal.sanitize(wrong)}")
     2
 }
 
@@ -86,7 +85,7 @@ priv fn panel_run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sy
         let now = std.sys.Clock.now()
         if now >= due {
             if panel_ask_into(mut h, admin, token) is .Some(wrong) { return wrong }
-            // After a slow answer the next reading waits too: two at once would make a moment of nothing.
+            // A machine that slept does not catch up.
             due = std.num.max(due + PANEL_SECOND, now + PANEL_SECOND / 2)
         }
     }
@@ -102,16 +101,18 @@ priv fn panel_ask_into(mut h: History, admin: std.sys.SocketAddr, token: str) ->
     .None
 }
 
-priv fn panel_ask(admin: std.sys.SocketAddr, token: str) -> Told needs { std.sys.Net, std.os.Libc } {
+priv fn panel_ask(admin: std.sys.SocketAddr, token: str) -> Told needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + PANEL_PATIENCE
     try {
-        let raw = std.os.into_raw(move std.sys.Net.connect(admin, .Some(PANEL_DIAL))?)
+        let raw = std.os.into_raw(move std.sys.Net.connect(admin, .Some(std.os.Timespec { sec: 0, nsec: PANEL_PATIENCE.to_i64() }))?)
         let fd = std.os.from_raw(raw)
         defer std.sys.Net.close_quiet(move fd)
         let shown = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
         std.sys.Net.send(fd, "GET /metrics HTTP/1.1\r\nHost: ${admin.text()}\r\n${shown}Connection: close\r\n\r\n")?
         let got = std.bytes.Bytes.new()
         loop {
-            if got.len() > PANEL_ANSWER || std.os.term_poll(raw, std.os.POLLIN, PANEL_PATIENCE_MS) <= 0 { return .Nothing }
+            let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+            if left == 0 || got.len() > PANEL_ANSWER || std.os.term_poll(raw, std.os.POLLIN, left.to_i32()) <= 0 { return .Nothing }
             if std.sys.Net.recv(fd, mut got)? == 0 { break }
         }
         panel_told(std.text.from_utf8_lossy(got))
