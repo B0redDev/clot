@@ -66,10 +66,13 @@ priv fn main_descriptors() -> u64 needs { MainSystem } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets, LogPipe, MainSystem } {
-        main_heap()
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "panel" {
+            return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup } { panel_main(args) }
+        }
+        main_heap()
         if args.contains("--help") || args.contains("-h") {
-            std.sys.Stdio.write_out("$MAIN_USAGE\n") ?? ()
+            std.sys.Stdio.write_out("$MAIN_USAGE\n$PANEL_USAGE\n") ?? ()
             return 0
         }
         if args.contains("--version") {

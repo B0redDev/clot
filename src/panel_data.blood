@@ -1,0 +1,223 @@
+/// What `clot panel` knows: readings of `/metrics` turned into what happened in each second.
+namespace clot
+
+priv const PANEL_CODES: [str; 6] = ["cut", "1xx", "2xx", "3xx", "4xx", "5xx"]
+/// Ten minutes.
+priv const PANEL_KEPT: u64 = 600
+
+/// Counters since Clot started. Each bucket holds what the smaller ones do, too.
+priv struct Counters {
+    at_ns: u64
+    requests: [u64; 4]
+    answers: [u64; 6]
+    times: [[u64; 13]; 4]
+    origin: [u64; 13]
+    errors: u64
+    evicted: u64
+    started_s: u64
+    now: Gauges
+}
+
+/// What Clot has at a moment.
+@derive(Copy)
+pub struct Gauges {
+    pub clients: u64 = 0
+    pub fetches: u64 = 0
+    pub objects: u64 = 0
+    pub bytes: u64 = 0
+    pub max_bytes: u64 = 0
+    pub origins: u64 = 0
+    pub origins_down: u64 = 0
+}
+
+/// What happened between two readings, per second. All zero when Clot did not answer.
+pub struct Moment {
+    pub answered: bool = false
+    /// By source, in the order of [[STATS_SOURCES]].
+    pub requests: [f64; 4] = [0.0; 4]
+    /// Answers with a status of 2xx or 3xx, and of 5xx.
+    pub good: f64 = 0.0
+    pub failed: f64 = 0.0
+    /// What went wrong with the site.
+    pub errors: f64 = 0.0
+    pub evicted: f64 = 0.0
+    /// How many answers took up to each of [[STATS_LIMITS]], and longer: to visitors, and from the site.
+    pub times: [u64; 13] = [0; 13]
+    pub origin: [u64; 13] = [0; 13]
+    pub now: Gauges = Gauges {}
+}
+
+pub struct History {
+    /// Oldest first, one a second.
+    pub moments: Vec<Moment>
+    pub version: str
+    /// The address asked.
+    pub place: str
+    priv last: Option<Counters>
+}
+
+pub fn Moment.total(m: Moment) -> f64 { m.requests[0] + m.requests[1] + m.requests[2] + m.requests[3] }
+
+/// Whether no address of the site answers. The checks take seconds to tell, and there may be none: requests that
+/// all went wrong tell at once.
+pub fn Moment.site_down(m: Moment) -> bool {
+    if m.now.origins > 0 && m.now.origins_down == m.now.origins { return true }
+    if m.errors == 0.0 { return false }
+    for n in m.origin { if n > 0 { return false } }
+    true
+}
+
+pub fn History.new(place: str) -> History { History { moments: [], version: "", place: place.clone(), last: .None } }
+
+/// The last `n` moments, or as many as there are.
+pub fn History.recent(h: History, n: u64) -> [Moment] { h.moments[h.moments.len().saturating_sub(n)..] }
+
+/// Adds a reading of `/metrics`. `at_ns` comes from a clock that never goes back.
+pub fn History.add(mut h: History, text: str, at_ns: u64) {
+    let new = panel_read(text, at_ns, mut h.version)
+    if h.last is .Some(old) {
+        // After a restart the counters begin again.
+        if new.at_ns > old.at_ns && new.started_s == old.started_s { h.push(panel_between(old, new)) }
+    }
+    h.last = .Some(new)
+}
+
+/// Clot did not answer.
+pub fn History.add_silence(mut h: History) { h.push(Moment {}) }
+
+priv fn History.push(mut h: History, move m: Moment) {
+    if h.moments.len() >= PANEL_KEPT { let _ = h.moments.remove(0) ?? Moment {} }
+    h.moments.push(m)
+}
+
+priv fn panel_between(old: Counters, new: Counters) -> Moment {
+    let seconds = (new.at_ns - old.at_ns).to_f64() / 1e9
+    let m = Moment { answered: true, now: new.now }
+    for i in 0u64..4 {
+        m.requests[i] = panel_rate(old.requests[i], new.requests[i], seconds)
+        panel_buckets(mut m.times, old.times[i], new.times[i])
+    }
+    panel_buckets(mut m.origin, old.origin, new.origin)
+    m.good = panel_rate(old.answers[2] + old.answers[3], new.answers[2] + new.answers[3], seconds)
+    m.failed = panel_rate(old.answers[5], new.answers[5], seconds)
+    m.errors = panel_rate(old.errors, new.errors, seconds)
+    m.evicted = panel_rate(old.evicted, new.evicted, seconds)
+    m
+}
+
+priv fn panel_rate(old: u64, new: u64, seconds: f64) -> f64 { new.saturating_sub(old).to_f64() / seconds }
+
+/// Adds to `out` what each bucket got between `old` and `new`, without what the smaller ones got.
+priv fn panel_buckets(mut out: [u64; 13], old: [u64; 13], new: [u64; 13]) {
+    let smaller: u64 = 0
+    for i in 0u64..13 {
+        let grown = new[i].saturating_sub(old[i])
+        out[i] += grown.saturating_sub(smaller)
+        smaller = grown
+    }
+}
+
+priv fn panel_read(text: str, at_ns: u64, mut version: str) -> Counters {
+    let r = Counters {
+        at_ns, requests: [0; 4], answers: [0; 6], times: [[0; 13]; 4], origin: [0; 13], errors: 0, evicted: 0,
+        started_s: 0, now: Gauges {},
+    }
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        // The values Clot writes are whole numbers, but for the sums of times, which the panel has no use for.
+        let space = line.find(" ") ?? continue
+        let n = std.num.parse_u64(line[space + 1..]) ?? continue
+        let key = line[..space].clone()
+        let name = key[..key.find("{") ?? key.len()].clone()
+        match name {
+            "clot_requests_total" => if panel_place(STATS_SOURCES, panel_label(key, "cache")) is .Some(i) { r.requests[i] = n }
+            "clot_answers_total" => if panel_place(PANEL_CODES, panel_label(key, "code")) is .Some(i) { r.answers[i] = n }
+            "clot_request_seconds_bucket" => if panel_place(STATS_SOURCES, panel_label(key, "cache")) is .Some(i) {
+                r.times[i][panel_place(STATS_SECONDS, panel_label(key, "le")) ?? 12] = n
+            }
+            "clot_origin_seconds_bucket" => { r.origin[panel_place(STATS_SECONDS, panel_label(key, "le")) ?? 12] = n }
+            "clot_errors_total" => { r.errors = n }
+            "clot_cache_evicted_total" => { r.evicted = n }
+            "clot_start_time_seconds" => { r.started_s = n }
+            "clot_clients" => { r.now.clients = n }
+            "clot_fetches" => { r.now.fetches = n }
+            "clot_cache_objects" => { r.now.objects = n }
+            "clot_cache_bytes" => { r.now.bytes = n }
+            "clot_cache_limit_bytes" => { r.now.max_bytes = n }
+            "clot_origins" => { r.now.origins = n }
+            "clot_origins_down" => { r.now.origins_down = n }
+            "clot_info" => { version = terminal.sanitize(panel_label(key, "version")) }
+            _ => {}
+        }
+    }
+    r
+}
+
+/// The value of `name` in `metric{name="value"}`, empty without it.
+priv fn panel_label(key: str, name: str) -> str {
+    let before = "$name=\""
+    let at = (key.find(before) ?? return "") + before.len()
+    key[at..key.find_from("\"", at) ?? key.len()].clone()
+}
+
+priv fn panel_place(names: [str], wanted: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+/// `940`, `12.4k`, `3.1M`.
+priv fn panel_count(n: f64) -> str {
+    if n >= 999_950.0 { "${panel_tenths(n / 1e6)}M" } else if n >= 9_999.5 { "${panel_tenths(n / 1e3)}k" } else { "${(n + 0.5).to_u64()}" }
+}
+
+/// `940/s`, and `<1/s` for what would look like none.
+priv fn panel_per_second(n: f64) -> str { if n > 0.0 && n < 0.5 { "<1/s" } else { "${panel_count(n)}/s" } }
+
+/// `820 B`, `14.2 kB`, `1.3 GB`.
+priv fn panel_size(bytes: u64) -> str {
+    let n = bytes.to_f64()
+    if n >= 1e9 { "${panel_tenths(n / 1e9)} GB" } else if n >= 1e6 { "${panel_tenths(n / 1e6)} MB" } else if n >= 1e3 { "${panel_tenths(n / 1e3)} kB" } else { "$bytes B" }
+}
+
+/// `38 ms`, `2.5 s`, `10 s`.
+priv fn panel_wait(ms: u64) -> str {
+    if ms < 1000 { "$ms ms" } else if ms % 1000 == 0 { "${ms / 1000} s" } else { "${panel_tenths(ms.to_f64() / 1000.0)} s" }
+}
+
+/// `42s`, `7m 05s`.
+priv fn panel_age(s: u64) -> str {
+    if s < 60 { "${s}s" } else { "${s / 60}m ${if s % 60 < 10 { "0" } else { "" }}${s % 60}s" }
+}
+
+priv fn panel_tenths(x: f64) -> str {
+    let n = (x * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+/// The limit that 95 of 100 answers stayed under, as the buckets know it.
+priv fn panel_p95(counts: [u64; 13]) -> str {
+    let total: u64 = 0
+    for n in counts { total += n }
+    if total == 0 { return "No answers" }
+    let seen: u64 = 0
+    for i in 0u64..12 {
+        seen += counts[i]
+        if seen >= total - total / 20 { return "p95 ≤${panel_wait(STATS_LIMITS[i])}" }
+    }
+    "p95 >${panel_wait(STATS_LIMITS[11])}"
+}
+
+priv fn panel_from_memory(m: Moment) -> str {
+    let total = m.total()
+    if total <= 0.0 { "No requests" } else { "${panel_tenths((m.requests[0] + m.requests[1]) / total * 100.0)}% from memory" }
+}
+
+priv fn panel_site(m: Moment) -> str {
+    if m.site_down() { "Site down" } else if m.now.origins_down > 0 { "${m.now.origins_down} of ${m.now.origins} down" } else { "Site up" }
+}
+
+priv fn panel_site_style(m: Moment) -> terminal.Style {
+    panel_bold(if m.site_down() || m.now.origins_down > 0 { panel_color(1) } else { .Default })
+}
