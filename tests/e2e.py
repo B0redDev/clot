@@ -10,9 +10,11 @@ import gzip
 import hashlib
 import json
 import os
+import pty
 import random
 import re
 import resource
+import select
 import shlex
 import signal
 import socket
@@ -21,6 +23,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -1373,6 +1377,110 @@ def admin_token():
             run = subprocess.run(clot.args, capture_output=True, text=True, timeout=5)
             assert run.returncode == 2 and "at least 16" in run.stderr and "short" not in run.stderr, run
             assert "horse" not in clot.said(), "a token in the log"
+
+
+class Panel:
+    """`clot panel` in a terminal of its own."""
+
+    def __init__(self, *args):
+        self.tty, self.inner = pty.openpty()
+        fcntl.ioctl(self.inner, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+        self.before = termios.tcgetattr(self.inner)
+        self.proc = subprocess.Popen([BIN, "panel", *args], stdin=self.inner, stdout=self.inner, stderr=self.inner,
+                                     env={**os.environ, "TERM": "xterm-256color"})
+        self.seen = ""
+
+    def shows(self, text, seconds=6):
+        deadline = time.monotonic() + seconds
+        while text not in self.seen:
+            left = deadline - time.monotonic()
+            assert left > 0, f"no {text!r} in {self.seen[-600:]!r}"
+            if select.select([self.tty], [], [], left)[0]:
+                # without what moves the cursor and colors the text
+                self.seen += re.sub(r"\x1b(\[[0-9;?<>=]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\\\)|[@-Z\\\\^_])", "", os.read(self.tty, 65536).decode(errors="replace"))
+
+    def press(self, keys):
+        self.seen = ""
+        os.write(self.tty, keys)
+
+    def ends(self, code):
+        eq(self.proc.wait(5), code, "exit status of the panel")
+        eq(termios.tcgetattr(self.inner), self.before, "the terminal after the panel")
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+        os.close(self.tty)
+        os.close(self.inner)
+
+
+def panel():
+    with tempfile.TemporaryDirectory() as folder:
+        token, other = Path(folder, "token"), Path(folder, "other")
+        token.write_text("correct horse battery\n")
+        other.write_text("another one, just as long")
+        with Ruled(f"admin-token-file {token}\n"):
+            get(url("/panel", h=FRESH))
+            place = f"127.0.0.1:{clot.admin}"
+            for args, wrong in (([], "add --admin-token-file"), (["--admin-token-file", other], "another token")):
+                run = subprocess.run([BIN, "panel", place, *args], capture_output=True, text=True, timeout=5)
+                assert run.returncode == 2 and wrong in run.stderr and "just as long" not in run.stderr, run
+            run = subprocess.run([BIN, "panel", place, "--admin-token-file", token], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+            assert run.returncode == 2 and "needs a terminal" in run.stderr, run
+            run = subprocess.run([BIN, "panel", f"127.0.0.1:{clot.port}"], capture_output=True, text=True, timeout=5)
+            assert run.returncode == 2 and "not the --admin address" in run.stderr, run
+            for leave in (b"q", b"\x03"):
+                shown = Panel("--admin-token-file", token, place)
+                try:
+                    shown.shows("Visitors")
+                    shown.press(b"\t")
+                    shown.shows("Awaiting site")
+                    shown.press(b"\t")
+                    shown.shows("connected")
+                    shown.press(leave)
+                    shown.ends(0)
+                finally:
+                    shown.close()
+            shown = Panel(place, "--admin-token-file", token)
+            try:
+                shown.shows("Visitors")
+                clot.stop()
+                shown.shows("does not answer")
+                shown.seen = ""
+                clot.start()
+                shown.shows("Visitors")
+                token.write_text("a new one, just as long")
+                clot.proc.send_signal(signal.SIGHUP)
+                shown.shows("another token")
+                shown.ends(2)
+            finally:
+                shown.close()
+
+
+def panel_and_a_trickle():
+    """A byte now and then must not keep the panel from its keys."""
+    with socket.create_server(("127.0.0.1", 0)) as slow:
+        def drip():
+            while True:
+                try:
+                    peer, _ = slow.accept()
+                    with peer:
+                        while True:
+                            peer.sendall(b"H")
+                            time.sleep(0.2)
+                except OSError:
+                    if slow.fileno() < 0:
+                        return
+        threading.Thread(target=drip, daemon=True).start()
+        shown = Panel(f"127.0.0.1:{slow.getsockname()[1]}")
+        try:
+            shown.shows("does not answer")
+            shown.press(b"q")
+            shown.ends(0)
+        finally:
+            shown.close()
+    run = subprocess.run([BIN, "panel", "\x1b[2J"], capture_output=True, text=True, timeout=5)
+    assert run.returncode == 2 and "\x1b" not in run.stderr, run
 
 
 def flags_win():
@@ -3041,6 +3149,8 @@ def main():
             ("disk: only one Clot", disk_for_one_clot),
             ("disk: at most twice the memory", disk_stays_small),
             ("a token for the admin port", admin_token),
+            ("clot panel shows what happens and leaves the terminal as it was", panel),
+            ("clot panel: a trickle, and an address that is not one", panel_and_a_trickle),
             ("the site learns the client's address", client_address),
             ("a request with many headers", many_headers),
             *[(f"{what} gets 4xx", refused(data)) for what, data in bad_requests().items()],

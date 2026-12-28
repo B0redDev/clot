@@ -1,0 +1,165 @@
+namespace clot
+
+/// What Clot says at `/metrics` for `t`.
+priv fn panel_test_page(t: Tally, down: u64, started_s: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let cache = Totals { objects: 12, bytes: 3_000_000, evicted: 0 }
+    stats_metrics(mut out, t, Around {
+        cache, max_bytes: 4_000_000, lost: 0, origins: 1, origins_down: down, started_s, on_disk: 0,
+        checks: [("same", 0), ("personal", 0), ("outdated", 0), ("failed", 0)], reloads: 0,
+    })
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn panel_test_rows(g: terminal.Grid) -> str {
+    std.text.join([std.text.join([terminal.cell_text(g, x, y) for x in 0..g.cols], "") for y in 0..g.rows], "\n")
+}
+
+/// Two seconds of traffic, then one with the site down.
+priv fn panel_test_history() -> History {
+    let h = History.new("127.0.0.1:6082")
+    let t = Tally.new()
+    h.add(panel_test_page(t, 0, 7), 1_000_000_000)
+    t.hits = 90
+    t.passes = 10
+    for _ in 0..90 { t.answered(200, .Hit, 100, 0, true) }
+    for _ in 0..10 { t.answered(200, .Pass, 100, 180, true) }
+    for _ in 0..10 { t.origin.add(180) }
+    h.add(panel_test_page(t, 0, 7), 2_000_000_000)
+    t.stale = 40
+    for _ in 0..40 { t.answered(200, .Stale, 100, 0, true) }
+    for _ in 0..4 { t.answered(502, .Pass, 100, 0, true) }
+    t.passes += 4
+    h.add(panel_test_page(t, 1, 7), 4_000_000_000)
+    h
+}
+
+test "panel: what Clot counts becomes what happened in each second" {
+    let h = panel_test_history()
+    assert h.version == MAIN_VERSION && h.moments.len() == 2
+    let first: view Moment = h.moments[0]
+    assert first.answered && first.requests[0] == 90.0 && first.requests[3] == 10.0 && first.good == 100.0 && !first.site_down()
+    assert first.times[0] == 90 && first.times[6] == 10 && first.origin[6] == 10
+    assert first.now.objects == 12 && first.now.bytes == 3_000_000 && first.now.max_bytes == 4_000_000
+    // Two seconds passed.
+    let last: view Moment = h.moments[1]
+    assert last.requests[1] == 20.0 && last.failed == 2.0 && last.site_down() && last.origin[6] == 0
+}
+
+/// `h` after `seconds` in each of which `wrong` requests to the site failed and it answered `right` others.
+priv fn panel_test_errors(mut h: History, mut t: Tally, mut at_s: u64, seconds: u64, wrong: u64, right: u64, down: u64) {
+    for _ in 0..seconds {
+        at_s += 1
+        t.hits += 50
+        t.errors += wrong
+        for _ in 0..right { t.origin.add(20) }
+        h.add(panel_test_page(t, down, 7), at_s * 1_000_000_000)
+    }
+}
+
+priv fn panel_test_site(h: History) -> str { panel_site(h.moments[h.moments.len() - 1]) }
+
+test "panel: one failed request is not an outage, some seconds of nothing else are" {
+    let h = History.new("x")
+    let t = Tally.new()
+    let at_s: u64 = 0
+    panel_test_errors(mut h, mut t, mut at_s, 5, 0, 1, 0)
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 0)
+    assert panel_test_site(h) == "Site up"
+    // Quiet in between: visitors get hits, and nobody asks the site.
+    panel_test_errors(mut h, mut t, mut at_s, 1, 0, 0, 0)
+    panel_test_errors(mut h, mut t, mut at_s, 2, 1, 0, 0)
+    assert panel_test_site(h) == "Site up"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 0)
+    assert panel_test_site(h) == "Site silent"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 1)
+    assert panel_test_site(h) == "Site down"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 3, 1, 0)
+    assert panel_test_site(h) == "Site up"
+    let half = Moment { answered: true, now: Gauges { origins: 2, origins_down: 1 } }
+    assert panel_site(half) == "1 of 2 down"
+}
+
+test "panel: an outage is told as a part of the time on the screen" {
+    let h = History.new("x")
+    let t = Tally.new()
+    let at_s: u64 = 0
+    panel_test_errors(mut h, mut t, mut at_s, 601, 1, 0, 1)
+    let g = terminal.new_grid(120, 36)
+    panel_overview(h, mut g)
+    assert panel_test_rows(g).contains("Site out 3m 00s of the last 3m 00s")
+    panel_test_errors(mut h, mut t, mut at_s, 60, 0, 1, 0)
+    terminal.clear(mut g)
+    panel_overview(h, mut g)
+    let after = panel_test_rows(g)
+    assert after.contains("Site up") && after.contains("Site out 2m 00s of the last 3m 00s")
+}
+
+test "panel: a restart makes no moment, a silence an empty one, and the oldest go" {
+    let h = panel_test_history()
+    h.add(panel_test_page(Tally.new(), 0, 99), 5_000_000_000)
+    assert h.moments.len() == 2
+    for _ in 0..PANEL_KEPT { h.add_silence() }
+    assert h.moments.len() == PANEL_KEPT && !h.moments[0].answered && h.moments[0].total() == 0.0
+    assert h.recent(3).len() == 3 && h.recent(9_999).len() == PANEL_KEPT
+}
+
+test "panel: it says that the site is down and what visitors get" {
+    let h = panel_test_history()
+    let g = terminal.new_grid(120, 36)
+    panel_overview(h, mut g)
+    let seen = panel_test_rows(g)
+    for part in ["Serving from memory    Site down", "22 requests/s", "90.9% from memory", "2 5xx/s", "3.0 MB / 4.0 MB", "tab details"] { assert seen.contains(part) }
+    terminal.clear(mut g)
+    panel_details(h, mut g)
+    let details = panel_test_rows(g)
+    for part in ["Site down", "20/s served stale", "101-250 ms", "tab overview"] { assert details.contains(part) }
+}
+
+test "panel: any size of terminal and any history can be drawn" {
+    let silent = panel_test_history()
+    silent.add_silence()
+    let idle = History.new("x")
+    idle.add(panel_test_page(Tally.new(), 0, 7), 1)
+    idle.add(panel_test_page(Tally.new(), 0, 7), 2_000_000_000)
+    let long = panel_test_history()
+    for _ in 0..300 { long.add_silence() }
+    for h in [History.new("x"), panel_test_history(), silent, idle, long] {
+        for (cols, rows) in [(1u64, 1u64), (3, 2), (10, 3), (34, 6), (40, 10), (71, 24), (72, 20), (74, 21), (80, 24), (107, 30), (120, 36), (250, 80)] {
+            let g = terminal.new_grid(cols, rows)
+            panel_overview(h, mut g)
+            terminal.clear(mut g)
+            panel_details(h, mut g)
+            assert terminal.verify_invariants(g)
+        }
+    }
+}
+
+test "panel: only the metrics of a Clot are taken" {
+    let page = panel_test_page(Tally.new(), 0, 7)
+    assert panel_told("HTTP/1.1 200 OK\r\nA: b\r\n\r\n$page") is .Metrics(_)
+    assert panel_told("HTTP/1.1 401 Unauthorized\r\n\r\n") is .Refused(s) && s == "401"
+    assert panel_told("HTTP/1.1 200 OK\r\n\r\n<html>") is .Refused(_)
+    assert panel_told("HTTP/1.1 ééé\r\n\r\n") is .Refused(_)
+    assert panel_told("SSH-2.0-x\r\n") is .Refused(_)
+    assert panel_told("") is .Nothing
+    let h = History.new("x")
+    h.add("clot_info{version=\"1\x1b[31m\x07\"} 1\n", 1)
+    assert !h.version.contains("\x1b") && !h.version.contains("\x07")
+}
+
+test "panel: it keeps its numbers short" {
+    assert panel_count(941.6) == "942" && panel_count(12_440.0) == "12.4k" && panel_count(3_140_000.0) == "3.1M"
+    assert panel_per_second(0.2) == "<1/s" && panel_per_second(0.0) == "0/s"
+    assert panel_size(820) == "820 B" && panel_size(1_340_000_000) == "1.3 GB"
+    assert panel_age(42) == "42s" && panel_age(425) == "7m 05s"
+    let times: [u64; 13] = [0; 13]
+    assert panel_p95(times) == "No answers"
+    times[0] = 95
+    times[9] = 5
+    assert panel_p95(times) == "p95 ≤1 ms"
+    times[9] = 6
+    assert panel_p95(times) == "p95 ≤2.5 s"
+    times[12] = 99
+    assert panel_p95(times) == "p95 >10 s"
+}

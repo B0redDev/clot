@@ -1,0 +1,129 @@
+/// `clot panel`: a live view of a Clot that is running, in the terminal. It only reads `/metrics`.
+namespace clot
+
+priv const PANEL_USAGE: str = "usage: clot panel [ADMIN_IP:PORT] [--admin-token-file FILE]"
+/// As `--admin` is by default.
+priv const PANEL_ADMIN: str = "127.0.0.1:6082"
+priv const PANEL_SECOND: u64 = 1_000_000_000
+/// How long a reading may take, from the connection to the last byte: less than the time to the next.
+priv const PANEL_PATIENCE: u64 = 800_000_000
+/// Many times what `/metrics` is.
+priv const PANEL_ANSWER: u64 = 262_144
+
+priv enum Told {
+    Metrics(str)
+    /// The status, when it is not 200.
+    Refused(str)
+    Nothing
+}
+
+/// `args` begin with `panel`. Answers the exit status.
+pub fn panel_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out("$PANEL_USAGE\n") ?? ()
+        return 0
+    }
+    let wrong = try { panel_run(args)? } catch { BadFlag { text } => text }
+    if wrong.is_empty() { return 0 }
+    std.sys.Stdio.eprintln("clot: ${terminal.sanitize(wrong)}")
+    2
+}
+
+/// Answers why it had to stop, or nothing when it was asked to.
+priv fn panel_run(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { BadFlag } {
+    let place = PANEL_ADMIN.clone()
+    let token = ""
+    let at: u64 = 1
+    while at < args.len() {
+        if args[at] == "--admin-token-file" && at + 1 < args.len() {
+            token = main_token(args[at + 1])?
+            at += 1
+        } else if args[at].starts_with("-") || at + 1 < args.len() && !args[at + 1].starts_with("-") {
+            fail BadFlag { text: PANEL_USAGE.clone() }
+        } else {
+            place = args[at].clone()
+        }
+        at += 1
+    }
+    let admin = std.sys.SocketAddr.parse(place) catch { std.Malformed { .. } => fail BadFlag { text: "panel wants an address like $PANEL_ADMIN, not $place" } }
+
+    let h = History.new(admin.text())
+    // Before the terminal changes, so that what is wrong stays on the screen.
+    if panel_ask_into(mut h, admin, token) is .Some(wrong) { return wrong }
+    // Without mouse reports the terminal's own text selection keeps working.
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "panel needs a terminal; /metrics has the same numbers" }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    screen.look.ground.follow = true
+    let details = false
+    let due = std.sys.Clock.now() + PANEL_SECOND
+    let frame: u64 = 0
+    loop {
+        frame += 1
+        terminal.clear(mut screen.grid)
+        if details { panel_details(h, mut screen.grid) } else { panel_overview(h, mut screen.grid) }
+        let bytes = screen.present(frame)
+        if !host.show(mut screen, bytes) { return "" }
+
+        let input: [u8; 1024] = [0; 1024]
+        let got = host.read(screen.wait_deadline(due), mut input)
+        if got < 0 { return "" }
+        screen.keys_from_host(host)
+        loop {
+            match screen.read_event(input[..got.to_u64()]) {
+                .None => break
+                .Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE { continue }
+                    if code == 'q' || code == terminal.KEY_ESCAPE || (mods == terminal.MOD_CTRL && (code == 'c' || code == 'd')) { return "" }
+                    if code == terminal.KEY_TAB { details = !details }
+                }
+                _ => {}
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= due {
+            if panel_ask_into(mut h, admin, token) is .Some(wrong) { return wrong }
+            // A machine that slept does not catch up.
+            due = std.num.max(due + PANEL_SECOND, now + PANEL_SECOND / 2)
+        }
+    }
+}
+
+/// Adds a reading, or a silence. Answers what is wrong when asking again would not help.
+priv fn panel_ask_into(mut h: History, admin: std.sys.SocketAddr, token: str) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    match panel_ask(admin, token) {
+        .Metrics(text) => h.add(text, std.sys.Clock.now())
+        .Nothing => h.add_silence()
+        .Refused(status) => return .Some(if status != "401" { "${h.place} is not the --admin address of a Clot" } else if token.is_empty() { "this Clot wants its token: add --admin-token-file FILE" } else { "this Clot has another token" })
+    }
+    .None
+}
+
+priv fn panel_ask(admin: std.sys.SocketAddr, token: str) -> Told needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let end = std.sys.Clock.now() + PANEL_PATIENCE
+    try {
+        let raw = std.os.into_raw(move std.sys.Net.connect(admin, .Some(std.os.Timespec { sec: 0, nsec: PANEL_PATIENCE.to_i64() }))?)
+        let fd = std.os.from_raw(raw)
+        defer std.sys.Net.close_quiet(move fd)
+        let shown = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
+        std.sys.Net.send(fd, "GET /metrics HTTP/1.1\r\nHost: ${admin.text()}\r\n${shown}Connection: close\r\n\r\n")?
+        let got = std.bytes.Bytes.new()
+        loop {
+            let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+            if left == 0 || got.len() > PANEL_ANSWER || std.os.term_poll(raw, std.os.POLLIN, left.to_i32()) <= 0 { return .Nothing }
+            if std.sys.Net.recv(fd, mut got)? == 0 { break }
+        }
+        panel_told(std.text.from_utf8_lossy(got))
+    } catch { std.sys.IoError { .. } => .Nothing }
+}
+
+priv fn panel_told(answer: str) -> Told {
+    if answer.is_empty() { return .Nothing }
+    let head = answer.find("\r\n\r\n") ?? return .Refused("")
+    if !answer.starts_with("HTTP/1.1 ") || head < 12 { return .Refused("") }
+    let status = answer[9..answer.floor_char_boundary(12)].clone()
+    let body = answer[head + 4..].clone()
+    if status == "200" && body.contains("\nclot_info{") { .Metrics(body) } else { .Refused(status) }
+}

@@ -14,6 +14,7 @@
 - **Several origins.** Requests are shared out among those that answer their checks.
 - **It checks itself.** Clot can compare the pages it serves with your site's, and tells you when visitors share one that they should not.
 - **Metrics and an access log.** For Prometheus and as JSON, without addresses, queries or cookies.
+- **A live panel.** `clot panel` shows in the terminal what your visitors get and what reaches your site.
 - **Careful with private pages.** A request with `Authorization` or a cookie you didn't list goes to the origin, and a response with `Set-Cookie`, `private`, `no-store` or `no-cache` is never stored.
 - **One file for everything, changed while it runs.** Where your site is, how much memory to use, which pages skip the cache, which cookies don't matter, how long pages last. The cache stays.
 - **Standard rules.** `Cache-Control`, `Expires`, `Age`, `Vary`, `ETag`, `Last-Modified`, `stale-while-revalidate`, and byte ranges, so videos can seek.
@@ -115,6 +116,18 @@ With `--cache-dir` Clot writes each page to disk, too, and reads them back when 
 - If the disk fails, Clot says so, goes on without it and tries again after a minute.
 
 ### See what it does
+
+`clot panel` shows a Clot that is running, second by second:
+
+![Visitors on the left, most of them answered by Clot, a thin stream that goes on to the site. The site is down: its stream is broken, and Clot serves from memory](docs/panel.png)
+
+```sh
+clot panel                                                 # the Clot at 127.0.0.1:6082
+clot panel 10.0.0.5:6082 --admin-token-file clot-token     # another --admin address, with its token
+docker exec -it my-clot clot panel                         # the one in a container
+```
+
+`tab` changes to the details: requests, how long visitors and your site waited, failures and memory along one line of time, to see what came first. `q` leaves. The panel only reads `/metrics`, and forgets everything when you close it. The token goes over plain HTTP, as every request to `--admin` does.
 
 `/metrics` on the `--admin` port is for [Prometheus](https://prometheus.io): requests by `hit`, `stale`, `miss` and `pass`, answers by status, how long they and your site took, memory, origins that are down.
 
@@ -394,6 +407,7 @@ python3 tests/soak.py    # impolite clients of every kind, for 30 seconds
 | `src/chores.blood` | What takes time: names, checks and the access log |
 | `src/access.blood` | The lines of the access log |
 | `src/stats.blood` | The counters, and `/metrics` |
+| `src/panel.blood` | `clot panel`: asks for `/metrics` each second; `panel_data.blood` and `panel_draw.blood` do the rest |
 | `src/log.blood` | What went wrong, for stderr |
 | `src/worker.blood` | One event loop per thread |
 | `clot-run` | Upgrades while it runs |
