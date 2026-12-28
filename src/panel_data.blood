@@ -4,6 +4,9 @@ namespace clot
 priv const PANEL_CODES: [str; 6] = ["cut", "1xx", "2xx", "3xx", "4xx", "5xx"]
 /// Ten minutes.
 priv const PANEL_KEPT: u64 = 600
+/// Seconds in a row with errors and no answer of the site that tell it is out. The checks take longer and are
+/// optional; a single error can be one slow page.
+priv const PANEL_UNANSWERED: u64 = 3
 
 /// Counters since Clot started. Each bucket holds what the smaller ones do, too.
 priv struct Counters {
@@ -40,6 +43,8 @@ pub struct Moment {
     pub failed: f64 = 0.0
     /// What went wrong with the site.
     pub errors: f64 = 0.0
+    /// For how many seconds, up to this one, there were errors and the site answered nothing.
+    pub unanswered: u64 = 0
     pub evicted: f64 = 0.0
     /// How many answers took up to each of [[STATS_LIMITS]], and longer: to visitors, and from the site.
     pub times: [u64; 13] = [0; 13]
@@ -58,14 +63,11 @@ pub struct History {
 
 pub fn Moment.total(m: Moment) -> f64 { m.requests[0] + m.requests[1] + m.requests[2] + m.requests[3] }
 
-/// Whether no address of the site answers. The checks take seconds to tell, and there may be none: requests that
-/// all went wrong tell at once.
-pub fn Moment.site_down(m: Moment) -> bool {
-    if m.now.origins > 0 && m.now.origins_down == m.now.origins { return true }
-    if m.errors == 0.0 { return false }
-    for n in m.origin { if n > 0 { return false } }
-    true
-}
+/// Whether no address of the site answers its checks.
+pub fn Moment.site_down(m: Moment) -> bool { m.now.origins > 0 && m.now.origins_down == m.now.origins }
+
+/// Whether the site gives nothing, by the checks or by what became of the requests.
+pub fn Moment.site_out(m: Moment) -> bool { m.unanswered >= PANEL_UNANSWERED || m.site_down() }
 
 pub fn History.new(place: str) -> History { History { moments: [], version: "", place: place.clone(), last: .None } }
 
@@ -77,7 +79,13 @@ pub fn History.add(mut h: History, text: str, at_ns: u64) {
     let new = panel_read(text, at_ns, mut h.version)
     if h.last is .Some(old) {
         // After a restart the counters begin again.
-        if new.at_ns > old.at_ns && new.started_s == old.started_s { h.push(panel_between(old, new)) }
+        if new.at_ns > old.at_ns && new.started_s == old.started_s {
+            let m = panel_between(old, new)
+            if m.errors > 0.0 && !m.origin.any({ n => n > 0 }) {
+                m.unanswered = 1 + if h.moments.is_empty() { 0 } else { h.moments[h.moments.len() - 1].unanswered }
+            }
+            h.push(m)
+        }
     }
     h.last = .Some(new)
 }
@@ -215,9 +223,9 @@ priv fn panel_from_memory(m: Moment) -> str {
 }
 
 priv fn panel_site(m: Moment) -> str {
-    if m.site_down() { "Site down" } else if m.now.origins_down > 0 { "${m.now.origins_down} of ${m.now.origins} down" } else { "Site up" }
+    if m.site_down() { "Site down" } else if m.site_out() { "Site silent" } else if m.now.origins_down > 0 { "${m.now.origins_down} of ${m.now.origins} down" } else { "Site up" }
 }
 
 priv fn panel_site_style(m: Moment) -> terminal.Style {
-    panel_bold(if m.site_down() || m.now.origins_down > 0 { panel_color(1) } else { .Default })
+    panel_bold(if m.site_out() || m.now.origins_down > 0 { panel_color(1) } else { .Default })
 }

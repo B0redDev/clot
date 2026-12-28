@@ -46,13 +46,53 @@ test "panel: what Clot counts becomes what happened in each second" {
     assert last.requests[1] == 20.0 && last.failed == 2.0 && last.site_down() && last.origin[6] == 0
 }
 
-test "panel: the site is down as soon as all it is asked goes wrong" {
-    let m = Moment { answered: true, errors: 3.0, now: Gauges { origins: 2 } }
-    assert m.site_down() && panel_site(m) == "Site down"
-    m.origin[4] = 1
-    assert !m.site_down() && panel_site(m) == "Site up"
-    m.now.origins_down = 1
-    assert !m.site_down() && panel_site(m) == "1 of 2 down"
+/// `h` after `seconds` in each of which `wrong` requests to the site failed and it answered `right` others.
+priv fn panel_test_errors(mut h: History, mut t: Tally, mut at_s: u64, seconds: u64, wrong: u64, right: u64, down: u64) {
+    for _ in 0..seconds {
+        at_s += 1
+        t.hits += 50
+        t.errors += wrong
+        for _ in 0..right { t.origin.add(20) }
+        h.add(panel_test_page(t, down, 7), at_s * 1_000_000_000)
+    }
+}
+
+priv fn panel_test_site(h: History) -> str { panel_site(h.moments[h.moments.len() - 1]) }
+
+test "panel: one failed request is not an outage, some seconds of nothing else are" {
+    let h = History.new("x")
+    let t = Tally.new()
+    let at_s: u64 = 0
+    panel_test_errors(mut h, mut t, mut at_s, 5, 0, 1, 0)
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 0)
+    assert panel_test_site(h) == "Site up"
+    // Quiet in between: visitors get hits, and nobody asks the site.
+    panel_test_errors(mut h, mut t, mut at_s, 1, 0, 0, 0)
+    panel_test_errors(mut h, mut t, mut at_s, 2, 1, 0, 0)
+    assert panel_test_site(h) == "Site up"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 0)
+    assert panel_test_site(h) == "Site silent"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 1, 0, 1)
+    assert panel_test_site(h) == "Site down"
+    panel_test_errors(mut h, mut t, mut at_s, 1, 3, 1, 0)
+    assert panel_test_site(h) == "Site up"
+    let half = Moment { answered: true, now: Gauges { origins: 2, origins_down: 1 } }
+    assert panel_site(half) == "1 of 2 down"
+}
+
+test "panel: an outage is told as a part of the time on the screen" {
+    let h = History.new("x")
+    let t = Tally.new()
+    let at_s: u64 = 0
+    panel_test_errors(mut h, mut t, mut at_s, 601, 1, 0, 1)
+    let g = terminal.new_grid(120, 36)
+    panel_overview(h, mut g)
+    assert panel_test_rows(g).contains("Site down 3m 00s of the last 3m 00s")
+    panel_test_errors(mut h, mut t, mut at_s, 60, 0, 1, 0)
+    terminal.clear(mut g)
+    panel_overview(h, mut g)
+    let after = panel_test_rows(g)
+    assert after.contains("Site up") && after.contains("Site down 2m 00s of the last 3m 00s")
 }
 
 test "panel: a restart makes no moment, a silence an empty one, and the oldest go" {

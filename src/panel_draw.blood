@@ -60,15 +60,15 @@ pub fn panel_overview(h: History, mut g: terminal.Grid) {
     let samples = h.recent(180)
     let m: view Moment = samples[samples.len() - 1]
     let peak = 0.0
-    let down: u64 = 0
+    let out: u64 = 0
     for s in samples {
         peak = std.num.max(peak, s.total())
-        if s.site_down() { down += 1 }
+        if s.site_out() { out += 1 }
     }
     let below = Pane { x: left, y: end - g.rows / 4 - 1, w: width, h: g.rows / 4 }
     if roomy {
         panel_past(mut g, below, samples, peak)
-        if down > 0 { panel_text_end(mut g, right, end, "━  Site down for ${panel_age(down)}", panel_ink(panel_color(1))) }
+        if out > 0 { panel_text_end(mut g, right, end, "━  Site down ${panel_age(out)} of the last ${panel_age(samples.len())}", panel_ink(panel_color(1))) }
     }
     if !m.answered {
         panel_text(mut g, left, if roomy { below.y / 2 } else { g.rows / 2 }, "Clot does not answer", panel_bold(PANEL_RED))
@@ -81,7 +81,7 @@ pub fn panel_overview(h: History, mut g: terminal.Grid) {
     if width >= 24 {
         let site = panel_site(m)
         panel_text_end(mut g, right, y, site, panel_site_style(m))
-        if m.site_down() && m.requests[0] + m.requests[1] > 0.0 && width >= 70 {
+        if m.site_out() && m.requests[0] + m.requests[1] > 0.0 && width >= 70 {
             panel_text_end(mut g, right - panel_width(site) - 4, y, "Serving from memory", panel_bold(.Default))
         }
     }
@@ -131,7 +131,7 @@ pub fn panel_overview(h: History, mut g: terminal.Grid) {
 /// thickness, in quarters of a row, is the requests a second against `peak`; any flow has at least one.
 priv fn panel_flow(mut g: terminal.Grid, r: Pane, m: Moment, peak: f64, phase: u64) {
     if m.total() == 0.0 { return }
-    let down = m.site_down()
+    let out = m.site_out()
     let thickness: [u64; 4] = [0; 4]
     let total: u64 = 0
     for i in 0u64..4 {
@@ -157,7 +157,7 @@ priv fn panel_flow(mut g: terminal.Grid, r: Pane, m: Moment, peak: f64, phase: u
             if i == 2 { top += (gap * bend).to_u64() }
             let bottom = top + thickness[i]
             let ends = i < 2 && x >= mid
-            let broken = i >= 2 && down && x > mid && (x + phase) % 8 >= 3
+            let broken = i >= 2 && out && x > mid && (x + phase) % 8 >= 3
             if thickness[i] > 0 && !ends && !broken {
                 for row in top / 4..std.num.min((bottom + 3) / 4, r.h) {
                     let from = top.saturating_sub(row * 4)
@@ -193,15 +193,15 @@ priv fn panel_past(mut g: terminal.Grid, r: Pane, samples: [Moment], peak: f64) 
         let from = col * samples.len() / width
         let to = std.num.max(from + 1, (col + 1) * samples.len() / width)
         let counts: [f64; 4] = [0.0; 4]
-        let down = false
+        let out = false
         let silent = false
         for m in samples[from..to] {
             if !m.answered { silent = true }
-            if m.site_down() { down = true }
+            if m.site_out() { out = true }
             for i in 0u64..4 { counts[i] += m.requests[i] }
         }
         let x = r.right() - width + col
-        panel_text(mut g, x, r.bottom() - 1, if silent { "?" } else if down { "━" } else { "─" }, if down { panel_ink(panel_color(1)) } else { panel_dim() })
+        panel_text(mut g, x, r.bottom() - 1, if silent { "?" } else if out { "━" } else { "─" }, if out { panel_ink(panel_color(1)) } else { panel_dim() })
         if peak == 0.0 { continue }
         let scale = (height * 8).to_f64() / peak / (to - from).to_f64()
         let eighths = ((counts[0] + counts[1] + counts[2] + counts[3]) * scale + 0.5).to_u64()
