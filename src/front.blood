@@ -16,6 +16,8 @@ priv const FRONT_KEEP_EVENTS: u64 = 64
 priv const FRONT_CHUNK: u64 = 16_366
 /// What framing and sealing one chunk can add to it.
 priv const FRONT_COST: u64 = 96
+/// Records sealed with one key: AES-GCM allows about 24 million (RFC 8446 §5.5).
+priv const FRONT_KEY_RECORDS: u64 = 8_388_608
 /// What a head can grow by as HPACK.
 priv const FRONT_HEAD_COST: u64 = 1_024
 priv const FRONT_H2: http.H2Config = http.H2Config {
@@ -57,8 +59,10 @@ priv struct FrontStream {
 
 pub linear struct Front {
     /// The handshake until it is done, then the session: at most one of them.
-    priv shaking: Vec<tls.ServerHandshake>
-    priv session: Vec<tls.Session>
+    priv shaking: Vec<tls.Conn>
+    priv session: Vec<tls.Conn>
+    /// Records sealed since the key changed, or a few more.
+    priv sealed: u64
     /// Empty for HTTP/1.1.
     priv conn: Vec<http.H2Conn>
     priv sip: std.crypto.SipKey
@@ -74,21 +78,30 @@ pub linear struct Front {
     priv gone: u64
 }
 
-pub fn front_server(chain_pem: [u8], key_pem: [u8]) -> tls.TlsServer fails { tls.ServerConfigError } {
-    tls.TlsServer.from_config(tls.ServerConfig {
+pub fn front_server(chain_pem: [u8], key_pem: [u8]) -> tls.Server needs { tls.Tls } fails { tls.ServerConfigError } {
+    let config = tls.ServerConfig {
         identities: [tls.ServerIdentity.from_pem(chain_pem, key_pem, [])?],
         fallback: .Some(0),
         alpn: ["h2", "http/1.1"],
-    })?
+    }
+    tls.Tls.open_server(move config) catch {
+        // The config was right for Blood, so it is the key that AWS-LC does not take.
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => fail .UnsupportedKey,
+        _ => ?,
+    }
 }
 
-/// `seed`: 32 fresh random bytes.
-pub fn Front.new(server: tls.TlsServer, seed: [u8; 32], sip: std.crypto.SipKey) -> Front {
-    let shaking: Vec<tls.ServerHandshake> = Vec.new_linear()
-    shaking.push_linear(server.handshake(seed))
+/// `seed`: 32 fresh random bytes. Out of memory, the first `feed` answers `false`.
+pub fn Front.new(server: tls.Server, seed: [u8; 32], sip: std.crypto.SipKey) -> Front needs { tls.Tls } {
+    let shaking: Vec<tls.Conn> = Vec.new_linear()
+    match try tls.Tls.accept(server, seed) {
+        .Ok(c) => shaking.push_linear(move c),
+        .Err(_) => (),
+    }
     Front {
         shaking,
         session: Vec.new_linear(),
+        sealed: 0,
         conn: [],
         sip,
         deaf: false,
@@ -105,7 +118,7 @@ pub fn Front.new(server: tls.TlsServer, seed: [u8; 32], sip: std.crypto.SipKey) 
 /// Takes every whole record from `rx`. `false`: the connection is over, once `output` is sent; no `Gone` is
 /// reported for its streams. Drain `next` after each call: with 1 MiB of requests waiting there it takes nothing.
 /// After the peer's `close_notify` it answers `true` and drops what comes: see `read_closed`.
-pub fn Front.feed(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
+pub fn Front.feed(mut f: Front, mut rx: std.bytes.Bytes) -> bool needs { tls.Tls } {
     if f.shaking.len_linear() > 0 {
         if !front_shake(mut f, mut rx) { return false }
         if f.shaking.len_linear() > 0 { return true }
@@ -116,14 +129,18 @@ pub fn Front.feed(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
     let wire = std.bytes.Bytes.new()
     let ok = true
     while ok && !f.deaf && f.unread + plain.len() < FRONT_UNREAD {
-        match try f.session[0].open(mut rx, mut plain, mut f.out) {
+        let got = front_open(f.session.view_linear()[0], mut rx, mut plain, mut f.out)
+        match got {
             .Ok(opened) => match opened {
                 .NeedMore => break,
                 .Data => (),
                 .Handled => (),
                 .PeerClosed => f.deaf = true,
             },
-            .Err(_) => ok = false,
+            .Err(_) => {
+                front_lose(mut f)
+                ok = false
+            },
         }
         if f.conn.len() > 0 && !plain.is_empty() {
             ok = front_frames(mut f, plain.view_of(), mut wire) && ok
@@ -164,7 +181,7 @@ pub fn Front.next(mut f: Front) -> Option<FrontEvent> {
 /// On HTTP/2 a head goes whole or not at all, a 1xx head goes alone, and a stream turned away for want of room
 /// or credit goes before whoever comes later: when `output` drains or credit comes, offer every waiting stream
 /// until none is accepted. A 1xx head turned away takes no such turn: drop it.
-pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool) -> Option<u64> {
+pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool) -> Option<u64> needs { tls.Tls } {
     if !front_alive(f) { return .None }
     if f.conn.len() == 0 { return front_send_plain(mut f, stream, head, body) }
     let .Some(i) = front_find(f, stream) else { return .None }
@@ -193,10 +210,10 @@ pub fn Front.send(mut f: Front, stream: u32, head: [u8], body: [u8], last: bool)
 
 /// Ends a stream whose answer cannot be completed: a reset, or for an HTTP/1.1 connection its end
 /// without `close_notify`, which tells the peer that something is missing.
-pub fn Front.abort(mut f: Front, stream: u32) {
+pub fn Front.abort(mut f: Front, stream: u32) needs { tls.Tls } {
     if !front_alive(f) { return }
     if f.conn.len() == 0 {
-        f.session[0].mark_failed()
+        front_lose(mut f)
         return
     }
     let wire = std.bytes.Bytes.new()
@@ -225,7 +242,7 @@ pub fn Front.sent(mut f: Front, n: u64) {
 }
 
 /// HTTP/2: a GOAWAY, so that the peer opens no more streams here. Those it has go on.
-pub fn Front.go_away(mut f: Front) {
+pub fn Front.go_away(mut f: Front) needs { tls.Tls } {
     if !front_alive(f) || f.conn.len() == 0 || f.conn[0].draining() { return }
     let wire = std.bytes.Bytes.new()
     f.conn[0].drain(mut wire)
@@ -236,7 +253,7 @@ pub fn Front.go_away(mut f: Front) {
 pub fn Front.is_leaving(f: Front) -> bool { f.conn.len() > 0 && f.conn[0].draining() }
 
 /// Ends the connection cleanly: GOAWAY and `close_notify` after what is queued.
-pub fn Front.finish(mut f: Front) {
+pub fn Front.finish(mut f: Front) needs { tls.Tls } {
     if f.shaking.len_linear() > 0 { front_drop_handshake(mut f) }
     if !front_alive(f) { return }
     if f.conn.len() > 0 {
@@ -244,31 +261,52 @@ pub fn Front.finish(mut f: Front) {
         f.conn[0].drain(mut wire)
         front_seal(mut f, wire.view_of(), "")
     }
-    f.session[0].close_notify_in_place(mut f.out)
+    let s = f.session.pop_linear() ?? return
+    let _ = f.out.with_vec { mut tx => tls.Tls.close_notify(move s, mut tx) }
 }
 
-/// Wipes the keys of the session. Copies the library leaves behind when a handshake or a session moves, on the
-/// stack and in the freed buffer of `shaking`, are not wiped: it has no handshake step in place.
-pub fn Front.close(move f: Front) {
-    // In place first: `abort` only wipes the copy it is given.
-    if f.session.len_linear() > 0 { f.session[0].mark_failed() }
+pub fn Front.close(move f: Front) needs { tls.Tls } {
     let Front { shaking, session, .. } = move f
-    shaking.drain_with { move hs => let _ = hs.abort() }
-    session.drain_with { move s => s.abort() }
+    shaking.drain_with { move c => tls.Tls.close(move c) }
+    session.drain_with { move c => tls.Tls.close(move c) }
 }
 
 // ---- TLS
 
-priv fn front_alive(f: Front) -> bool { f.session.len_linear() > 0 && f.session.view_linear()[0].is_alive() }
+priv fn front_alive(f: Front) -> bool { f.session.len_linear() > 0 }
+
+priv fn front_step(c: tls.Conn, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Result<tls.Step, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut from => out.with_vec { mut tx => try tls.Tls.step(c, mut from, mut tx) } }
+}
+
+priv fn front_open(c: tls.Conn, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    rx.with_vec { mut from => plain.with_vec { mut to => out.with_vec { mut tx => try tls.Tls.open_record(c, mut from, mut to, mut tx) } } }
+}
+
+/// `rekey`: with a new key.
+priv fn front_write(c: tls.Conn, head: [u8], body: [u8], rekey: bool, mut out: std.bytes.Bytes) -> Result<(), tls.Error> needs { tls.Tls } {
+    out.with_vec { mut tx =>
+        try {
+            if rekey { tls.Tls.update_keys(c, .NotRequested, mut tx)? }
+            tls.Tls.seal_pair(c, head, body, mut tx)?
+        }
+    }
+}
+
+/// Ends the session without `close_notify`.
+priv fn front_lose(mut f: Front) needs { tls.Tls } {
+    let s = f.session.pop_linear() ?? return
+    tls.Tls.close(move s)
+}
 
 /// `false` when the handshake failed; its alert is in `out`.
-priv fn front_shake(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
-    let hs = f.shaking.pop_linear() ?? return false
-    let step = hs.step(mut rx, mut f.out) ?? return false
+priv fn front_shake(mut f: Front, mut rx: std.bytes.Bytes) -> bool needs { tls.Tls } {
+    let step = front_step(f.shaking.view_linear()[0], mut rx, mut f.out)
     match move step {
-        .NeedMore { hs } => f.shaking.push_linear(move hs),
-        .Established { session, peer } => {
-            f.session.push_linear(move session)
+        .Ok(.NeedMore) => (),
+        .Ok(.ServerEstablished { peer }) => {
+            let c = f.shaking.pop_linear() ?? return false
+            f.session.push_linear(move c)
             if peer.alpn is .Some(name) && name == "h2" {
                 let wire = std.bytes.Bytes.new()
                 f.conn.push(http.H2Conn.open_with_key(.Server, FRONT_H2, f.sip, mut wire))
@@ -277,19 +315,26 @@ priv fn front_shake(mut f: Front, mut rx: std.bytes.Bytes) -> bool {
                 f.events.push(.Open(0))
             }
         },
+        .Ok(.Established { .. }) | .Err(_) => {
+            front_drop_handshake(mut f)
+            return false
+        },
     }
     true
 }
 
-priv fn front_drop_handshake(mut f: Front) {
-    let hs = f.shaking.pop_linear() ?? return
-    let _ = hs.abort()
+priv fn front_drop_handshake(mut f: Front) needs { tls.Tls } {
+    let c = f.shaking.pop_linear() ?? return
+    tls.Tls.close(move c)
 }
 
-priv fn front_seal(mut f: Front, head: [u8], body: [u8]) {
-    if head.len() + body.len() == 0 { return }
-    f.out.reserve(tls.sealed_len(head.len() + body.len()))
-    let _ = f.session[0].seal_pair(head, body, mut f.out)
+priv fn front_seal(mut f: Front, head: [u8], body: [u8]) needs { tls.Tls } {
+    if head.len() + body.len() == 0 || !front_alive(f) { return }
+    let rekey = f.sealed >= FRONT_KEY_RECORDS
+    if rekey { f.sealed = 0 }
+    f.sealed += 2 + (head.len() + body.len()) / 16_384
+    let wrote = front_write(f.session.view_linear()[0], head, body, rekey, mut f.out)
+    if wrote is .Err(_) { front_lose(mut f) }
 }
 
 priv fn front_pending(f: Front) -> u64 { f.out.len() - f.gone }
@@ -299,7 +344,7 @@ priv fn front_room(f: Front) -> u64 {
     if room < FRONT_ROOM { 0 } else { room }
 }
 
-priv fn front_send_plain(mut f: Front, stream: u32, head: [u8], body: [u8]) -> Option<u64> {
+priv fn front_send_plain(mut f: Front, stream: u32, head: [u8], body: [u8]) -> Option<u64> needs { tls.Tls } {
     if stream != 0 { return .None }
     // Four records at most fit in the room.
     let room = front_room(f).saturating_sub(4 * FRONT_COST)
@@ -352,7 +397,7 @@ priv fn front_elder(f: Front, i: u64) -> bool {
 // ---- HTTP/2 answers
 
 /// Leaves in `wire` only what is not sealed yet.
-priv fn front_answer(mut f: Front, i: u64, head: [u8], body: [u8], last: bool, mut wire: std.bytes.Bytes) -> u64 fails { http.H2Error } {
+priv fn front_answer(mut f: Front, i: u64, head: [u8], body: [u8], last: bool, mut wire: std.bytes.Bytes) -> u64 needs { tls.Tls } fails { http.H2Error } {
     let id = f.streams[i].id
     let over = false
     if head.len() > 0 {

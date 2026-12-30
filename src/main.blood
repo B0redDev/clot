@@ -65,7 +65,7 @@ priv fn main_descriptors() -> u64 needs { MainSystem } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets, LogPipe, MainSystem } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets, LogPipe, MainSystem, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "panel" {
             return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup } { panel_main(args) }
@@ -91,8 +91,8 @@ pub fn main() -> u8 {
 }
 
 /// Everything is right that can be told without starting.
-priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let server: Vec<tls.TlsServer> = Vec.new_linear()
+priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio, tls.Tls } {
+    let server: Vec<tls.Server> = Vec.new_linear()
     if s.tls_listen.is_some() && main_identity(s, mut server) is .Some(wrong) {
         std.sys.Stdio.eprintln("clot: $wrong")
         return main_give_up(move server, 2)
@@ -101,7 +101,7 @@ priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     main_give_up(move server, 0)
 }
 
-priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem, tls.Tls } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
@@ -126,7 +126,7 @@ pub fn main_rereads(s: Settings) -> bool {
     s.tls_listen.is_some() || !s.config.is_empty() || !s.access_log.is_empty() || !s.admin_token.is_empty()
 }
 
-priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem, tls.Tls } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
@@ -167,7 +167,7 @@ priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatche
         if !origins[i].addrs.is_empty() { found = true }
     }
     if !found { return 1 }
-    let server: Vec<tls.TlsServer> = Vec.new_linear()
+    let server: Vec<tls.Server> = Vec.new_linear()
     if s.tls_listen.is_some() && main_identity(s, mut server) is .Some(wrong) {
         std.sys.Stdio.eprintln("clot: $wrong")
         return main_give_up(move server, 2)
@@ -222,8 +222,8 @@ pub fn main_lock(dir: str, mut lock: Vec<std.sys.Fs.Lock>) -> bool needs { std.s
     }
 }
 
-priv fn main_give_up(move server: Vec<tls.TlsServer>, code: u8) -> u8 {
-    server.drain_with { move x => x.close() }
+priv fn main_give_up(move server: Vec<tls.Server>, code: u8) -> u8 needs { tls.Tls } {
+    server.drain_with { move x => tls.Tls.close_server(move x) }
     code
 }
 
@@ -238,10 +238,10 @@ priv fn main_config(mut s: Settings) -> Rules needs { std.sys.Fs } fails { BadFl
 }
 
 /// Adds the certificate and its key to `server`, or answers what is wrong with them.
-priv fn main_identity(s: Settings, mut server: Vec<tls.TlsServer>) -> Option<str> needs { std.sys.Fs } {
+priv fn main_identity(s: Settings, mut server: Vec<tls.Server>) -> Option<str> needs { std.sys.Fs, tls.Tls } {
     let cert: Vec<u8> = std.sys.Fs.read(s.cert) ?? return .Some("cannot read ${s.cert}")
     let key: Vec<u8> = std.sys.Fs.read(s.key) ?? return .Some("cannot read ${s.key}")
-    let made: Result<tls.TlsServer, tls.ServerConfigError> = try front_server(cert.view_of(), key.view_of())
+    let made: Result<tls.Server, tls.ServerConfigError> = try front_server(cert.view_of(), key.view_of())
     std.crypto.Wipe.wipe_in_place(mut key)
     match move made {
         .Ok(x) => {
