@@ -35,20 +35,15 @@ priv fn fuzz_fields(mut t: std.Tape, most: u64) -> str {
     out
 }
 
-priv fn fuzz_request(mut t: std.Tape) -> str {
+/// A request that Clot does not refuse before anything here sees it: a plain one in place of those it does.
+priv fn fuzz_request(mut t: std.Tape) -> (str, http.RequestHead) fails { std.NotFound } {
     let target: str = ["/", "/a", "/ab?p=1&&q", "/a?", "/x?&p=1&", "http://h.example/a?p=1", "http://h.example?p=1", "/a%2f*"][t.pick(8)].clone()
     let method: str = ["GET", "HEAD", "POST", "OPTIONS"][t.pick(4)].clone()
-    "$method $target HTTP/1.1\r\nHost: a.example\r\n${fuzz_fields(mut t, 9)}\r\n"
-}
-
-/// Sets aside what Clot refuses before anything here sees it.
-priv fn fuzz_head(mut t: std.Tape, rx: str) -> http.RequestHead fails { std.NotFound } {
-    let scan: u64 = 0
-    let step = http.next_head(rx, mut scan, WORKER_MARKED_LIMITS)
-    t.assume(step is .Whole { .. })
-    let .Whole { head, end } = step else { fail std.NotFound {} }
-    t.assume(end == rx.len())
-    head
+    for rx in ["$method $target HTTP/1.1\r\nHost: a.example\r\n${fuzz_fields(mut t, 9)}\r\n", "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"] {
+        let scan: u64 = 0
+        if http.next_head(rx, mut scan, WORKER_MARKED_LIMITS) is .Whole { head, end } && end == rx.len() { return (rx.clone(), head) }
+    }
+    fail std.NotFound {}
 }
 
 /// How many headers of the request are `name`, with `_` for `-` too.
@@ -83,8 +78,7 @@ test "fuzz: a request that went through the rules is still one, and says only wh
     let r = Rules.parse(
         "if cookie member* then set X-Set yes\nif header User-Agent *phone* and not path /a then set X-Other phone\nif query p then drop-query p=1 q\nif header Range * then unset cookie\nif path /x* then pass\nunset If-Range",
         mut policy_test_settings())?
-    let rx = fuzz_request(mut t)
-    let head = fuzz_head(mut t, rx)?
+    let (rx, head) = fuzz_request(mut t)?
     let after = "GET /next HTTP/1.1\r\n\r\n"
     let b = policy_test_bytes("$rx$after")
     let (end, _) = r.apply(mut b, 0, rx.len(), head, mut std.bytes.Bytes.new())
@@ -106,10 +100,12 @@ test "fuzz: a request that went through the rules is still one, and says only wh
 @tag("fuzz")
 test "fuzz: what fills the cache carries nothing of the visitor who asked" (seed: u64, mut t: std.Tape) {
     let _ = seed
-    let rx = fuzz_request(mut t)
-    let head = fuzz_head(mut t, rx)?
+    let (rx, head) = fuzz_request(mut t)?
     let asked = asked_of(rx, head, policy_test_settings())
-    t.assume(asked.route is .Cached)
+    if !(asked.route is .Cached) {
+        t.assume(false)
+        return
+    }
     let tx = std.bytes.Bytes.new()
     write_request(mut tx, rx, head, "", true, accepted_encoding(rx, head), "10.0.0.9")
     let scan: u64 = 0
@@ -126,8 +122,7 @@ test "fuzz: what fills the cache carries nothing of the visitor who asked" (seed
 @tag("fuzz")
 test "fuzz: no answer that is private is kept, and what is kept answers the same request" (seed: u64, mut t: std.Tape) {
     let _ = seed
-    let rx = fuzz_request(mut t)
-    let head = fuzz_head(mut t, rx)?
+    let (rx, head) = fuzz_request(mut t)?
     let fields = fuzz_fields(mut t, 9)
     let body = "0123456789"
     let life = life_of(200, fields, .Some(10), policy_test_settings(), 1_000_000_000, if t.bool() { .Some(60) } else { .None })
