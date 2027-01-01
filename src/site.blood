@@ -143,7 +143,7 @@ pub fn SiteWatch.new() -> SiteWatch {
 }
 
 /// `now` counts from the start.
-pub fn SiteWatch.step(mut x: SiteWatch, site: Site, now: u64, stop: Atomic<u32>, mut log: Log) needs { std.sys.Dns, std.sys.Net, LogPipe } {
+pub fn SiteWatch.step(mut x: SiteWatch, site: Site, now: u64, stop: Atomic<u32>, mut log: Log) needs { std.sys.Dns, std.sys.Net, LogPipe, std.os.Libc } {
     let turn = site.state.with { st => st.turn }
     if turn != x.turn {
         x.turn = turn
@@ -215,7 +215,7 @@ priv fn site_judge(mut x: SiteWatch, a: std.sys.SocketAddr, ok: bool, mut down: 
 }
 
 /// Whether somebody listens there and, with a page to ask for, answers it with anything but a 5xx.
-priv fn site_answers(a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe } {
+priv fn site_answers(a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe, std.os.Libc } {
     let fd = std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? return false
     let raw = std.os.into_raw(move fd)
     let ok = health.is_empty() || site_asks(raw, a, health)
@@ -223,7 +223,7 @@ priv fn site_answers(a: std.sys.SocketAddr, health: str) -> bool needs { std.sys
     ok
 }
 
-priv fn site_asks(raw: i32, a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe } {
+priv fn site_asks(raw: i32, a: std.sys.SocketAddr, health: str) -> bool needs { std.sys.Net, LogPipe, std.os.Libc } {
     let slash = std.bytes.find_byte(health, 0, health.len(), '/')
     let host: str = if slash == 0 { a.text() } else { health[0..slash].clone() }
     let fd = std.os.from_raw(raw)

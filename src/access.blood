@@ -95,7 +95,7 @@ pub linear struct Pen {
 pub fn Pen.new() -> Pen { Pen { fd: -1, path: "", broken: false, lost: 0 } }
 
 /// Opens the file by its name, which may lead to another one since the last time.
-pub fn Pen.open(mut p: Pen, path: str) needs { std.sys.Fs } {
+pub fn Pen.open(mut p: Pen, path: str) needs { std.sys.Fs, std.os.Libc } {
     p.shut()
     p.path = path.clone()
     if path.is_empty() || path == "-" { return }
@@ -103,7 +103,7 @@ pub fn Pen.open(mut p: Pen, path: str) needs { std.sys.Fs } {
 }
 
 /// Whether lines can be added to `path`. What is no plain file could keep Clot waiting for somebody to read it.
-pub fn access_wrong(path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn access_wrong(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     if path.is_empty() || path == "-" { return .None }
     let fd = access_open(path) ?? return .Some("access-log: cannot write to $path, or it is no plain file")
     std.sys.Fs.close(std.os.from_raw(fd)) ?? ()
@@ -115,18 +115,18 @@ priv fn access_open(path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoErr
     std.os.into_raw(std.sys.Fs.open(path, .Append)?)
 }
 
-pub fn Pen.shut(mut p: Pen) needs { std.sys.Fs } {
+pub fn Pen.shut(mut p: Pen) needs { std.sys.Fs, std.os.Libc } {
     if p.fd >= 0 { std.sys.Fs.close(std.os.from_raw(p.fd)) ?? () }
     p.fd = -1
 }
 
-pub fn Pen.close(move p: Pen) needs { std.sys.Fs } {
+pub fn Pen.close(move p: Pen) needs { std.sys.Fs, std.os.Libc } {
     p.shut()
     let Pen { .. } = move p
 }
 
 /// Writes `lines`, or counts them as lost. Of a standard output that nobody reads it keeps what does not fit.
-pub fn Pen.write(mut p: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Fs, std.sys.Stdio, LogPipe } {
+pub fn Pen.write(mut p: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Fs, std.sys.Stdio, LogPipe, std.os.Libc } {
     if lines.is_empty() { return }
     let ok = true
     if p.path == "-" {

@@ -1,6 +1,6 @@
 FROM debian:bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-16 curl git libc6-dev
-ENV BLOOD_CC=clang-16 PATH=/root/.blood/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-19 curl git libc6-dev lld-19
+ENV BLOOD_CC=clang-19 PATH=/root/.blood/bin:$PATH
 WORKDIR /src
 COPY package.blood package.lock LICENSE ./
 RUN version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood) \

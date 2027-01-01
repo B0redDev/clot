@@ -63,7 +63,7 @@ pub fn disk_wrong(dir: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Runs until the hub says stop.
-pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe } {
+pub fn run_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe, std.os.Libc } {
     if dir.is_empty() { return }
     if !disk_claim(hub, dir) {
         // `worker_retire` leaves the memory to this thread.
@@ -136,7 +136,7 @@ priv fn disk_claim(hub: Hub, dir: str) -> bool needs { std.sys.Clock, std.sys.Fs
 }
 
 /// What changed last, once the workers are gone. A retiring Clot has written it already.
-pub fn end_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Fs } {
+pub fn end_disk(st: Store, hub: Hub, dir: str) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     if dir.is_empty() || hub.retiring.load(std.sync.Ordering.SeqCst) != 0 { return }
     // Never had the directory: an older Clot still writes there.
     if (hub.lock.with { l => l.len_linear() == 0 }) { return }
@@ -165,25 +165,25 @@ pub fn Disk.open(dir: str) -> Disk needs { std.sys.Fs } {
     Disk { dir: dir.clone(), files, fd: -1, next, out: std.bytes.Bytes.new(), broken: false, retry_at_ms: 0 }
 }
 
-pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+pub fn Disk.close(move d: Disk) needs { std.sys.Fs, std.os.Libc } {
     d.shut()
     let Disk { .. } = move d
 }
 
-priv fn Disk.shut(mut d: Disk) needs { std.sys.Fs } {
+priv fn Disk.shut(mut d: Disk) needs { std.sys.Fs, std.os.Libc } {
     if d.fd >= 0 { std.sys.Fs.close(std.os.from_raw(d.fd)) ?? () }
     d.fd = -1
 }
 
 /// Removes all the files, oldest first: if that stops half-way, the last one still says what was purged.
-priv fn Disk.empty(mut d: Disk) needs { std.sys.Fs } {
+priv fn Disk.empty(mut d: Disk) needs { std.sys.Fs, std.os.Libc } {
     d.shut()
     for f in d.files { std.sys.Fs.remove(f.path) ?? () }
     d.files = []
 }
 
 /// Writes what changed in the cache since the last time.
-pub fn Disk.step(mut d: Disk, st: Store, hub: Hub, mut log: Log) needs { std.sys.Clock, std.sys.Fs } {
+pub fn Disk.step(mut d: Disk, st: Store, hub: Hub, mut log: Log) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let now = clock_ms()
     let skew = disk_skew(now)
     let head = disk_head(hub)
@@ -225,7 +225,7 @@ priv fn Disk.bytes(d: Disk) -> u64 {
 }
 
 /// Writes `out`. A log that misses a purge would bring the page back, so if this fails all of it goes.
-priv fn Disk.write(mut d: Disk, head: str, now: u64, mut log: Log) needs { std.sys.Fs } {
+priv fn Disk.write(mut d: Disk, head: str, now: u64, mut log: Log) needs { std.sys.Fs, std.os.Libc } {
     if d.out.is_empty() { return }
     if d.broken && now < d.retry_at_ms {
         d.out.clear()
@@ -256,7 +256,7 @@ priv fn Disk.write(mut d: Disk, head: str, now: u64, mut log: Log) needs { std.s
     if ok && d.files[d.files.len() - 1].bytes >= DISK_FILE { d.shut() }
 }
 
-priv fn disk_put(raw: i32, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn disk_put(raw: i32, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.os.from_raw(raw)
     let done: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.write_all(fd, bytes)?) } catch { e => Result.Err(e) }
     let _ = std.os.into_raw(move fd)

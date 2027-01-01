@@ -54,7 +54,7 @@ pub fn Checks.new() -> Checks {
 }
 
 /// Runs until the hub says stop.
-pub fn run_checks(hub: Hub) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, LogPipe } {
+pub fn run_checks(hub: Hub) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, LogPipe, std.os.Libc } {
     let log = Log.new()
     let told: Vec<str> = []
     let turn: u64 = 0
@@ -84,7 +84,7 @@ pub fn run_checks(hub: Hub) needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, L
     }
 }
 
-priv fn check_page(hub: Hub, at: std.sys.SocketAddr, p: Probe) -> CheckResult needs { std.sys.Clock, std.sys.Net, LogPipe } {
+priv fn check_page(hub: Hub, at: std.sys.SocketAddr, p: Probe) -> CheckResult needs { std.sys.Clock, std.sys.Net, LogPipe, std.os.Libc } {
     let shared = check_ask(hub, at, p.shared.view_of()) ?? return .Failed
     let own = check_ask(hub, at, p.own.view_of()) ?? return .Failed
     for round in 1..CHECK_ROUNDS {
@@ -168,7 +168,7 @@ priv fn check_header(lines: [u8], name: str) -> [u8] from { lines } {
 }
 
 /// One request on a connection of its own.
-priv fn check_ask(hub: Hub, at: std.sys.SocketAddr, request: [u8]) -> Option<CheckSeen> needs { std.sys.Clock, std.sys.Net, LogPipe } {
+priv fn check_ask(hub: Hub, at: std.sys.SocketAddr, request: [u8]) -> Option<CheckSeen> needs { std.sys.Clock, std.sys.Net, LogPipe, std.os.Libc } {
     let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? return .None
     let raw = std.os.into_raw(move fd)
     let got = check_read(hub, raw, request)
@@ -177,7 +177,7 @@ priv fn check_ask(hub: Hub, at: std.sys.SocketAddr, request: [u8]) -> Option<Che
     check_seen(r.status, r.fields.view_of(), r.body.view_of())
 }
 
-priv fn check_read(hub: Hub, raw: i32, request: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Net, LogPipe } {
+priv fn check_read(hub: Hub, raw: i32, request: [u8]) -> Option<Reply> needs { std.sys.Clock, std.sys.Net, LogPipe, std.os.Libc } {
     let until = clock_ms() + CHECK_WAIT_MS
     let fd = std.os.from_raw(raw)
     let open = try {

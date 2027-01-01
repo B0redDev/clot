@@ -13,5 +13,5 @@ Package {
         Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi { symbols: ["getpeername", "getrlimit", "mallopt", "poll", "setrlimit", "setsockopt"] }
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

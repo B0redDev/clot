@@ -44,7 +44,7 @@ Without Docker, take the program from the [releases](https://github.com/B0redDev
 ./clot --origin 127.0.0.1:8000
 ```
 
-To build it you need [Blood](https://github.com/anomalyco/blood), Clang 16 or later, and Git:
+To build it you need [Blood](https://github.com/anomalyco/blood), Clang 16 or later (18 on Arm), and Git:
 
 ```sh
 blood pkg fetch

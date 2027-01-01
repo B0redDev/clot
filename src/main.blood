@@ -65,10 +65,10 @@ priv fn main_descriptors() -> u64 needs { MainSystem } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, WorkerSockets, LogPipe, MainSystem } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, WorkerSockets, LogPipe, MainSystem } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "panel" {
-            return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup } { panel_main(args) }
+            return provide { terminal.HostSys, std.os.ExitCleanup } { panel_main(args) }
         }
         main_heap()
         if args.contains("--help") || args.contains("-h") {
@@ -101,7 +101,7 @@ priv fn main_check(s: Settings) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     main_give_up(move server, 0)
 }
 
-priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_run(s: Settings, move rules: Rules) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem, std.os.Libc } {
     // Before anything starts the thread pool: its threads must inherit the blocked signals.
     let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term]
     // With nothing to read again, a closed terminal stops Clot as it stops others. As a service, a reload must not.
@@ -126,7 +126,7 @@ pub fn main_rereads(s: Settings) -> bool {
     s.tls_listen.is_some() || !s.config.is_empty() || !s.access_log.is_empty() || !s.admin_token.is_empty()
 }
 
-priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem } {
+priv fn main_serve(s: Settings, move rules: Rules, signals: std.sys.SignalWatcher, signal_fd: i32) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, WorkerSockets, LogPipe, MainSystem, std.os.Libc } {
     // A worker holds its thread for good: one more than the pool has would never run.
     let width = std.tasks.Tasks.width()
     let workers: u64 = if s.workers == 0 { std.num.min(width, MAIN_MAX_WORKERS) } else { s.workers }
@@ -264,7 +264,7 @@ priv fn main_identity(s: Settings, mut server: Vec<tls.TlsServer>) -> Option<str
 
 /// The flags, and the file they name: where both say something, the flag counts. `workers` stays 0 when not given:
 /// one per thread.
-priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs } fails { BadFlag } {
+priv fn main_settings(args: Vec<str>) -> (Settings, Rules) needs { std.sys.Fs, std.os.Libc } fails { BadFlag } {
     let s = Settings {
         listen: std.sys.SocketAddr.unspecified(8080),
         admin: std.sys.SocketAddr.localhost(6082),

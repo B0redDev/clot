@@ -379,12 +379,12 @@ test "an uncacheable miss leaves the other variants" {
 test "eviction keeps bytes under the limit and spares a visited entry" {
     provide { std.sys.Host } {
         // Room for three objects a shard; about sixteen keys land in each.
-        let st = store_test_open(4000)?
+        let st = store_test_open(4500)?
         assert store_test_ask(st, "hot", "", 0) == "lead"
         let _ = store_test_fill(st, "hot", 200, "", 1000)
         store_test_flood(st, 1000, 1000, "hot")
         let t = st.totals()
-        assert t.bytes <= 4000 * 64
+        assert t.bytes <= 4500 * 64
         assert t.evicted > 0 && t.objects + t.evicted == 1001
         assert store_test_ask(st, "hot", "", 0) == "fresh 200"
         st.close()
@@ -393,7 +393,7 @@ test "eviction keeps bytes under the limit and spares a visited entry" {
 
 test "eviction keeps the waiters of an entry being fetched" {
     provide { std.sys.Host } {
-        let st = store_test_open(4000)?
+        let st = store_test_open(4500)?
         assert store_test_ask(st, "w", "1", 0) == "lead"
         let _ = store_test_fill(st, "w", 200, "1", 1000)
         assert store_test_ask(st, "w", "1", 150) == "stale 200 lead"
@@ -505,7 +505,7 @@ test "purge_all during a fetch stores nothing and keeps the waiters" {
 test "purging the entry under the SIEVE hand moves the hand on" {
     provide { std.sys.Host } {
         // Room for three objects in the one shard these keys share.
-        let st = store_test_open(4000)?
+        let st = store_test_open(4500)?
         let k = store_test_neighbours(st, 6)
         for n in 0..3 {
             assert store_test_ask(st, k[n], "", 0) == "lead"

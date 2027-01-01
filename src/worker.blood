@@ -430,7 +430,7 @@ priv struct Worker {
 }
 
 /// Runs until the hub says stop. Answers 1 when it cannot listen or poll, and then stops the others too.
-pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatcher, id: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe } {
+pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatcher, id: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe, std.os.Libc } {
     let retired = false
     let code: u8 = try {
         let w = worker_open(st, hub, s, id)?
@@ -458,7 +458,7 @@ pub fn run_worker(st: Store, hub: Hub, s: Settings, signals: std.sys.SignalWatch
 }
 
 /// Tells `clot-run` once every worker is ready to accept.
-priv fn worker_started(hub: Hub) needs { std.sys.Net } {
+priv fn worker_started(hub: Hub) needs { std.sys.Net, std.os.Libc } {
     if hub.upgrade.control >= 0 && hub.started.fetch_add(1, std.sync.Ordering.SeqCst) + 1 == hub.mail.len() {
         let _ = worker_send(hub.upgrade.control, b"R", b"")
     }
@@ -584,7 +584,7 @@ priv fn worker_clock(mut w: Worker) needs { std.sys.Clock } {
 }
 
 /// `false` when polling failed.
-priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe } {
+priv fn worker_loop(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, WorkerSockets, LogPipe, std.os.Libc } {
     let busy = false
     loop {
         // A signal also cuts short what a retiring worker still has going on.
@@ -666,7 +666,7 @@ priv fn worker_publish(hub: Hub, mut w: Worker) {
 
 /// SIGHUP reads again what there is to read, and opens the access log again; any other signal, or one that cannot be
 /// read, stops the process.
-priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll } {
+priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut w: Worker) needs { std.sys.Process, std.sys.Fs, std.sys.Poll, std.os.Libc } {
     w.signalled = false
     loop {
         let got: Option<std.sys.Signal> = try { provide { std.sys.Signals.Live } { std.sys.Signals.try_recv(signals)? } } catch {
@@ -690,7 +690,7 @@ priv fn worker_signals(st: Store, hub: Hub, signals: std.sys.SignalWatcher, mut 
 }
 
 /// Reads it all again, and says how it went. If anything is wrong everything stays as it is.
-priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys.Fs } {
+priv fn worker_reload(st: Store, hub: Hub, old: Settings) -> str needs { std.sys.Fs, std.os.Libc } {
     let read: Result<(Settings, Rules), BadFlag> = try main_settings(old.args)
     let (s, rules) = match move read {
         .Ok(x) => move x,
@@ -743,7 +743,7 @@ priv fn worker_take_live(hub: Hub, mut w: Worker) {
 }
 
 /// Runs what the events of this turn left to do. Queued, not nested, so pipelining cannot grow the stack.
-priv fn worker_catch_up(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_catch_up(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         if w.notes.try_pop() is .Some(n) {
             worker_note(st, hub, mut w, n)
@@ -771,7 +771,7 @@ priv fn worker_start_accepting(mut w: Worker) needs { std.sys.Poll } {
 }
 
 /// Stops accepting and gives the answers in flight a moment to leave, or if `retire` all the time they take.
-priv fn worker_drain(mut w: Worker, retire: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_drain(mut w: Worker, retire: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.stopping = true
     w.retiring = retire
     w.stop_by = w.now_ms + (if retire { WORKER_RETIRE_MS } else { WORKER_DRAIN_MS })
@@ -788,7 +788,7 @@ priv fn worker_drain(mut w: Worker, retire: bool) needs { std.sys.Net, std.sys.P
 }
 
 /// Of a retiring worker: closes the connections that are between two requests, and comes back in a second.
-priv fn worker_close_quiet(mut w: Worker) needs { std.sys.Net } {
+priv fn worker_close_quiet(mut w: Worker) needs { std.sys.Net, std.os.Libc } {
     for slot in 0..w.clients.len() {
         // A stream goes with its gate.
         if !(w.clients[slot].role is .Stream) && worker_quiet(w.clients[slot]) { worker_close_client(mut w, slot) }
@@ -801,7 +801,7 @@ priv fn worker_close_quiet(mut w: Worker) needs { std.sys.Net } {
     w.timers.set(worker_door_timer(.Public), .Some(next))
 }
 
-priv fn worker_close_listeners(mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_close_listeners(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     for fd in [w.listen_fd, w.admin_fd, w.tls_fd] {
         if fd < 0 { continue }
         // `clot-run` may hold the socket too: closing alone would leave it in the poll.
@@ -814,7 +814,7 @@ priv fn worker_close_listeners(mut w: Worker) needs { std.sys.Net, std.sys.Poll 
 }
 
 /// What `clot-run` says: `G`, accept connections. `D`, or nothing because it is gone: make way.
-priv fn worker_control(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_control(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let got = worker_recv(hub.upgrade.control, mut w.inbox, 1)
     let go = std.bytes.starts_with(w.inbox.view_of(), "G")
     w.inbox.clear()
@@ -833,7 +833,7 @@ priv fn worker_retire(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Poll }
 }
 
 /// Ends every fetch still running, then closes everything.
-priv fn worker_close(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll, WorkerSockets } {
+priv fn worker_close(st: Store, hub: Hub, mut w: Worker) needs { std.sys.Net, std.sys.Poll, WorkerSockets, std.os.Libc } {
     // Answers now carry `Connection: close`, so nothing below can start another fetch.
     w.stopping = true
     for u in 0..w.ups.len() {
@@ -877,7 +877,7 @@ priv fn worker_gate_timer(g: u64) -> u64 { 5 + g * 3 }
 
 /// Reads ahead for a client that starts a request. `worker_client_event` does what follows from it, unless an
 /// event before it in the batch closes that client.
-priv fn worker_hear(mut w: Worker, k: u64, raw: u64) needs { std.sys.Net } {
+priv fn worker_hear(mut w: Worker, k: u64, raw: u64) needs { std.sys.Net, std.os.Libc } {
     w.heard[k].got = .None
     let slot = raw & 0xffff_ffff
     if raw >= WORKER_ORIGIN || slot >= w.clients.len() || raw != worker_token(WORKER_CLIENT, slot, w.clients[slot].gen) { return }
@@ -888,7 +888,7 @@ priv fn worker_hear(mut w: Worker, k: u64, raw: u64) needs { std.sys.Net } {
 }
 
 /// `k`: its place in the batch.
-priv fn worker_event(st: Store, hub: Hub, mut w: Worker, k: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_event(st: Store, hub: Hub, mut w: Worker, k: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let raw = ev.token.raw
     if raw == std.sys.WAKE_TOKEN.raw {
         let got: Vec<Note> = hub.mail[w.id].value.with { mut mail => std.mem.replace(mut mail, Vec.new()) }
@@ -923,7 +923,7 @@ priv fn worker_event(st: Store, hub: Hub, mut w: Worker, k: u64, ev: std.sys.Pol
     }
 }
 
-priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if t < 3 {
         if !w.stopping { worker_accept_again(mut w, if t == 0 { .Public } else if t == 1 { .Admin } else { .Tls }) }
         return
@@ -957,7 +957,7 @@ priv fn worker_due(st: Store, hub: Hub, mut w: Worker, t: u64) needs { std.sys.N
     }
 }
 
-priv fn worker_client_due(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_client_due(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if w.clients[slot].until_ms <= w.now_ms {
         let phase = w.clients[slot].phase
         if phase is .Waiting { .. } || (w.clients[slot].source.is_some() && worker_drained(w.clients[slot])) {
@@ -975,7 +975,7 @@ priv fn worker_client_due(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys
 }
 
 /// A waiter's fetch ended.
-priv fn worker_note(st: Store, hub: Hub, mut w: Worker, n: Note) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_note(st: Store, hub: Hub, mut w: Worker, n: Note) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let slot = n.waiter.slot.to_u64()
     if w.clients[slot].turn != n.waiter.gen { return }
     let phase = w.clients[slot].phase
@@ -1001,7 +1001,7 @@ priv fn worker_note(st: Store, hub: Hub, mut w: Worker, n: Note) needs { std.sys
 @derive(Copy)
 priv enum WorkerGot { Data, Nothing, Closed, Failed }
 
-priv fn worker_recv(fd: i32, mut rx: std.bytes.Bytes, max: u64) -> WorkerGot needs { std.sys.Net } {
+priv fn worker_recv(fd: i32, mut rx: std.bytes.Bytes, max: u64) -> WorkerGot needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let got: WorkerGot = try {
         if std.sys.Net.recv_upto(f, mut rx, max)? > 0 { WorkerGot.Data } else { WorkerGot.Closed }
@@ -1013,7 +1013,7 @@ priv fn worker_recv(fd: i32, mut rx: std.bytes.Bytes, max: u64) -> WorkerGot nee
 }
 
 /// The only way to a client: a head, or a chunk line, and body bytes. `last`: they end the answer.
-priv fn worker_put(mut gates: Gates, to: Outlet, head: [u8], body: [u8], last: bool) -> Option<u64> needs { std.sys.Net } {
+priv fn worker_put(mut gates: Gates, to: Outlet, head: [u8], body: [u8], last: bool) -> Option<u64> needs { std.sys.Net, std.os.Libc } {
     match to {
         .Socket(fd) => worker_send(fd, head, body),
         .Stream { gate, id } => {
@@ -1024,7 +1024,7 @@ priv fn worker_put(mut gates: Gates, to: Outlet, head: [u8], body: [u8], last: b
 }
 
 /// How much the socket took (0 when it is full), or `None` when the connection is gone.
-priv fn worker_send(fd: i32, a: [u8], b: [u8]) -> Option<u64> needs { std.sys.Net } {
+priv fn worker_send(fd: i32, a: [u8], b: [u8]) -> Option<u64> needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(fd)
     let sent: Option<u64> = try { Option<u64>.Some(std.sys.Net.send_vectored2(f, a, b)?) } catch {
         std.sys.IoError { kind, .. } => if kind is .WouldBlock { Option<u64>.Some(0) } else { Option<u64>.None },
@@ -1058,7 +1058,7 @@ priv fn worker_watch(mut p: std.sys.Poller, fd: i32, token: u64, mut have: Watch
 }
 
 /// May close the client, so it is the last thing a caller does with it.
-priv fn worker_watch_client(mut w: Worker, slot: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_watch_client(mut w: Worker, slot: u64, want: Watch) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if w.clients[slot].watch == want { return }
     if w.clients[slot].role is .Stream {
         w.clients[slot].watch = want
@@ -1071,7 +1071,7 @@ priv fn worker_watch_client(mut w: Worker, slot: u64, want: Watch) needs { std.s
 }
 
 /// May end the fetch, so it is the last thing a caller does with it.
-priv fn worker_watch_origin(st: Store, hub: Hub, mut w: Worker, u: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_watch_origin(st: Store, hub: Hub, mut w: Worker, u: u64, want: Watch) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.ups[u].fd
     let token = worker_token(WORKER_ORIGIN, u, w.ups[u].gen)
     let ok = worker_watch(mut w.poll, fd, token, mut w.ups[u].watch, want)
@@ -1079,7 +1079,7 @@ priv fn worker_watch_origin(st: Store, hub: Hub, mut w: Worker, u: u64, want: Wa
 }
 
 /// Watches an origin for what its fetch can do now. The last thing a caller does, too.
-priv fn worker_watch_fetch(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_watch_fetch(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let writing = w.ups[u].phase is .Writing && !w.ups[u].closed
     let want: Watch = if w.ups[u].paused {
         if writing { .Write } else { .Off }
@@ -1125,7 +1125,7 @@ priv fn worker_drop_body(mut w: Worker, slot: u64) {
 
 /// Counts what a `Pass` keeps in memory for its client; `worker_hold` counts objects. `false`: there is no
 /// room, or this client was the one closed to make it.
-priv fn worker_weigh_answer(mut w: Worker, slot: u64) -> bool needs { std.sys.Net } {
+priv fn worker_weigh_answer(mut w: Worker, slot: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     let n: u64 = 0
     if w.clients[slot].source is .Some(u) && w.ups[u].kind is .Pass { n = w.ups[u].reading.body().len() + w.ups[u].rx.len() }
     let had = w.clients[slot].owed
@@ -1143,7 +1143,7 @@ priv fn worker_weigh_answer(mut w: Worker, slot: u64) -> bool needs { std.sys.Ne
 /// that has none left wakes the others. `true`: it closed some.
 /// ponytail: blind to older clients of other workers, and to objects that many clients share, where closing one
 /// frees nothing. Pick by both if downloads get cut after a purge.
-priv fn worker_relieve(hub: Hub, mut w: Worker) -> bool needs { std.sys.Net } {
+priv fn worker_relieve(hub: Hub, mut w: Worker) -> bool needs { std.sys.Net, std.os.Libc } {
     let closed = false
     while w.loose.with({ sum => sum.load(std.sync.Ordering.Relaxed) }) > w.max_loose {
         let stuck: Option<u64> = .None
@@ -1171,7 +1171,7 @@ priv fn worker_relieve(hub: Hub, mut w: Worker) -> bool needs { std.sys.Net } {
 
 /// Whether `need` more bytes may wait for clients that are behind: only too many on their own may not. The
 /// clients and TLS connections that have not moved for longest are closed to make room.
-priv fn worker_make_room(mut w: Worker, need: u64) -> bool needs { std.sys.Net } {
+priv fn worker_make_room(mut w: Worker, need: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     if need > w.max_buffered { return false }
     while w.sending + need > w.max_buffered {
         // ponytail: scans every client, only while the limit is reached; keep them in a list if it shows.
@@ -1240,7 +1240,7 @@ priv fn worker_door_fd(w: Worker, door: Door) -> i32 {
     }
 }
 
-priv fn worker_accept(hub: Hub, mut w: Worker, door: Door) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets } {
+priv fn worker_accept(hub: Hub, mut w: Worker, door: Door) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets, std.os.Libc } {
     let raw = worker_door_fd(w, door)
     // Bounded: a listener that still has more is reported again next turn.
     for _ in 0..256 {
@@ -1284,7 +1284,7 @@ priv fn worker_accept_later(mut w: Worker, door: Door) needs { std.sys.Poll } {
 /// Closes an idle connection, sent requests or not, and says whether there was one: the longest idle
 /// among the next few slots, clients then gates, or the first one after them. Finding none costs a
 /// whole pass, but then the listener pauses.
-priv fn worker_evict_idle(mut w: Worker) -> bool needs { std.sys.Net } {
+priv fn worker_evict_idle(mut w: Worker) -> bool needs { std.sys.Net, std.os.Libc } {
     let clients = w.clients.len()
     let total = clients + w.gates.all.len_linear()
     let oldest: Option<u64> = .None
@@ -1326,7 +1326,7 @@ priv fn worker_accept_again(mut w: Worker, door: Door) needs { std.sys.Poll } {
     }
 }
 
-priv fn worker_add_client(mut w: Worker, fd: i32, door: Door) needs { std.sys.Net, std.sys.Poll, WorkerSockets } {
+priv fn worker_add_client(mut w: Worker, fd: i32, door: Door) needs { std.sys.Net, std.sys.Poll, WorkerSockets, std.os.Libc } {
     let slot = worker_take_client(mut w, if door is .Admin { .Admin } else { .Plain }, .Socket(fd))
     w.clients[slot].fd = fd
     w.clients[slot].peer = worker_peer(fd)
@@ -1407,7 +1407,7 @@ priv fn worker_peer(fd: i32) -> str needs { WorkerSockets } {
 }
 
 /// Closes the connections in `Worker.cut` with a reset: the peer gets an error, not an end.
-priv fn worker_reset_cut(mut w: Worker) needs { std.sys.Net, WorkerSockets } {
+priv fn worker_reset_cut(mut w: Worker) needs { std.sys.Net, WorkerSockets, std.os.Libc } {
     while w.cut.try_pop() is .Some(fd) {
         // Linux: SOL_SOCKET, SO_LINGER.
         let _ = WorkerSockets.set_linger(fd, 1, 13, WorkerLinger { on: 1, seconds: 0 }, 8) ?? 0
@@ -1416,7 +1416,7 @@ priv fn worker_reset_cut(mut w: Worker) needs { std.sys.Net, WorkerSockets } {
 }
 
 /// Closing the descriptor also takes it out of the poll.
-priv fn worker_close_client(mut w: Worker, slot: u64) needs { std.sys.Net } {
+priv fn worker_close_client(mut w: Worker, slot: u64) needs { std.sys.Net, std.os.Libc } {
     if w.clients[slot].phase is .Free { return }
     match w.clients[slot].outlet {
         // Where the connection's end is the answer's end, a plain close would pass a part for the whole.
@@ -1432,7 +1432,7 @@ priv fn worker_close_client(mut w: Worker, slot: u64) needs { std.sys.Net } {
 }
 
 /// Frees a slot whose connection or stream is over. A `Pass` ends with its client.
-priv fn worker_drop_client(mut w: Worker, slot: u64) needs { std.sys.Net } {
+priv fn worker_drop_client(mut w: Worker, slot: u64) needs { std.sys.Net, std.os.Libc } {
     if w.clients[slot].status != 0 || w.clients[slot].asked.is_some() { worker_record(mut w, slot, false) }
     w.timers.set(worker_client_timer(slot), .None)
     if w.clients[slot].outlet is .Stream { gate, .. } { worker_leave_gate(mut w, gate, slot) }
@@ -1474,7 +1474,7 @@ priv fn worker_forget(mut c: Client) {
 
 // ---- clients: requests
 
-priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, k: u64, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, k: u64, slot: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.clients[slot].fd
     let phase = w.clients[slot].phase
     match phase {
@@ -1519,7 +1519,7 @@ priv fn worker_client_event(st: Store, hub: Hub, mut w: Worker, k: u64, slot: u6
 }
 
 /// There is room for more of a half-sent answer. A fetch that waited for its client may go on, too.
-priv fn worker_writable(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_writable(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     worker_pump(mut w, slot)
     if w.clients[slot].source is .Some(u) && w.ups[u].paused && worker_roomy(w.ups[u]) {
         worker_advance(st, hub, mut w, u)
@@ -1527,7 +1527,7 @@ priv fn worker_writable(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { s
 }
 
 /// Answers the buffered requests in order, up to the first one that has to wait.
-priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_serve(st: Store, hub: Hub, mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     while w.clients[slot].phase is .Reading {
         let at = w.clients[slot].at
         if at >= w.clients[slot].rx.len() {
@@ -1569,7 +1569,7 @@ priv fn worker_deadline(mut w: Worker, slot: u64, ms: u64) {
     w.timers.set(worker_client_timer(slot), .Some(until))
 }
 
-priv fn worker_request(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_request(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.clients[slot].next = w.clients[slot].at + end
     w.clients[slot].asked_ms = w.now_ms
     match w.clients[slot].role {
@@ -1597,7 +1597,7 @@ priv fn worker_secure(mut c: Client, end: u64) -> http.HeadStep {
 }
 
 /// Puts a request through the rules, before anything else looks at it.
-priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.clients[slot].ruled = w.live_era
     if w.s.check_ms != 0 && w.now_ms >= hub.check_at_ms.load(std.sync.Ordering.Relaxed) && head.method is .Get {
         write_request(mut w.sample, w.clients[slot].rx.view_of()[w.clients[slot].at..], head, b"", false, "", w.clients[slot].peer)
@@ -1606,7 +1606,7 @@ priv fn worker_route(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.R
     w.sample.clear()
 }
 
-priv fn worker_ruled(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_ruled(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if w.rules.idle() {
         worker_go(st, hub, mut w, slot, head, end, false)
         return
@@ -1633,7 +1633,7 @@ priv fn worker_rule(mut w: Worker, slot: u64, head: http.RequestHead, end: u64) 
 }
 
 /// `pass`: a rule keeps it away from the cache.
-priv fn worker_go(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, pass: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_go(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, pass: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let at = w.clients[slot].at
     w.clients[slot].asked = .Some(head)
     let asked = asked_of(w.clients[slot].rx.view_of()[at..], head, w.s)
@@ -1667,7 +1667,7 @@ priv fn worker_go(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.Requ
 priv enum WorkerBody { More, Done, Refused(u16) }
 
 /// Moves on the request in `Body` with what is in `rx`.
-priv fn worker_body(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_body(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let step = worker_take_body(mut w.clients[slot], head, w.s.max_body)
     worker_weigh_body(mut w, slot)
     if w.uploading > w.max_buffered {
@@ -1710,7 +1710,7 @@ priv fn worker_take_body(mut c: Client, head: http.RequestHead, max: u64) -> Wor
 }
 
 /// Asks the store, and does what it says.
-priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, asked: Asked) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_lookup(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, asked: Asked) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let keep = worker_keeps(w, head)
     match worker_find(st, mut w, slot, head, asked) {
         .Fresh { object, lead } => {
@@ -1835,7 +1835,7 @@ priv enum WorkerSent { All, Part, Broken }
 
 /// Sends a 1xx head. What a connection takes only part of leaves the rest in `tx`, ahead of the next head;
 /// an HTTP/2 stream takes it whole or goes without.
-priv fn worker_interim(mut w: Worker, slot: u64, head: [u8]) needs { std.sys.Net } {
+priv fn worker_interim(mut w: Worker, slot: u64, head: [u8]) needs { std.sys.Net, std.os.Libc } {
     // Its connection is full already: without this one, it still gets the answer.
     if !w.clients[slot].tx.is_empty() { return }
     // The answer finds out when the connection is gone.
@@ -1846,7 +1846,7 @@ priv fn worker_interim(mut w: Worker, slot: u64, head: [u8]) needs { std.sys.Net
 
 /// Sends what fits now. On `Part` the client holds the rest. The caller settles.
 /// `head` is the request answered, `None` when it could not be read.
-priv fn worker_answer(mut w: Worker, slot: u64, o: Page, from: Source, head: Option<http.RequestHead>, keep: bool) -> WorkerSent needs { std.sys.Net } {
+priv fn worker_answer(mut w: Worker, slot: u64, o: Page, from: Source, head: Option<http.RequestHead>, keep: bool) -> WorkerSent needs { std.sys.Net, std.os.Libc } {
     let to = w.clients[slot].outlet
     let now = w.now_ms
     // What is left of an interim head goes first.
@@ -1875,7 +1875,7 @@ priv fn worker_answer(mut w: Worker, slot: u64, o: Page, from: Source, head: Opt
 
 /// How much was sent, and which part of the body this answer has. `Length` is right for HTTP/2 too: a front drops
 /// the `Connection` line.
-priv fn worker_write(mut gates: Gates, to: Outlet, mut scratch: std.bytes.Bytes, o: Page, rx: [u8], from: Source, head: Option<http.RequestHead>, now: u64, keep: bool) -> (Option<u64>, u64, u64, u16) needs { std.sys.Net } {
+priv fn worker_write(mut gates: Gates, to: Outlet, mut scratch: std.bytes.Bytes, o: Page, rx: [u8], from: Source, head: Option<http.RequestHead>, now: u64, keep: bool) -> (Option<u64>, u64, u64, u16) needs { std.sys.Net, std.os.Libc } {
     o.with { x => o.with_body { body =>
         let form: Form = .Whole
         let bodiless = false
@@ -1901,7 +1901,7 @@ priv fn worker_write(mut gates: Gates, to: Outlet, mut scratch: std.bytes.Bytes,
 }
 
 /// `worker_put` of `tx` and bytes `from..end` of an object.
-priv fn worker_put_held(mut gates: Gates, to: Outlet, tx: [u8], o: Page, from: u64, end: u64, last: bool) -> Option<u64> needs { std.sys.Net } {
+priv fn worker_put_held(mut gates: Gates, to: Outlet, tx: [u8], o: Page, from: u64, end: u64, last: bool) -> Option<u64> needs { std.sys.Net, std.os.Libc } {
     o.with_body { body => worker_put(mut gates, to, tx, body.view_of()[from..end], last) }
 }
 
@@ -1918,7 +1918,7 @@ priv fn worker_let_go(loose: Shared<Atomic<i64>>, move held: Option<Page>) {
     }
 }
 
-priv fn worker_settle(mut w: Worker, slot: u64, sent: WorkerSent, keep: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_settle(mut w: Worker, slot: u64, sent: WorkerSent, keep: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     match sent {
         .All => worker_answered(mut w, slot, keep),
         .Part => {
@@ -1941,7 +1941,7 @@ priv fn worker_patience(mut w: Worker, slot: u64) {
 }
 
 /// The current request is over.
-priv fn worker_answered(mut w: Worker, slot: u64, keep: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_answered(mut w: Worker, slot: u64, keep: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let now = w.now_ms
     worker_record(mut w, slot, true)
     if keep {
@@ -1980,7 +1980,7 @@ priv fn worker_drained(c: Client) -> bool { c.tx.is_empty() && c.sent == c.body_
 
 /// Sends a client in `Sending` what there is for it, until its socket is full. May end the answer, or
 /// close the client and with it a `Pass`: callers look again at what they need.
-priv fn worker_pump(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_pump(mut w: Worker, slot: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let .Sending { keep } = w.clients[slot].phase else { return }
     let now = w.now_ms
     let to = w.clients[slot].outlet
@@ -2096,7 +2096,7 @@ priv fn worker_drop_sent(mut w: Worker, slot: u64) {
 }
 
 /// Answers an error and closes: what follows in the stream cannot be trusted.
-priv fn worker_refuse(mut w: Worker, slot: u64, status: u16) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_refuse(mut w: Worker, slot: u64, status: u16) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.clients[slot].linger = true
     worker_drop_body(mut w, slot)
     let o = Page.new(error_object(status, w.now_ms))
@@ -2106,7 +2106,7 @@ priv fn worker_refuse(mut w: Worker, slot: u64, status: u16) needs { std.sys.Net
 }
 
 /// After its fetch failed, gives a client the expired copy that is kept for this case. `false`: there is none.
-priv fn worker_rescue(st: Store, mut w: Worker, to: Waiter) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_rescue(st: Store, mut w: Worker, to: Waiter) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let slot = to.slot.to_u64()
     if w.clients[slot].turn != to.gen { return false }
     let phase = w.clients[slot].phase
@@ -2124,7 +2124,7 @@ priv fn worker_rescue(st: Store, mut w: Worker, to: Waiter) -> bool needs { std.
 }
 
 /// Gives a fetched object to the client that asked for it, if it is still waiting for it.
-priv fn worker_deliver(mut w: Worker, to: Waiter, o: Page, from: Source) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_deliver(mut w: Worker, to: Waiter, o: Page, from: Source) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let slot = to.slot.to_u64()
     if w.clients[slot].turn != to.gen { return }
     let phase = w.clients[slot].phase
@@ -2138,7 +2138,7 @@ priv fn worker_deliver(mut w: Worker, to: Waiter, o: Page, from: Source) needs {
 // ---- origin
 
 /// Sends the client's request upstream. For `Fill` and `Refresh` the key is in `w.key`.
-priv fn worker_fetch(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_fetch(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let me = worker_waiter(w, slot)
     if w.ups.len() - w.free_ups.len() - w.idle.len() >= w.max_fetches || w.buffered > w.max_buffered {
         worker_overloaded(st, hub, mut w, slot, head, end, kind)
@@ -2182,7 +2182,7 @@ priv fn worker_origin_deadline(mut w: Worker, u: u64, ms: u64) {
 }
 
 /// Too many fetches or bytes in flight: ends a lead with `give_up` before it takes an origin slot.
-priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead, end: u64, kind: Errand) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     worker_no_room(mut w, slot, head, if w.buffered > w.max_buffered { "no memory left for the answer" } else { "too many requests to the origin at once" })
     if !(kind is .Pass) {
         let waiting = st.give_up(w.key.view_of(), w.now_ms)
@@ -2201,7 +2201,7 @@ priv fn worker_overloaded(st: Store, hub: Hub, mut w: Worker, slot: u64, head: h
 
 /// An idle connection, else an empty slot. A request that must not be sent twice never gets a used
 /// connection, which can die under it with no way to tell whether the origin acted.
-priv fn worker_take_origin(mut w: Worker, era: u64, head: http.RequestHead) -> u64 needs { std.sys.Net } {
+priv fn worker_take_origin(mut w: Worker, era: u64, head: http.RequestHead) -> u64 needs { std.sys.Net, std.os.Libc } {
     let once = head.method is .Post | .Put | .Patch | .Delete | .Query
     if !once {
         while w.idle.try_pop() is .Some(u) {
@@ -2278,7 +2278,7 @@ priv fn worker_rewind(mut up: Upstream, max_object: u64) {
     up.reading = Reading.new(up.head.method is .Head, if up.kind is .Pass { WORKER_WINDOW } else { max_object })
 }
 
-priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     // Before the address: one that comes in between makes this connection old, never new.
     w.ups[u].era = hub.site.era.load(std.sync.Ordering.Acquire)
     let (addr, _) = hub.site.pick(w.site_at)
@@ -2303,7 +2303,7 @@ priv fn worker_dial(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.
 }
 
 /// Nobody at that address: nothing was sent, so the next one can have the request.
-priv fn worker_unreached(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_unreached(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     w.site_at = w.site_at.wrapping_add(1)
     w.ups[u].tried += 1
     let (_, addresses) = hub.site.pick(0)
@@ -2315,7 +2315,7 @@ priv fn worker_unreached(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16
     worker_dial(st, hub, mut w, u)
 }
 
-priv fn worker_origin_event(st: Store, hub: Hub, mut w: Worker, u: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_origin_event(st: Store, hub: Hub, mut w: Worker, u: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     match w.ups[u].phase {
         .Free => (),
         // Closed by the origin, or it speaks out of turn.
@@ -2329,7 +2329,7 @@ priv fn worker_origin_event(st: Store, hub: Hub, mut w: Worker, u: u64, ev: std.
     }
 }
 
-priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let f = std.os.from_raw(w.ups[u].fd)
     let ok = try {
         std.sys.Net.connect_finish(f)?
@@ -2348,7 +2348,7 @@ priv fn worker_connected(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std
     worker_send_request(st, hub, mut w, u)
 }
 
-priv fn worker_send_request(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_send_request(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let sent = w.ups[u].sent
     let taken = worker_send(w.ups[u].fd, w.ups[u].tx.view_of()[sent..], b"")
     let .Some(n) = taken else {
@@ -2374,7 +2374,7 @@ priv fn worker_drop_request(mut w: Worker, u: u64) {
     worker_discharge(mut w.uploading, mut w.ups[u].uploaded)
 }
 
-priv fn worker_read_reply(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_read_reply(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.ups[u].fd
     let alive = match worker_recv(fd, mut w.ups[u].rx, WORKER_BULK_READ) {
         .Nothing => return,
@@ -2395,7 +2395,7 @@ priv fn worker_roomy(up: Upstream) -> bool { up.reading.body().len() * 2 <= WORK
 
 /// Takes a reply as far as the bytes read so far go: to the cache's copy, to its client, to its end.
 /// Then waits for the origin, or for a client that is behind.
-priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_advance(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let step = worker_feed(mut w.ups[u])
         // Before whatever the same bytes brought after them.
@@ -2455,7 +2455,7 @@ priv fn worker_behind(w: Worker, u: u64) -> bool {
 }
 
 /// Passes the origin's early hints on to the client whose request made this fetch; those who joined it get none.
-priv fn worker_hint(mut w: Worker, u: u64) needs { std.sys.Net } {
+priv fn worker_hint(mut w: Worker, u: u64) needs { std.sys.Net, std.os.Libc } {
     if !w.s.hints { return }
     let hints = std.bytes.Bytes.new()
     w.ups[u].reading.take_hints(mut hints)
@@ -2468,7 +2468,7 @@ priv fn worker_hint(mut w: Worker, u: u64) needs { std.sys.Net } {
 }
 
 /// The head of the reply is here: decides whether it is for the cache.
-priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let now = w.now_ms
     let pass = w.ups[u].kind is .Pass
     // The rules it went through may have set a header that these know nothing about.
@@ -2509,7 +2509,7 @@ priv fn worker_judge(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys
 
 /// The reply is not for the cache. Ends the lead: with `skip`, or with `give_up` when `news` says that
 /// the reply tells nothing about the page; `brief` as in `skip`. The fetch goes on as a `Pass` for the client that asked.
-priv fn worker_uncache(st: Store, hub: Hub, mut w: Worker, u: u64, news: u16, brief: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_uncache(st: Store, hub: Hub, mut w: Worker, u: u64, news: u16, brief: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let now = w.now_ms
     let refresh = w.ups[u].kind is .Refresh
     let waiting = if news != 0 { st.give_up(w.ups[u].key.view_of(), now, news >= 500) } else { st.skip(w.ups[u].key.view_of(), refresh, brief, now) }
@@ -2527,7 +2527,7 @@ priv fn worker_uncache(st: Store, hub: Hub, mut w: Worker, u: u64, news: u16, br
 }
 
 /// Gives the client of an unfinished fetch what came so far. `false`: the fetch is over, nobody needs the rest.
-priv fn worker_stream(mut w: Worker, u: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_stream(mut w: Worker, u: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let pass = w.ups[u].kind is .Pass
     let .Some(to) = w.ups[u].client else {
         if pass { worker_free_origin(mut w, u) }
@@ -2598,7 +2598,7 @@ priv fn worker_begin(mut w: Worker, slot: u64, u: u64, head: http.RequestHead) {
 }
 
 /// The connection died. A pooled one may just have been idle too long: that is worth one new connection.
-priv fn worker_broken(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_broken(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let retry = w.ups[u].reused && w.ups[u].reading.untouched() && w.ups[u].head.method is .Get | .Head | .Options
     if !retry {
         let why = if w.ups[u].reading.untouched() { "the origin closed the connection without answering" } else { "the origin closed the connection in the middle of its answer" }
@@ -2629,7 +2629,7 @@ priv fn worker_about_page(status: u16) -> bool {
 
 /// Ends a fetch with a whole reply: the `fill` of a lead not ended before. The body moves into the object,
 /// where a client that has part of it goes on from the same byte.
-priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let now = w.now_ms
     // HEAD, 204 and 304: what length they announce is the origin's business.
     let empty = w.ups[u].reading.framing() is .Empty
@@ -2669,7 +2669,7 @@ priv fn worker_complete(st: Store, hub: Hub, mut w: Worker, u: u64) needs { std.
 }
 
 /// Ends a fetch without a whole reply: the `give_up` of a lead not ended before.
-priv fn worker_fail(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_fail(st: Store, hub: Hub, mut w: Worker, u: u64, status: u16, why: str) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let kind = w.ups[u].kind
     let client = w.ups[u].client
     w.tally.errors += 1
@@ -2711,7 +2711,7 @@ priv fn worker_post(hub: Hub, mut w: Worker, waiting: Vec<Waiter>, status: u16) 
 }
 
 /// Back to the pool when the connection can carry another request.
-priv fn worker_recycle(mut w: Worker, u: u64, clean: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_recycle(mut w: Worker, u: u64, clean: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.ups[u].fd
     let token = worker_token(WORKER_ORIGIN, u, w.ups[u].gen)
     // Watched while idle, to learn that the origin closed it: a paused one was not.
@@ -2726,13 +2726,13 @@ priv fn worker_recycle(mut w: Worker, u: u64, clean: bool) needs { std.sys.Net, 
     w.idle.push(u)
 }
 
-priv fn worker_drop_idle(mut w: Worker, u: u64) needs { std.sys.Net } {
+priv fn worker_drop_idle(mut w: Worker, u: u64) needs { std.sys.Net, std.os.Libc } {
     // ponytail: linear scan of at most 128, on a rare event.
     if w.idle.find_index({ x => x == u }) is .Some(i) { let _ = w.idle.swap_remove(i) ?? 0 }
     worker_free_origin(mut w, u)
 }
 
-priv fn worker_free_origin(mut w: Worker, u: u64) needs { std.sys.Net } {
+priv fn worker_free_origin(mut w: Worker, u: u64) needs { std.sys.Net, std.os.Libc } {
     worker_hang_up(mut w, u)
     worker_tidy(mut w, u)
     w.ups[u].phase = .Free
@@ -2750,7 +2750,7 @@ priv fn worker_tidy(mut w: Worker, u: u64) {
     worker_discharge(mut w.buffered, mut w.ups[u].charged)
 }
 
-priv fn worker_hang_up(mut w: Worker, u: u64) needs { std.sys.Net } {
+priv fn worker_hang_up(mut w: Worker, u: u64) needs { std.sys.Net, std.os.Libc } {
     if w.ups[u].fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.ups[u].fd)) }
     w.ups[u].fd = -1
     w.ups[u].gen = w.ups[u].gen.wrapping_add(1)
@@ -2774,7 +2774,7 @@ priv fn worker_mark(mut gates: Gates, g: u64) {
     gates.marked.push(g)
 }
 
-priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets } {
+priv fn worker_add_gate(hub: Hub, mut w: Worker, fd: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Random, WorkerSockets, std.os.Libc } {
     let seed: [u8; 32] = [0; 32]
     let fresh = std.sys.Random.bytes(32) ?? []
     if fresh.len() != 32 {
@@ -2821,7 +2821,7 @@ priv fn worker_gate_deadline(mut w: Worker, g: u64, ms: u64) {
 }
 
 /// May close the connection, so it is the last thing a caller does with it.
-priv fn worker_watch_gate(mut w: Worker, g: u64, want: Watch) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_watch_gate(mut w: Worker, g: u64, want: Watch) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.gates.all[g].fd
     let token = worker_token(WORKER_GATE, WORKER_FIRST_GATE + g, w.gates.all[g].gen)
     let ok = worker_watch(mut w.poll, fd, token, mut w.gates.all[g].watch, want)
@@ -2829,7 +2829,7 @@ priv fn worker_watch_gate(mut w: Worker, g: u64, want: Watch) needs { std.sys.Ne
 }
 
 /// Closes the socket and frees the slot, whatever was going on.
-priv fn worker_free_gate(mut w: Worker, g: u64) needs { std.sys.Net } {
+priv fn worker_free_gate(mut w: Worker, g: u64) needs { std.sys.Net, std.os.Libc } {
     while w.gates.all[g].streams.len() > 0 { worker_drop_client(mut w, w.gates.all[g].streams[0]) }
     std.sys.Net.close_quiet(std.os.from_raw(w.gates.all[g].fd))
     w.timers.set(worker_gate_timer(g), .None)
@@ -2849,7 +2849,7 @@ priv fn worker_free_gate(mut w: Worker, g: u64) needs { std.sys.Net } {
 }
 
 /// Says goodbye if the socket takes it at once, then closes.
-priv fn worker_dismiss_gate(mut w: Worker, g: u64) needs { std.sys.Net } {
+priv fn worker_dismiss_gate(mut w: Worker, g: u64) needs { std.sys.Net, std.os.Libc } {
     if w.gates.all[g].tls.len_linear() == 0 { return }
     w.gates.all[g].tls[0].finish()
     let _ = worker_send(w.gates.all[g].fd, w.gates.all[g].tls[0].output(), b"")
@@ -2885,7 +2885,7 @@ priv fn worker_leave_gate(mut w: Worker, g: u64, slot: u64) {
     worker_mark(mut w.gates, g)
 }
 
-priv fn worker_gate_event(st: Store, hub: Hub, mut w: Worker, g: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_gate_event(st: Store, hub: Hub, mut w: Worker, g: u64, ev: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let fd = w.gates.all[g].fd
     if w.gates.all[g].closing {
         let got = worker_recv(fd, mut w.inbox, WORKER_BULK_READ)
@@ -2919,7 +2919,7 @@ priv fn worker_gate_event(st: Store, hub: Hub, mut w: Worker, g: u64, ev: std.sy
 priv fn worker_decrypt(mut c: Gate) -> bool { c.tls[0].feed(mut c.rx) }
 
 /// Takes all the whole records there are, and does what they ask.
-priv fn worker_gate_feed(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_gate_feed(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let had = w.gates.all[g].rx.len()
         let alive = worker_decrypt(mut w.gates.all[g])
@@ -2971,7 +2971,7 @@ priv fn worker_open_stream(mut w: Worker, g: u64, id: u32) {
 }
 
 /// More bytes of a stream's request, as a socket's read would bring them.
-priv fn worker_fill(st: Store, hub: Hub, mut w: Worker, slot: u64, move bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_fill(st: Store, hub: Hub, mut w: Worker, slot: u64, move bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let reading = w.clients[slot].phase is .Reading | .Body { .. }
     // The rest of an upload whose answer did not wait for it.
     if !reading && worker_stream_id(w.clients[slot]) != 0 { return }
@@ -2983,7 +2983,7 @@ priv fn worker_fill(st: Store, hub: Hub, mut w: Worker, slot: u64, move bytes: s
 }
 
 /// Takes what the streams have to say, gives the socket what is ready, and decides what to wait for.
-priv fn worker_gate_turn(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_gate_turn(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if w.gates.all[g].tls.len_linear() == 0 || w.gates.all[g].closing { return }
     let fd = w.gates.all[g].fd
     let now = w.now_ms
@@ -3035,7 +3035,7 @@ priv fn worker_gate_turn(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std
 }
 
 /// Offers the front what its blocked streams have, until it takes nothing more.
-priv fn worker_gate_offer(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_gate_offer(st: Store, hub: Hub, mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     loop {
         let before = w.gates.all[g].tls[0].output().len()
         let i: u64 = 0
@@ -3050,7 +3050,7 @@ priv fn worker_gate_offer(st: Store, hub: Hub, mut w: Worker, g: u64) needs { st
 }
 
 /// Ends what a peer that closed its side left unfinished, and then a connection with nothing left to do.
-priv fn worker_gate_wind_up(mut w: Worker, g: u64) needs { std.sys.Net } {
+priv fn worker_gate_wind_up(mut w: Worker, g: u64) needs { std.sys.Net, std.os.Libc } {
     let deaf = w.gates.all[g].eof || w.gates.all[g].tls[0].read_closed()
     let i: u64 = 0
     while deaf && i < w.gates.all[g].streams.len() {
@@ -3069,7 +3069,7 @@ priv fn worker_gate_wind_up(mut w: Worker, g: u64) needs { std.sys.Net } {
     }
 }
 
-priv fn worker_weigh_gate(mut w: Worker, g: u64) needs { std.sys.Net } {
+priv fn worker_weigh_gate(mut w: Worker, g: u64) needs { std.sys.Net, std.os.Libc } {
     let n = w.gates.all[g].tls[0].output().len()
     let had = w.gates.all[g].owed
     if n > had && !worker_make_room(mut w, n - had) { w.gates.all[g].doomed = true }
@@ -3086,7 +3086,7 @@ priv fn worker_backlogged(w: Worker, g: u64) -> bool {
     busy && worker_stream_id(w.clients[slot]) == 0 && w.clients[slot].rx.len() > w.clients[slot].next
 }
 
-priv fn worker_gate_linger(mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_gate_linger(mut w: Worker, g: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if w.gates.all[g].eof {
         worker_free_gate(mut w, g)
         return
@@ -3100,7 +3100,7 @@ priv fn worker_gate_linger(mut w: Worker, g: u64) needs { std.sys.Net, std.sys.P
     worker_watch_gate(mut w, g, .Read)
 }
 
-priv fn worker_gate_due(mut w: Worker, g: u64) needs { std.sys.Net } {
+priv fn worker_gate_due(mut w: Worker, g: u64) needs { std.sys.Net, std.os.Libc } {
     if w.gates.all[g].until_ms <= w.now_ms {
         // `owed`: its peer does not read.
         if w.gates.all[g].closing || !w.gates.all[g].shaken || w.gates.all[g].owed > 0 {
@@ -3120,7 +3120,7 @@ priv fn worker_gate_due(mut w: Worker, g: u64) needs { std.sys.Net } {
 
 // ---- admin
 
-priv fn worker_admin(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead) needs { std.sys.Net, std.sys.Poll } {
+priv fn worker_admin(st: Store, hub: Hub, mut w: Worker, slot: u64, head: http.RequestHead) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let bodied = head.chunked || head.content_length > 0
     // What is purged here would not be purged in the newer Clot: whoever asks has to ask again, on a new connection.
     let retired = hub.retiring.load(std.sync.Ordering.SeqCst) != 0

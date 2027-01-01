@@ -5,7 +5,7 @@ namespace clot
 priv const CHORES_NAP_MS: i64 = 200
 
 /// Runs until the hub says stop.
-pub fn run_chores(hub: Hub) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe } {
+pub fn run_chores(hub: Hub) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs, LogPipe, std.os.Libc } {
     let log = Log.new()
     let site = SiteWatch.new()
     let pen = Pen.new()
@@ -29,7 +29,7 @@ pub fn run_chores(hub: Hub) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std
 }
 
 /// The lines of the last answers, once the workers are gone.
-pub fn end_chores(hub: Hub) needs { std.sys.Stdio, std.sys.Fs, LogPipe } {
+pub fn end_chores(hub: Hub) needs { std.sys.Stdio, std.sys.Fs, LogPipe, std.os.Libc } {
     let pen = Pen.new()
     pen.open(hub.live.with { l => l.s.access_log.clone() })
     chores_write(hub, mut pen, mut std.bytes.Bytes.new(), mut Log.new())
@@ -37,7 +37,7 @@ pub fn end_chores(hub: Hub) needs { std.sys.Stdio, std.sys.Fs, LogPipe } {
 }
 
 /// `lines`: what an unread standard output did not take the last time.
-priv fn chores_write(hub: Hub, mut pen: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Stdio, std.sys.Fs, LogPipe } {
+priv fn chores_write(hub: Hub, mut pen: Pen, mut lines: std.bytes.Bytes, mut log: Log) needs { std.sys.Stdio, std.sys.Fs, LogPipe, std.os.Libc } {
     let lost: u64 = 0
     for id in 0..hub.access.len_linear() {
         let fresh = std.bytes.Bytes.new()
